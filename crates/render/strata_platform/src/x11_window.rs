@@ -897,21 +897,21 @@ impl PureX11Window {
                     }),
                     4 => self.event_queue.push_back(PlatformEvent::Scroll {
                         delta_x: 0.0,
-                        delta_y: -1.0,
+                        delta_y: -64.0,
                         is_momentum: false,
                     }),
                     5 => self.event_queue.push_back(PlatformEvent::Scroll {
                         delta_x: 0.0,
-                        delta_y: 1.0,
+                        delta_y: 64.0,
                         is_momentum: false,
                     }),
                     6 => self.event_queue.push_back(PlatformEvent::Scroll {
-                        delta_x: -1.0,
+                        delta_x: -64.0,
                         delta_y: 0.0,
                         is_momentum: false,
                     }),
                     7 => self.event_queue.push_back(PlatformEvent::Scroll {
-                        delta_x: 1.0,
+                        delta_x: 64.0,
                         delta_y: 0.0,
                         is_momentum: false,
                     }),
@@ -1305,21 +1305,21 @@ impl XlibWindowInner {
                             }),
                             4 => events.push(PlatformEvent::Scroll {
                                 delta_x: 0.0,
-                                delta_y: -1.0,
+                                delta_y: -64.0,
                                 is_momentum: false,
                             }),
                             5 => events.push(PlatformEvent::Scroll {
                                 delta_x: 0.0,
-                                delta_y: 1.0,
+                                delta_y: 64.0,
                                 is_momentum: false,
                             }),
                             6 => events.push(PlatformEvent::Scroll {
-                                delta_x: -1.0,
+                                delta_x: -64.0,
                                 delta_y: 0.0,
                                 is_momentum: false,
                             }),
                             7 => events.push(PlatformEvent::Scroll {
-                                delta_x: 1.0,
+                                delta_x: 64.0,
                                 delta_y: 0.0,
                                 is_momentum: false,
                             }),

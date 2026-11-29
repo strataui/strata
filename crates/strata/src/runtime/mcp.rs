@@ -39,7 +39,9 @@ impl AppRuntime {
             let retained_only = !signals_before
                 && !strata_dom::reactive::has_dirty_signals()
                 && self.target_is_retained_canvas3d(x, y);
-            if !retained_only {
+            if retained_only {
+                self.mark_viewport_3d_dirty();
+            } else {
                 needs_rebuild = true;
             }
         }
@@ -130,7 +132,9 @@ impl AppRuntime {
                 let retained_only = !signals_before
                     && !strata_dom::reactive::has_dirty_signals()
                     && self.target_is_retained_canvas3d(px, py);
-                if !retained_only {
+                if retained_only {
+                    self.mark_viewport_3d_dirty();
+                } else {
                     needs_rebuild = true;
                 }
             }
@@ -153,7 +157,9 @@ impl AppRuntime {
                 let retained_only = !signals_before
                     && !strata_dom::reactive::has_dirty_signals()
                     && self.target_is_retained_canvas3d(px, py);
-                if !retained_only {
+                if retained_only {
+                    self.mark_viewport_3d_dirty();
+                } else {
                     needs_rebuild = true;
                 }
             }
@@ -232,12 +238,15 @@ impl AppRuntime {
         }
         self.pending_window_drag = None;
         let signals_before = strata_dom::reactive::has_dirty_signals();
+        let was_retained_canvas = self.target_is_retained_canvas3d(px, py);
         let up_action = self.dispatch_pointer_up_action_with_button(px, py, btn_idx);
         if up_action.needs_rebuild() {
             let retained_only = !signals_before
                 && !strata_dom::reactive::has_dirty_signals()
-                && self.target_is_retained_canvas3d(px, py);
-            if !retained_only {
+                && was_retained_canvas;
+            if retained_only {
+                self.mark_viewport_3d_dirty();
+            } else {
                 needs_rebuild = true;
             }
         } else if up_action.needs_redraw() {
@@ -272,7 +281,32 @@ impl AppRuntime {
         rebuild || redraw
     }
 
-    /// Emulates AI mouse click (press down and release), returning `(needs_rebuild, needs_redraw)`.
+    /// Dispatches a DOM `dblclick` (`EventType::DblClick`) at `(px, py)` and returns
+    /// `(needs_rebuild, needs_redraw)`.
+    pub fn mcp_dispatch_dblclick_outcome(&mut self, px: f32, py: f32) -> (bool, bool) {
+        let mut needs_rebuild = false;
+        let mut needs_redraw = false;
+        let signals_before = strata_dom::reactive::has_dirty_signals();
+        if self.dispatch_dblclick(px, py) {
+            needs_rebuild = true;
+            needs_redraw = true;
+        }
+        if self.drain_edit_commands() {
+            needs_rebuild = true;
+            needs_redraw = true;
+        }
+        if !signals_before && strata_dom::reactive::has_dirty_signals() {
+            needs_rebuild = true;
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            self.mark_paint_dirty();
+        }
+        (needs_rebuild, needs_redraw)
+    }
+
+    /// Emulates AI mouse click (press down and release), emitting `EventType::DblClick`
+    /// when `count >= 2` on the primary button, and returning `(needs_rebuild, needs_redraw)`.
     pub fn mcp_mouse_click_outcome(
         &mut self,
         button: strata_platform::MouseButton,
@@ -295,11 +329,16 @@ impl AppRuntime {
             }
         };
 
-        for _ in 0..count.max(1) {
+        for click_idx in 0..count.max(1) {
             let (d_rb, d_rd) = self.mcp_mouse_down_outcome(button, Some(px), Some(py));
             let (u_rb, u_rd) = self.mcp_mouse_up_outcome(button, Some(px), Some(py));
             needs_rebuild |= d_rb || u_rb;
             needs_redraw |= d_rd || u_rd;
+            if click_idx % 2 == 1 && button == strata_platform::MouseButton::Left {
+                let (dbl_rb, dbl_rd) = self.mcp_dispatch_dblclick_outcome(px, py);
+                needs_rebuild |= dbl_rb;
+                needs_redraw |= dbl_rd;
+            }
         }
 
         (needs_rebuild, needs_redraw)
@@ -314,6 +353,27 @@ impl AppRuntime {
         count: usize,
     ) -> bool {
         let (rebuild, redraw) = self.mcp_mouse_click_outcome(button, x, y, count);
+        rebuild || redraw
+    }
+
+    /// Emulates AI double-click at the current or specified coordinates.
+    pub fn mcp_mouse_double_click_outcome(
+        &mut self,
+        button: strata_platform::MouseButton,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> (bool, bool) {
+        self.mcp_mouse_click_outcome(button, x, y, 2)
+    }
+
+    /// Emulates AI double-click at the current or specified coordinates.
+    pub fn mcp_mouse_double_click(
+        &mut self,
+        button: strata_platform::MouseButton,
+        x: Option<f32>,
+        y: Option<f32>,
+    ) -> bool {
+        let (rebuild, redraw) = self.mcp_mouse_double_click_outcome(button, x, y);
         rebuild || redraw
     }
 
@@ -348,7 +408,9 @@ impl AppRuntime {
             let retained_only = !signals_before
                 && !strata_dom::reactive::has_dirty_signals()
                 && self.target_is_retained_canvas3d(px, py);
-            if !retained_only {
+            if retained_only {
+                self.mark_viewport_3d_dirty();
+            } else {
                 needs_rebuild = true;
             }
         }
@@ -503,6 +565,23 @@ impl AppRuntime {
         String,
         strata_platform::window::CursorIcon,
     ) {
+        let info = self.mcp_inspect_element_details(x, y);
+        (
+            info.tag,
+            info.classes,
+            info.bounds,
+            info.text,
+            info.cursor_icon,
+        )
+    }
+
+    /// Inspects the layout element at coordinates `(x, y)` returning full DOM metadata
+    /// (`tag`, `element_id`, `title`, `aria_label`, `data-*`, `classes`, `bounds`, `text`, `cursor_icon`).
+    ///
+    /// When the hit target is a `#text` node inside an element (such as a button or label),
+    /// metadata attributes (`id`, `title`, `aria-label`, `data-*`) are resolved from the nearest
+    /// enclosing `NodeBlueprint::Element` along the hit path.
+    pub fn mcp_inspect_element_details(&self, x: f32, y: f32) -> McpElementInspection {
         let cursor_icon = Self::hit_test_cursor(&self.root_blueprint, &self.layout_root, x, y);
         if let Some(path) = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, x, y)
         {
@@ -526,27 +605,103 @@ impl AppRuntime {
                     } => self.mcp_input_text(bp, attributes, layout),
                     _ => Self::extract_text_content(bp),
                 };
-                return (
-                    tag_name,
-                    classes.to_vec(),
-                    layout.geometry.border_box,
+
+                // Extract DOM metadata from the hit element or, for `#text` hits, its nearest
+                // enclosing `NodeBlueprint::Element`.
+                let mut element_id: Option<String> = None;
+                let mut title: Option<String> = None;
+                let mut aria_label: Option<String> = None;
+                let mut data = std::collections::BTreeMap::new();
+
+                let mut meta_source: Option<(&NodeBlueprint, &LayoutNode)> =
+                    if matches!(bp, NodeBlueprint::Element { .. }) {
+                        Some((bp, layout))
+                    } else {
+                        let mut found = None;
+                        for end in (0..path.len()).rev() {
+                            if let Some((anc_bp, anc_layout)) = Self::find_node_by_path(
+                                &self.root_blueprint,
+                                &self.layout_root,
+                                &path[..end],
+                            ) {
+                                if matches!(anc_bp, NodeBlueprint::Element { .. }) {
+                                    found = Some((anc_bp, anc_layout));
+                                    break;
+                                }
+                            }
+                        }
+                        found
+                    };
+
+                if let Some((
+                    NodeBlueprint::Element { attributes, .. },
+                    meta_layout,
+                )) = meta_source.take()
+                {
+                    for attr in attributes {
+                        if let strata_dom::Attribute::Property { key, value } = attr {
+                            if key.eq_ignore_ascii_case("id") && !value.is_empty() {
+                                element_id = Some(value.clone());
+                            } else if key.eq_ignore_ascii_case("title") {
+                                title = Some(value.clone());
+                            } else if key.eq_ignore_ascii_case("aria-label") {
+                                aria_label = Some(value.clone());
+                            } else if key.starts_with("data-") {
+                                data.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
+                    if element_id.is_none() {
+                        element_id = meta_layout.element_id.clone();
+                    }
+                }
+                if element_id.is_none() {
+                    element_id = layout.element_id.clone();
+                }
+
+                return McpElementInspection {
+                    tag: tag_name,
+                    element_id,
+                    title,
+                    aria_label,
+                    data,
+                    classes: classes.to_vec(),
+                    bounds: layout.geometry.border_box,
                     text,
                     cursor_icon,
-                );
+                };
             }
         }
 
-        (
-            "body".to_string(),
-            Vec::new(),
-            strata_layout::Rect {
+        McpElementInspection {
+            tag: "body".to_string(),
+            element_id: None,
+            title: None,
+            aria_label: None,
+            data: std::collections::BTreeMap::new(),
+            classes: Vec::new(),
+            bounds: strata_layout::Rect {
                 x: 0.0,
                 y: 0.0,
                 width: self.viewport_width,
                 height: self.viewport_height,
             },
-            String::new(),
+            text: String::new(),
             cursor_icon,
-        )
+        }
     }
+}
+
+/// Detailed element inspection payload returned by [`AppRuntime::mcp_inspect_element_details`].
+#[derive(Debug, Clone)]
+pub struct McpElementInspection {
+    pub tag: String,
+    pub element_id: Option<String>,
+    pub title: Option<String>,
+    pub aria_label: Option<String>,
+    pub data: std::collections::BTreeMap<String, String>,
+    pub classes: Vec<String>,
+    pub bounds: strata_layout::Rect,
+    pub text: String,
+    pub cursor_icon: strata_platform::window::CursorIcon,
 }

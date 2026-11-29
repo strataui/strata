@@ -285,7 +285,11 @@ pub fn export_display_list_to_pdf(
                     }
                 }
             }
-            DrawCommand::DrawImage { bounds, image } => {
+            DrawCommand::DrawImage {
+                bounds,
+                image,
+                object_fit,
+            } => {
                 if image.width > 0 && image.height > 0 && !image.data.is_empty() {
                     let img_idx = images.len() + 1;
                     let name = format!("Im{img_idx}");
@@ -301,13 +305,23 @@ pub fn export_display_list_to_pdf(
                         height: image.height,
                         rgb_bytes: rgb,
                     });
+                    let dest = crate::compositor::compute_object_fit_rect(
+                        *bounds,
+                        image.width,
+                        image.height,
+                        *object_fit,
+                    );
                     let _ = writeln!(
                         content,
-                        "q {:.3} 0 0 {:.3} {:.3} {:.3} cm /{name} Do Q",
+                        "q {:.3} {:.3} {:.3} {:.3} re W n {:.3} 0 0 {:.3} {:.3} {:.3} cm /{name} Do Q",
+                        bounds.x,
+                        flip_y(bounds.y + bounds.height),
                         bounds.width,
                         bounds.height,
-                        bounds.x,
-                        flip_y(bounds.y + bounds.height)
+                        dest.width,
+                        dest.height,
+                        dest.x,
+                        flip_y(dest.y + dest.height)
                     );
                 }
             }

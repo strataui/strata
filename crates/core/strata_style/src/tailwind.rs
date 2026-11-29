@@ -924,6 +924,26 @@ impl TailwindEngine {
                 style.text_align = TextAlign::Justify;
                 return;
             }
+            "object-contain" => {
+                style.object_fit = ObjectFit::Contain;
+                return;
+            }
+            "object-cover" => {
+                style.object_fit = ObjectFit::Cover;
+                return;
+            }
+            "object-fill" => {
+                style.object_fit = ObjectFit::Fill;
+                return;
+            }
+            "object-none" => {
+                style.object_fit = ObjectFit::None;
+                return;
+            }
+            "object-scale-down" => {
+                style.object_fit = ObjectFit::ScaleDown;
+                return;
+            }
             "leading-none" => {
                 style.line_height = 1.0;
                 return;

@@ -148,6 +148,126 @@ impl SpatialIndex {
         }
     }
 
+    /// Incrementally updates spatial index entries strictly for the given isolated stacking-context
+    /// boundary paths (e.g., `position: fixed` HUD overlays) without traversing clean siblings.
+    ///
+    /// Returns `true` when all boundaries were patched cleanly in place, or `false` when the caller
+    /// should fall back to a full [`Self::rebuild`].
+    pub(crate) fn update_isolated_boundaries(
+        &mut self,
+        blueprint: &NodeBlueprint,
+        layout_root: &LayoutNode,
+        boundaries: &[&[usize]],
+    ) -> bool {
+        if self.entries.is_empty() || boundaries.is_empty() {
+            return false;
+        }
+        let mut needs_order_reindex = false;
+        for &bp_path in boundaries {
+            if bp_path.is_empty() {
+                return false;
+            }
+            // Locate existing entries belonging to this boundary and verify they are contiguous.
+            let mut first_idx: Option<usize> = None;
+            let mut last_idx: usize = 0;
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.layout_path.starts_with(bp_path) {
+                    if let Some(f) = first_idx {
+                        if idx != last_idx + 1 {
+                            return false;
+                        }
+                        let _ = f;
+                    } else {
+                        first_idx = Some(idx);
+                    }
+                    last_idx = idx;
+                }
+            }
+            let Some(start) = first_idx else {
+                return false;
+            };
+            let end_excl = last_idx + 1;
+            if self.entries[start].layout_path.as_slice() != bp_path {
+                return false;
+            }
+
+            // Walk O(depth) ancestors to resolve the boundary node and its inherited clip steps.
+            let chain = AppRuntime::resolve_chain_for_path(blueprint, layout_root, bp_path);
+            if chain.len() != bp_path.len() + 1 {
+                return false;
+            }
+            let (boundary_bp, boundary_layout) = chain[bp_path.len()];
+            let parent_display = Some(chain[bp_path.len() - 1].1.style.display);
+            if !AppRuntime::establishes_stacking_context_in(boundary_layout, parent_display, false)
+            {
+                return false;
+            }
+            let existing_z = self.entries[start].z_index;
+            let existing_root_z_key = self.entries[start].root_z_key;
+            if let Some(explicit_z) = boundary_layout.style.z_index {
+                if explicit_z != existing_z {
+                    // Explicit z-index changed; full rebuild needed to re-sort stacking order.
+                    return false;
+                }
+            }
+
+            let mut inherited_steps = Vec::with_capacity(bp_path.len());
+            for &(_, anc_layout) in &chain[..bp_path.len()] {
+                let step = AppRuntime::hit_clip_step_for(anc_layout);
+                if step.clip.is_some() || step.is_abs_cb || step.is_fixed_cb {
+                    inherited_steps.push(step);
+                }
+            }
+
+            let mut new_entries = Vec::with_capacity(end_excl - start);
+            let mut cur_path = bp_path.to_vec();
+            let mut local_order = self.entries[start].order;
+            Self::collect_stacking_context(
+                boundary_bp,
+                boundary_layout,
+                &mut cur_path,
+                &mut new_entries,
+                &mut local_order,
+                existing_z,
+                existing_root_z_key,
+                false,
+                &inherited_steps,
+                bp_path.len(),
+            );
+
+            let old_len = end_excl - start;
+            if new_entries.len() == old_len
+                && self.entries[start..end_excl]
+                    .iter()
+                    .zip(new_entries.iter())
+                    .all(|(old_e, new_e)| old_e.entity_id == new_e.entity_id)
+            {
+                // Exact topology match: overwrite bounds & listeners in place, zero re-indexing!
+                for (dst, mut src) in self.entries[start..end_excl]
+                    .iter_mut()
+                    .zip(new_entries)
+                {
+                    src.order = dst.order;
+                    *dst = src;
+                }
+            } else {
+                self.entries.splice(start..end_excl, new_entries);
+                needs_order_reindex = true;
+            }
+        }
+
+        if needs_order_reindex {
+            self.entity_to_index.clear();
+            for (idx, entry) in self.entries.iter_mut().enumerate() {
+                entry.order = idx;
+                if entry.entity_id.is_valid() {
+                    self.entity_to_index.insert(entry.entity_id, idx);
+                }
+            }
+        }
+        true
+    }
+
     fn collect_top_layer_portals<'a>(
         bp: &'a NodeBlueprint,
         layout: &'a LayoutNode,

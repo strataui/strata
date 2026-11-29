@@ -3302,30 +3302,37 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                     .clip_extents()
                     .unwrap_or((0.0, 0.0, 100_000.0, 100_000.0));
             }
-            DrawCommand::DrawImage { bounds, image }
-                if bounds.width > 0.0 && bounds.height > 0.0 =>
-            {
+            DrawCommand::DrawImage {
+                bounds,
+                image,
+                object_fit,
+            } if bounds.width > 0.0 && bounds.height > 0.0 => {
                 if let Some(surface) = cached_png_cairo_surface(image) {
                     let surface_w = surface.width() as f64;
                     let surface_h = surface.height() as f64;
                     if surface_w > 0.0 && surface_h > 0.0 {
-                        let _ = cr.save();
-                        cr.rectangle(
-                            bounds.x as f64,
-                            bounds.y as f64,
-                            bounds.width as f64,
-                            bounds.height as f64,
+                        let dest = strata_render::compositor::compute_object_fit_rect(
+                            *bounds,
+                            surface.width() as u32,
+                            surface.height() as u32,
+                            *object_fit,
                         );
-                        cr.clip();
-                        cr.translate(bounds.x as f64, bounds.y as f64);
-                        cr.scale(
-                            bounds.width as f64 / surface_w,
-                            bounds.height as f64 / surface_h,
-                        );
-                        let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-                        cr.source().set_filter(cairo::Filter::Good);
-                        let _ = cr.paint();
-                        let _ = cr.restore();
+                        if dest.width > 0.0 && dest.height > 0.0 {
+                            let _ = cr.save();
+                            cr.rectangle(
+                                bounds.x as f64,
+                                bounds.y as f64,
+                                bounds.width as f64,
+                                bounds.height as f64,
+                            );
+                            cr.clip();
+                            cr.translate(dest.x as f64, dest.y as f64);
+                            cr.scale(dest.width as f64 / surface_w, dest.height as f64 / surface_h);
+                            let _ = cr.set_source_surface(&surface, 0.0, 0.0);
+                            cr.source().set_filter(cairo::Filter::Good);
+                            let _ = cr.paint();
+                            let _ = cr.restore();
+                        }
                     }
                 }
             }
@@ -3847,13 +3854,18 @@ mod gtk_gpu_x11 {
                 push_stops(&mut h_acc, stops);
                 push_radius(&mut h_acc, border_radius);
             }
-            DrawCommand::DrawImage { bounds, image } => {
+            DrawCommand::DrawImage {
+                bounds,
+                image,
+                object_fit,
+            } => {
                 h_acc.push_u64(0x24);
                 push_rect(&mut h_acc, bounds);
                 h_acc.push_u64(image.width as u64);
                 h_acc.push_u64(image.height as u64);
                 h_acc.push_u64(image.data.len() as u64);
                 h_acc.push_u64(Arc::as_ptr(&image.data) as usize as u64);
+                h_acc.push_u64(*object_fit as u64);
             }
             DrawCommand::DrawTextFragments { fragments } => {
                 h_acc.push_u64(0x22);
@@ -4327,6 +4339,408 @@ mod gtk_gpu_x11 {
         })
     }
 
+    #[inline]
+    fn rects_approx_eq(a: strata_layout::Rect, b: strata_layout::Rect) -> bool {
+        (a.x - b.x).abs() <= 0.5
+            && (a.y - b.y).abs() <= 0.5
+            && (a.width - b.width).abs() <= 0.5
+            && (a.height - b.height).abs() <= 0.5
+    }
+
+    #[inline]
+    fn rect_overlaps_f64(
+        ax1: f64,
+        ay1: f64,
+        ax2: f64,
+        ay2: f64,
+        bx1: f64,
+        by1: f64,
+        bx2: f64,
+        by2: f64,
+    ) -> bool {
+        ax1 < bx2 && ax2 > bx1 && ay1 < by2 && ay2 > by1
+    }
+
+    /// Verifies that a [`strata_render::compositor::ScrollBlitHint`] is 100% pixel-safe against
+    /// `list` (no non-flat background underneath a transparent scroller, no backdrop-filter/3D
+    /// viewport inside the scroller, and no stationary higher-z overlay painted on top).
+    pub(super) fn validate_scroll_blit_in_display_list(
+        list: &DisplayList,
+        hint: &strata_render::compositor::ScrollBlitHint,
+        w: u32,
+        h: u32,
+        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+    ) -> bool {
+        if hint.dx_px != 0 || hint.dy_px == 0 {
+            return false;
+        }
+        let cb = hint.clip_bounds;
+        if cb.width <= 4.0 || cb.height <= 4.0 {
+            return false;
+        }
+        let cx1 = (cb.x as f64).max(0.0);
+        let cy1 = (cb.y as f64).max(0.0);
+        let cx2 = ((cb.x + cb.width) as f64).min(w as f64);
+        let cy2 = ((cb.y + cb.height) as f64).min(h as f64);
+        if cx2 <= cx1 + 4.0 || cy2 <= cy1 + 4.0 {
+            return false;
+        }
+        if let Some((mc, _)) = cursor_overlay {
+            if mc.fade_opacity > 0.001
+                && rect_overlaps_f64(
+                    (mc.current_x as f64) - 32.0,
+                    (mc.current_y as f64) - 32.0,
+                    (mc.current_x as f64) + 32.0,
+                    (mc.current_y as f64) + 32.0,
+                    cx1,
+                    cy1,
+                    cx2,
+                    cy2,
+                )
+            {
+                return false;
+            }
+        }
+
+        let mut clip_stack: Vec<bool> = Vec::new();
+        let mut transform_depth = 0usize;
+        let mut scroll_clip_depth = 0usize;
+        let mut saw_scroll_clip = false;
+
+        for cmd in list.commands() {
+            match cmd {
+                DrawCommand::PushTransform { .. } => {
+                    transform_depth += 1;
+                }
+                DrawCommand::PopTransform => {
+                    transform_depth = transform_depth.saturating_sub(1);
+                }
+                DrawCommand::PushClip { bounds, .. } => {
+                    let is_match = if scroll_clip_depth > 0 {
+                        true
+                    } else if transform_depth == 0 && rects_approx_eq(*bounds, cb) {
+                        saw_scroll_clip = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if is_match {
+                        scroll_clip_depth += 1;
+                    }
+                    clip_stack.push(is_match);
+                }
+                DrawCommand::PushClipPath { .. } => {
+                    let is_match = scroll_clip_depth > 0;
+                    if is_match {
+                        scroll_clip_depth += 1;
+                    }
+                    clip_stack.push(is_match);
+                }
+                DrawCommand::PopClip | DrawCommand::PopClipPath => {
+                    if let Some(was_match) = clip_stack.pop() {
+                        if was_match {
+                            scroll_clip_depth = scroll_clip_depth.saturating_sub(1);
+                        }
+                    }
+                }
+                DrawCommand::PushOpacity { .. }
+                | DrawCommand::PopOpacity
+                | DrawCommand::PushBlendMode { .. }
+                | DrawCommand::PopBlendMode
+                | DrawCommand::PushIsolation { .. }
+                | DrawCommand::PopIsolation
+                | DrawCommand::PopFilter
+                | DrawCommand::PopBackdropFilter => {}
+                DrawCommand::PushBackdropFilter { bounds, .. } => {
+                    if scroll_clip_depth > 0 {
+                        return false;
+                    }
+                    if rect_overlaps_f64(
+                        bounds.x as f64,
+                        bounds.y as f64,
+                        (bounds.x + bounds.width) as f64,
+                        (bounds.y + bounds.height) as f64,
+                        cx1,
+                        cy1,
+                        cx2,
+                        cy2,
+                    ) {
+                        return false;
+                    }
+                }
+                DrawCommand::PushFilter { bounds, .. } => {
+                    if scroll_clip_depth == 0
+                        && rect_overlaps_f64(
+                            bounds.x as f64 - 8.0,
+                            bounds.y as f64 - 8.0,
+                            (bounds.x + bounds.width) as f64 + 8.0,
+                            (bounds.y + bounds.height) as f64 + 8.0,
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                DrawCommand::DrawViewport3D { bounds, .. } => {
+                    if scroll_clip_depth > 0
+                        || rect_overlaps_f64(
+                            bounds.x as f64,
+                            bounds.y as f64,
+                            (bounds.x + bounds.width) as f64,
+                            (bounds.y + bounds.height) as f64,
+                            cx1,
+                            cy1,
+                            cx2,
+                            cy2,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    if scroll_clip_depth > 0 {
+                        continue;
+                    }
+                    if transform_depth > 0 {
+                        return false;
+                    }
+                    let Some((rx1, ry1, rx2, ry2)) = super::command_paint_rect(cmd) else {
+                        return false;
+                    };
+                    if !rect_overlaps_f64(rx1, ry1, rx2, ry2, cx1, cy1, cx2, cy2) {
+                        continue;
+                    }
+                    if saw_scroll_clip {
+                        // A stationary command outside the scroll clip paints ON TOP of the scroller.
+                        return false;
+                    }
+                    if !hint.opaque_background {
+                        // Beneath a non-opaque scroller, only flat shift-invariant solid fills covering
+                        // the full interior are safe to memmove.
+                        match cmd {
+                            DrawCommand::DrawRect { bounds, .. } => {
+                                if (bounds.x as f64) > cx1 + 0.5
+                                    || (bounds.y as f64) > cy1 + 0.5
+                                    || ((bounds.x + bounds.width) as f64) < cx2 - 0.5
+                                    || ((bounds.y + bounds.height) as f64) < cy2 - 0.5
+                                {
+                                    return false;
+                                }
+                            }
+                            DrawCommand::DrawRoundedRect {
+                                bounds,
+                                border_width,
+                                ..
+                            } => {
+                                let in_x1 = (bounds.x + border_width.left) as f64;
+                                let in_y1 = (bounds.y + border_width.top) as f64;
+                                let in_x2 = (bounds.x + bounds.width - border_width.right) as f64;
+                                let in_y2 =
+                                    (bounds.y + bounds.height - border_width.bottom) as f64;
+                                if in_x1 > cx1 + 0.5
+                                    || in_y1 > cy1 + 0.5
+                                    || in_x2 < cx2 - 0.5
+                                    || in_y2 < cy2 - 0.5
+                                {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+        }
+
+        saw_scroll_clip
+    }
+
+    /// Shifts intact pixels inside `hint.clip_bounds` of `surf` vertically by `hint.dy_px` in-place
+    /// and rasterizes ONLY the newly exposed strip, corner/fractional edge bands, scrollbar thumb
+    /// repair region, and any `extra_dirty_rects` strictly outside the scrolled container.
+    ///
+    /// Returns the list of damaged upload rectangles on success, or `None` if the shift cannot be
+    /// applied cleanly (caller falls back to normal tiled rasterization).
+    pub(super) fn apply_cairo_scroll_blit(
+        surf: &mut cairo::ImageSurface,
+        w: u32,
+        h: u32,
+        transparent_bg: bool,
+        list: &DisplayList,
+        hint: &strata_render::compositor::ScrollBlitHint,
+        extra_dirty_rects: &[(u32, u32, u32, u32)],
+        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+    ) -> Option<Vec<(u32, u32, u32, u32)>> {
+        if hint.dx_px != 0 || hint.dy_px == 0 {
+            return None;
+        }
+        let cb = hint.clip_bounds;
+        let cx1_f = (cb.x.max(0.0).floor() as i32).clamp(0, w as i32);
+        let cy1_f = (cb.y.max(0.0).floor() as i32).clamp(0, h as i32);
+        let cx2_c = ((cb.x + cb.width).min(w as f32).ceil() as i32).clamp(0, w as i32);
+        let cy2_c = ((cb.y + cb.height).min(h as f32).ceil() as i32).clamp(0, h as i32);
+
+        let top_r = hint.clip_radius.top_left.max(hint.clip_radius.top_right).max(0.0);
+        let bot_r = hint
+            .clip_radius
+            .bottom_left
+            .max(hint.clip_radius.bottom_right)
+            .max(0.0);
+        let bx1 = (cb.x.max(0.0).ceil() as i32).clamp(0, w as i32);
+        let bx2 = ((cb.x + cb.width).min(w as f32).floor() as i32).clamp(0, w as i32);
+        let by1 = ((cb.y + top_r).max(0.0).ceil() as i32).clamp(0, h as i32);
+        let by2 = ((cb.y + cb.height - bot_r).min(h as f32).floor() as i32).clamp(0, h as i32);
+
+        let shift_abs = hint.dy_px.abs();
+        if bx2 <= bx1 || by2 <= by1 || shift_abs >= (by2 - by1) {
+            return None;
+        }
+
+        // 1. Shift intact BGRA rows inside (bx1..bx2, by1..by2) in-place with zero Cairo/Pango work.
+        surf.flush();
+        let stride = surf.stride() as usize;
+        {
+            let Ok(mut data) = surf.data() else {
+                return None;
+            };
+            let x_byte_start = (bx1 as usize) * 4;
+            let row_copy_bytes = ((bx2 - bx1) as usize) * 4;
+            let s = shift_abs as usize;
+            let copy_h = (by2 - by1) as usize - s;
+            if hint.dy_px < 0 {
+                // Content shifted UP by `s` rows: copy top-to-bottom.
+                for r in 0..copy_h {
+                    let src_off = ((by1 as usize) + s + r) * stride + x_byte_start;
+                    let dst_off = ((by1 as usize) + r) * stride + x_byte_start;
+                    data.copy_within(src_off..src_off + row_copy_bytes, dst_off);
+                }
+            } else {
+                // Content shifted DOWN by `s` rows: copy bottom-to-top.
+                for r in (0..copy_h).rev() {
+                    let src_off = ((by1 as usize) + r) * stride + x_byte_start;
+                    let dst_off = ((by1 as usize) + s + r) * stride + x_byte_start;
+                    data.copy_within(src_off..src_off + row_copy_bytes, dst_off);
+                }
+            }
+        }
+        surf.mark_dirty();
+
+        // 2. Collect tight repaint rects: exposed strip + edge/corner bands + scrollbar thumb + outside tiles.
+        let mut repaint_rects: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(8 + extra_dirty_rects.len());
+        let mut push_rect = |x1: i32, y1: i32, x2: i32, y2: i32| {
+            let rx1 = x1.clamp(0, w as i32);
+            let ry1 = y1.clamp(0, h as i32);
+            let rx2 = x2.clamp(0, w as i32);
+            let ry2 = y2.clamp(0, h as i32);
+            if rx2 > rx1 && ry2 > ry1 {
+                repaint_rects.push((
+                    rx1 as u32,
+                    ry1 as u32,
+                    (rx2 - rx1) as u32,
+                    (ry2 - ry1) as u32,
+                ));
+            }
+        };
+
+        if hint.dy_px < 0 {
+            push_rect(bx1, by2 - shift_abs, bx2, by2);
+        } else {
+            push_rect(bx1, by1, bx2, by1 + shift_abs);
+        }
+        // Fractional/rounded edge bands around the interior blit box.
+        if by1 > cy1_f {
+            push_rect(cx1_f, cy1_f, cx2_c, by1);
+        }
+        if cy2_c > by2 {
+            push_rect(cx1_f, by2, cx2_c, cy2_c);
+        }
+        if bx1 > cx1_f {
+            push_rect(cx1_f, by1, bx1, by2);
+        }
+        if cx2_c > bx2 {
+            push_rect(bx2, by1, cx2_c, by2);
+        }
+
+        // Scrollbar thumb repair rects: old thumb (both shifted ghost & original) + new thumb.
+        let mut thumb_union: Option<(i32, i32, i32, i32)> = None;
+        let mut include_thumb = |r: strata_layout::Rect, y_offset: i32| {
+            let tx1 = (r.x.floor() as i32 - 6).max(cx1_f);
+            let ty1 = ((r.y.floor() as i32) + y_offset - 2).max(cy1_f);
+            let tx2 = ((r.x + r.width).ceil() as i32 + 4).min(cx2_c);
+            let ty2 = (((r.y + r.height).ceil() as i32) + y_offset + 2).min(cy2_c);
+            if tx2 > tx1 && ty2 > ty1 {
+                thumb_union = Some(match thumb_union {
+                    Some((ux1, uy1, ux2, uy2)) => {
+                        (ux1.min(tx1), uy1.min(ty1), ux2.max(tx2), uy2.max(ty2))
+                    }
+                    None => (tx1, ty1, tx2, ty2),
+                });
+            }
+        };
+        if let Some(old_tb) = hint.old_thumb_bounds {
+            include_thumb(old_tb, hint.dy_px);
+            include_thumb(old_tb, 0);
+        }
+        if let Some(new_tb) = hint.new_thumb_bounds {
+            include_thumb(new_tb, 0);
+        }
+        if let Some((tx1, ty1, tx2, ty2)) = thumb_union {
+            push_rect(tx1, ty1, tx2, ty2);
+        }
+        repaint_rects.extend_from_slice(extra_dirty_rects);
+
+        // 3. Rasterize each tiny dirty rect with its OWN tight clip so Pango/Cairo culls 99% of commands.
+        {
+            let Ok(cr) = cairo::Context::new(&*surf) else {
+                return None;
+            };
+            cr.set_font_options(&super::parity_font_options());
+            for &(rx, ry, rw, rh) in &repaint_rects {
+                let _ = cr.save();
+                cr.rectangle(rx as f64, ry as f64, rw as f64, rh as f64);
+                cr.clip();
+                if transparent_bg {
+                    cr.set_operator(cairo::Operator::Clear);
+                    let _ = cr.paint();
+                } else {
+                    cr.set_operator(cairo::Operator::Source);
+                    cr.set_source_rgb(0.035, 0.035, 0.043);
+                    let _ = cr.paint();
+                }
+                cr.set_operator(cairo::Operator::Over);
+                super::render_display_list_to_cairo_with_dirty_tiles(&cr, list, true, None);
+                if let Some((mcp_cursor, theme)) = cursor_overlay {
+                    if mcp_cursor.fade_opacity > 0.001 {
+                        theme.render_cairo(
+                            &cr,
+                            mcp_cursor.cursor_icon,
+                            mcp_cursor.current_x,
+                            mcp_cursor.current_y,
+                            mcp_cursor.fade_opacity,
+                            mcp_cursor.is_down,
+                        );
+                    }
+                }
+                let _ = cr.restore();
+            }
+        }
+
+        let mut upload_rects = Vec::with_capacity(1 + extra_dirty_rects.len());
+        if cx2_c > cx1_f && cy2_c > cy1_f {
+            upload_rects.push((
+                cx1_f as u32,
+                cy1_f as u32,
+                (cx2_c - cx1_f) as u32,
+                (cy2_c - cy1_f) as u32,
+            ));
+        }
+        upload_rects.extend_from_slice(extra_dirty_rects);
+        Some(upload_rects)
+    }
+
     fn rasterize_and_upload_overlay(
         state: &mut GtkGpuSurfaceState,
         list: &DisplayList,
@@ -4335,6 +4749,7 @@ mod gtk_gpu_x11 {
         transparent_bg: bool,
         cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
     ) -> bool {
+        let scroll_blit_hint = super::PENDING_SCROLL_BLIT.with(|b| b.take());
         state.last_transparent_bg = transparent_bg;
         let needs_new_surf = state
             .overlay_surface
@@ -4417,6 +4832,77 @@ mod gtk_gpu_x11 {
             if dirty_tiles_count == 0 {
                 return true;
             }
+
+            // Fast scroll-blit path: shift intact scrolled interior pixels in-place and rasterize
+            // only the tiny newly exposed edge strip + scrollbar thumb (+ any unrelated dirty tiles).
+            if let Some(hint) = scroll_blit_hint {
+                if validate_scroll_blit_in_display_list(list, &hint, w, h, cursor_overlay) {
+                    let cb = hint.clip_bounds;
+                    let sx1 = cb.x.max(0.0).floor() as u32;
+                    let sy1 = cb.y.max(0.0).floor() as u32;
+                    let sx2 = (cb.x + cb.width).min(w as f32).ceil() as u32;
+                    let sy2 = (cb.y + cb.height).min(h as f32).ceil() as u32;
+                    let mut extra_outside: Vec<(u32, u32, u32, u32)> = Vec::new();
+                    let mut partial_border_conflict = false;
+                    for r in 0..rows {
+                        let ty1 = (r * OVERLAY_TILE_PX) as u32;
+                        let ty2 = (((r + 1) * OVERLAY_TILE_PX) as u32).min(h);
+                        let row_off = r * cols;
+                        for c in 0..cols {
+                            let idx = row_off + c;
+                            if state.new_tile_hashes[idx] == state.last_tile_hashes[idx] {
+                                continue;
+                            }
+                            let tx1 = (c * OVERLAY_TILE_PX) as u32;
+                            let tx2 = (((c + 1) * OVERLAY_TILE_PX) as u32).min(w);
+                            let overlaps_scroll = tx1 < sx2 && tx2 > sx1 && ty1 < sy2 && ty2 > sy1;
+                            if !overlaps_scroll {
+                                extra_outside.push((tx1, ty1, tx2 - tx1, ty2 - ty1));
+                            } else if extra_outside.len() > 32 {
+                                partial_border_conflict = true;
+                                break;
+                            }
+                        }
+                        if partial_border_conflict {
+                            break;
+                        }
+                    }
+                    if !partial_border_conflict {
+                        if let Some((_, _, ref mut surf)) = state.overlay_surface {
+                            if let Some(upload_rects) = apply_cairo_scroll_blit(
+                                surf,
+                                w,
+                                h,
+                                transparent_bg,
+                                list,
+                                &hint,
+                                &extra_outside,
+                                cursor_overlay,
+                            ) {
+                                surf.flush();
+                                let stride = surf.stride() as usize;
+                                if let Ok(data) = surf.data() {
+                                    state.presenter.upload_ui_overlay_bgra_rects(
+                                        w,
+                                        h,
+                                        stride,
+                                        &data,
+                                        &upload_rects,
+                                        &mut state.upload_scratch,
+                                    );
+                                    std::mem::swap(
+                                        &mut state.last_tile_hashes,
+                                        &mut state.new_tile_hashes,
+                                    );
+                                    state.last_overlay_hash = None;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if dirty_tiles_count * 4 <= total_tiles * 3 {
                 let Some((_, _, ref mut surf)) = state.overlay_surface else {
                     return false;
@@ -4634,6 +5120,11 @@ mod gtk_gpu_x11 {
                     state.last_viewports = viewports;
                     state.overlay_uploaded = true;
                     super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                    if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                        matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                    }) {
+                        super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                    }
                     return crate::GpuPresentTimings {
                         presented: true,
                         raster_2d,
@@ -4696,6 +5187,11 @@ mod gtk_gpu_x11 {
             {
                 Ok((wgpu_3d_submit, swapchain_present)) => {
                     super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                    if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                        matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                    }) {
+                        super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                    }
                     crate::GpuPresentTimings {
                         presented: true,
                         raster_2d,
@@ -4731,6 +5227,11 @@ mod gtk_gpu_x11 {
             {
                 Ok((wgpu_3d_submit, swapchain_present)) => {
                     super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                    if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                        matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                    }) {
+                        super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                    }
                     crate::GpuPresentTimings {
                         presented: true,
                         raster_2d: std::time::Duration::ZERO,
@@ -5427,6 +5928,63 @@ thread_local! {
     static IS_CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LAST_SCROLL_POINTER_POS: std::cell::Cell<Option<(f32, f32)>> =
         const { std::cell::Cell::new(None) };
+    /// Set to `true` when the active GTK scroll event originates from a continuous/high-res
+    /// input source (touchpad, touchscreen, trackpoint, or fractional high-res wheel).
+    static LAST_SCROLL_IS_CONTINUOUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional pixel-exact scroll blit hint for the upcoming Cairo overlay upload.
+    static PENDING_SCROLL_BLIT: std::cell::Cell<Option<strata_render::compositor::ScrollBlitHint>> =
+        const { std::cell::Cell::new(None) };
+    /// Set to `true` whenever `gtk_gpu_x11` presents a hardware VSync (`Fifo` / `FifoRelaxed`)
+    /// frame during the current event/tick. Cleared immediately before the next `AnimationTick`.
+    static CURR_TICK_VSYNC_PRESENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Snapshot of whether the immediately preceding tick presented a hardware VSync frame.
+    static PREV_TICK_VSYNC_PRESENTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Latched when `gdk::FrameClock` empirically ticks significantly slower than the monitor's
+    /// native refresh interval (e.g., X11 `GdkFrameClockIdle` falling back to 60 Hz on 144 Hz).
+    static FRAME_CLOCK_EMPIRICAL_SLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns `true` when the immediately preceding tick presented a hardware VSync (`Fifo` /
+/// `FifoRelaxed`) swapchain frame, allowing VSync-paced animation loops to stay locked to
+/// hardware VBlank without 60 Hz `GdkFrameClockIdle` throttling or 1 ms timer rounding jitter.
+pub fn gtk_prev_tick_vsync_presented() -> bool {
+    PREV_TICK_VSYNC_PRESENTED.with(|v| v.get())
+}
+
+/// Returns `true` only when `gdk::FrameClock`'s reported refresh interval matches the monitor's
+/// native refresh interval (within 15% tolerance).
+///
+/// Rejects `GdkFrameClockIdle`'s hardcoded 60 Hz (`16667 us`) fallback on high-refresh X11
+/// displays (e.g., 144 Hz = `6944 us`), preventing `da.add_tick_callback` from capping smooth
+/// animations and 3D camera glides to 60 FPS.
+#[inline]
+fn gdk_frame_clock_matches_monitor_refresh(
+    clock_refresh_us: i64,
+    primary_refresh: std::time::Duration,
+) -> bool {
+    if clock_refresh_us <= 0 {
+        return false;
+    }
+    let primary_us = primary_refresh.as_micros() as f64;
+    if primary_us <= 0.0 {
+        return false;
+    }
+    (clock_refresh_us as f64) <= primary_us * 1.15
+}
+
+/// Returns `true` when continuous hardware VSync (`Fifo` / `FifoRelaxed`) presentation should
+/// self-pace the next animation tick via `idle_add_local_full` so Vulkan VBlank drives exact
+/// native refresh cadence with zero idle spin once frames become `Unchanged`.
+#[inline]
+fn should_use_vsync_idle_pacing(
+    delay: std::time::Duration,
+    primary_refresh: std::time::Duration,
+    last_tick_vsync_presented: bool,
+    active_vsync: bool,
+) -> bool {
+    last_tick_vsync_presented
+        && active_vsync
+        && delay <= primary_refresh.saturating_add(std::time::Duration::from_millis(1))
 }
 
 /// Returns and clears the pointer `(x, y)` recorded directly from the active GTK scroll event,
@@ -5434,6 +5992,18 @@ thread_local! {
 /// synthetic `PlatformEvent::MouseMove`.
 pub fn gtk_take_scroll_pointer_pos() -> Option<(f32, f32)> {
     LAST_SCROLL_POINTER_POS.with(|p| p.take())
+}
+
+/// Returns and clears whether the active GTK scroll event originated from a continuous or
+/// high-resolution input device (touchpad, touchscreen, trackpoint, or fractional high-res wheel)
+/// that should track 1:1 on VSync rather than routing through the discrete wheel spring.
+pub fn gtk_take_scroll_is_continuous() -> bool {
+    LAST_SCROLL_IS_CONTINUOUS.with(|c| c.replace(false))
+}
+
+/// Supplies an optional pixel-exact scroll blit hint for the upcoming GTK/Cairo overlay upload.
+pub fn gtk_set_pending_scroll_blit(hint: Option<strata_render::compositor::ScrollBlitHint>) {
+    PENDING_SCROLL_BLIT.with(|b| b.set(hint));
 }
 
 /// Returns true if the native GTK window is in the process of closing.
@@ -5868,19 +6438,31 @@ fn resolve_gtk_keycode(key_name: &str, hardware_keycode: u16) -> crate::events::
 pub(super) const GTK_DISCRETE_WHEEL_STEP_PX: f32 = 64.0;
 pub(super) const GTK_TOUCHPAD_SCROLL_SCALE_PX: f32 = 40.0;
 
+/// Calibrates GTK scroll deltas and classifies whether the event comes from a continuous or
+/// high-resolution source (`Touchpad`/`Touchscreen`/`Trackpoint` or fractional `REL_WHEEL_HI_RES`
+/// mouse wheel deltas) versus a discrete notched mouse wheel (`±1.0` detents).
+///
+/// Returns `(dx_px, dy_px, is_continuous, is_fractional_hires_mouse)`.
 #[inline]
-pub(super) fn compute_gtk_scroll_deltas(
+pub(super) fn classify_gtk_scroll_event(
     smooth_deltas: Option<(f64, f64)>,
     direction: gtk::gdk::ScrollDirection,
     is_stop: bool,
     is_continuous_device: bool,
-) -> Option<(f32, f32)> {
+    recent_hires_mouse: bool,
+) -> Option<(f32, f32, bool, bool)> {
     if is_stop {
         return None;
     }
+    let mut is_fractional_hires_mouse = false;
     let (dx, dy) = if let Some((smooth_dx, smooth_dy)) = smooth_deltas {
         if !smooth_dx.is_finite() || !smooth_dy.is_finite() {
             return None;
+        }
+        if !is_continuous_device {
+            let frac_x = smooth_dx.abs() > 1e-4 && (smooth_dx - smooth_dx.round()).abs() > 0.02;
+            let frac_y = smooth_dy.abs() > 1e-4 && (smooth_dy - smooth_dy.round()).abs() > 0.02;
+            is_fractional_hires_mouse = frac_x || frac_y;
         }
         let scale = if is_continuous_device {
             GTK_TOUCHPAD_SCROLL_SCALE_PX
@@ -5900,7 +6482,22 @@ pub(super) fn compute_gtk_scroll_deltas(
     if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
         return None;
     }
-    Some((dx, dy))
+    let is_continuous = is_continuous_device
+        || is_fractional_hires_mouse
+        || (recent_hires_mouse && smooth_deltas.is_some());
+    Some((dx, dy, is_continuous, is_fractional_hires_mouse))
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn compute_gtk_scroll_deltas(
+    smooth_deltas: Option<(f64, f64)>,
+    direction: gtk::gdk::ScrollDirection,
+    is_stop: bool,
+    is_continuous_device: bool,
+) -> Option<(f32, f32)> {
+    classify_gtk_scroll_event(smooth_deltas, direction, is_stop, is_continuous_device, false)
+        .map(|(dx, dy, _, _)| (dx, dy))
 }
 
 /// Deduplicates colliding X11/XInput2 smooth and discrete scroll events emitted with the same
@@ -5927,6 +6524,9 @@ pub(super) fn should_dedup_discrete_scroll_event(
 /// returning `~6.944 ms`). Falls back to `16 ms` (~60 Hz) when GDK is not initialized or the
 /// display server does not report a positive refresh rate.
 pub fn gtk_primary_refresh_interval() -> std::time::Duration {
+    if !gtk::is_initialized() || !gtk::is_initialized_main_thread() {
+        return std::time::Duration::from_millis(16);
+    }
     use gtk::gdk::prelude::MonitorExt;
     if let Some(display) = gtk::gdk::Display::default() {
         let monitor = CURRENT_GTK_WINDOW
@@ -6152,6 +6752,7 @@ where
             | gtk::gdk::EventMask::STRUCTURE_MASK
             | gtk::gdk::EventMask::ENTER_NOTIFY_MASK
             | gtk::gdk::EventMask::LEAVE_NOTIFY_MASK
+            | gtk::gdk::EventMask::SCROLL_MASK
             | gtk::gdk::EventMask::SMOOTH_SCROLL_MASK,
     );
     drawing_area.set_can_focus(true);
@@ -6259,13 +6860,21 @@ where
             }
             TickRearmDecision::ArmAt(target, d) => (target, d),
         };
+        let primary_refresh = gtk_primary_refresh_interval();
+        let active_vsync = gtk_active_present_mode_is_vsync() == Some(true);
+        let vsync_idle_pace = should_use_vsync_idle_pacing(
+            delay,
+            primary_refresh,
+            CURR_TICK_VSYNC_PRESENTED.with(|v| v.get()),
+            active_vsync,
+        );
         let next_gen = tick_gen.get().wrapping_add(1);
         tick_gen.set(next_gen);
-        armed_deadline.set(Some(target_deadline));
+        armed_deadline.set(Some(if vsync_idle_pace { now } else { target_deadline }));
         let armed_tick = armed_deadline.clone();
         let tick_gen_run = tick_gen.clone();
 
-        if delay.is_zero() {
+        if delay.is_zero() || vsync_idle_pace {
             let mut run_opt = Some(move || {
                 if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
                     return;
@@ -6274,6 +6883,8 @@ where
                 let Some(on_event_strong) = on_event.upgrade() else {
                     return;
                 };
+                let prev_vsync = CURR_TICK_VSYNC_PRESENTED.with(|v| v.replace(false));
+                PREV_TICK_VSYNC_PRESENTED.with(|v| v.set(prev_vsync));
                 let tick_ev = crate::events::PlatformEvent::AnimationTick;
                 let changed = (on_event_strong.borrow_mut())(&tick_ev);
                 if changed {
@@ -6283,7 +6894,7 @@ where
                 arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick);
             });
             // Must be strictly greater (lower priority) than GTK_PRIORITY_RESIZE (110)
-            // and GDK_PRIORITY_REDRAW (120) so continuous 0ms wakeups cannot starve
+            // and GDK_PRIORITY_REDRAW (120) so continuous 0ms/VSync wakeups cannot starve
             // initial/pending layout or connect_draw, while still beating DEFAULT_IDLE (200).
             const ZERO_DELAY_TICK_PRIORITY: i32 = 130;
             gtk::glib::idle_add_local_full(
@@ -6298,25 +6909,58 @@ where
         } else {
             use gtk::prelude::WidgetExt;
             let use_frame_clock = delay <= FRAME_CLOCK_SYNC_MAX_DELAY
+                && !FRAME_CLOCK_EMPIRICAL_SLOW.with(|s| s.get())
                 && da.is_realized()
                 && da.is_mapped()
-                && da.frame_clock().is_some();
+                && da.frame_clock().is_some_and(|fc| {
+                    let (refresh_us, _) = fc.refresh_info(fc.frame_time());
+                    gdk_frame_clock_matches_monitor_refresh(refresh_us, primary_refresh)
+                });
             if use_frame_clock {
-                let frame_clock_tol = (gtk_primary_refresh_interval() / 3)
-                    .min(std::time::Duration::from_micros(1_200));
+                let frame_clock_tol =
+                    (primary_refresh / 3).min(std::time::Duration::from_micros(1_200));
+                let slow_threshold = primary_refresh.mul_f32(1.35);
                 let current_deadline = std::cell::Cell::new(target_deadline);
-                da.add_tick_callback(move |widget, _frame_clock| {
+                let last_cb_instant: std::cell::Cell<Option<std::time::Instant>> =
+                    std::cell::Cell::new(None);
+                da.add_tick_callback(move |widget, frame_clock| {
                     if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
                         return gtk::glib::ControlFlow::Break;
                     }
                     let now = std::time::Instant::now();
+                    // Re-check GdkFrameClock refresh rate and empirical tick spacing so a
+                    // 60 Hz GdkFrameClockIdle fallback can never throttle a high-refresh monitor.
+                    let (refresh_us, _) = frame_clock.refresh_info(frame_clock.frame_time());
+                    let clock_slow = !gdk_frame_clock_matches_monitor_refresh(
+                        refresh_us,
+                        primary_refresh,
+                    ) || last_cb_instant
+                        .get()
+                        .is_some_and(|prev| now.duration_since(prev) > slow_threshold);
+                    last_cb_instant.set(Some(now));
+                    if clock_slow {
+                        FRAME_CLOCK_EMPIRICAL_SLOW.with(|s| s.set(true));
+                    }
                     if now + frame_clock_tol < current_deadline.get() {
+                        if clock_slow {
+                            armed_tick.set(None);
+                            arm_next_tick(
+                                widget.clone(),
+                                on_event.clone(),
+                                next_wakeup.clone(),
+                                tick_gen_run.clone(),
+                                armed_tick.clone(),
+                            );
+                            return gtk::glib::ControlFlow::Break;
+                        }
                         return gtk::glib::ControlFlow::Continue;
                     }
                     armed_tick.set(None);
                     let Some(on_event_strong) = on_event.upgrade() else {
                         return gtk::glib::ControlFlow::Break;
                     };
+                    let prev_vsync = CURR_TICK_VSYNC_PRESENTED.with(|v| v.replace(false));
+                    PREV_TICK_VSYNC_PRESENTED.with(|v| v.set(prev_vsync));
                     let tick_ev = crate::events::PlatformEvent::AnimationTick;
                     let changed = (on_event_strong.borrow_mut())(&tick_ev);
                     if changed {
@@ -6326,12 +6970,22 @@ where
                         return gtk::glib::ControlFlow::Break;
                     }
                     let next_delay = (next_wakeup.borrow_mut())();
-                    if let Some(d) = next_delay {
-                        if !d.is_zero() && d <= FRAME_CLOCK_SYNC_MAX_DELAY {
-                            let next_target = std::time::Instant::now() + d;
-                            current_deadline.set(next_target);
-                            armed_tick.set(Some(next_target));
-                            return gtk::glib::ControlFlow::Continue;
+                    let handoff_to_vsync_idle = next_delay.is_some_and(|d| {
+                        should_use_vsync_idle_pacing(
+                            d,
+                            primary_refresh,
+                            CURR_TICK_VSYNC_PRESENTED.with(|v| v.get()),
+                            gtk_active_present_mode_is_vsync() == Some(true),
+                        )
+                    });
+                    if !clock_slow && !handoff_to_vsync_idle {
+                        if let Some(d) = next_delay {
+                            if !d.is_zero() && d <= FRAME_CLOCK_SYNC_MAX_DELAY {
+                                let next_target = std::time::Instant::now() + d;
+                                current_deadline.set(next_target);
+                                armed_tick.set(Some(next_target));
+                                return gtk::glib::ControlFlow::Continue;
+                            }
                         }
                     }
                     arm_next_tick(
@@ -6355,6 +7009,8 @@ where
                         let Some(on_event_strong) = on_event.upgrade() else {
                             return;
                         };
+                        let prev_vsync = CURR_TICK_VSYNC_PRESENTED.with(|v| v.replace(false));
+                        PREV_TICK_VSYNC_PRESENTED.with(|v| v.set(prev_vsync));
                         let tick_ev = crate::events::PlatformEvent::AnimationTick;
                         let changed = (on_event_strong.borrow_mut())(&tick_ev);
                         if changed {
@@ -6434,10 +7090,41 @@ where
             gtk::TargetEntry::new("text/plain", gtk::TargetFlags::OTHER_APP, 1),
         ];
         drawing_area.drag_dest_set(
-            gtk::DestDefaults::ALL,
+            gtk::DestDefaults::DROP,
             &targets,
             gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
         );
+        let on_event_drag_over = on_event_rc.clone();
+        drawing_area.connect_drag_motion(move |widget, context, x, y, time| {
+            context.drag_status(gtk::gdk::DragAction::COPY, time);
+            let hover_ev = crate::events::PlatformEvent::FileDragOver {
+                x: x as f32,
+                y: y as f32,
+            };
+            let mut redraw = false;
+            if let Ok(mut cb) = on_event_drag_over.try_borrow_mut() {
+                if (*cb)(&hover_ev) {
+                    redraw = true;
+                }
+            }
+            if redraw {
+                widget.queue_draw();
+            }
+            true
+        });
+        let on_event_drag_leave = on_event_rc.clone();
+        drawing_area.connect_drag_leave(move |widget, _context, _time| {
+            let leave_ev = crate::events::PlatformEvent::FileDragLeave;
+            let mut redraw = false;
+            if let Ok(mut cb) = on_event_drag_leave.try_borrow_mut() {
+                if (*cb)(&leave_ev) {
+                    redraw = true;
+                }
+            }
+            if redraw {
+                widget.queue_draw();
+            }
+        });
         let on_event_drop = on_event_rc.clone();
         drawing_area.connect_drag_data_received(
             move |widget, context, x, y, selection_data, _info, time| {
@@ -6746,6 +7433,7 @@ where
 
     let on_event_scroll = on_event_rc.clone();
     let last_smooth_scroll_time = std::cell::Cell::new(None::<u32>);
+    let last_hires_mouse_time = std::cell::Cell::new(None::<std::time::Instant>);
     drawing_area.connect_scroll_event(move |widget, event| {
         use gtk::gdk::prelude::DeviceExt;
         if IS_CLOSING.with(|c| c.get()) {
@@ -6784,19 +7472,28 @@ where
                         | gtk::gdk::InputSource::Trackpoint
                 )
             });
-        let Some((dx, dy)) = compute_gtk_scroll_deltas(
+        let now = std::time::Instant::now();
+        let recent_hires = last_hires_mouse_time
+            .get()
+            .is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(150));
+        let Some((dx, dy, is_continuous, is_hires_sample)) = classify_gtk_scroll_event(
             smooth_deltas,
             direction,
             event.is_stop(),
             is_continuous_device,
+            recent_hires,
         ) else {
             return gtk::glib::Propagation::Proceed;
         };
+        if is_hires_sample {
+            last_hires_mouse_time.set(Some(now));
+        }
 
-        // Pass scroll pointer coordinates directly without firing a synthetic
-        // PlatformEvent::MouseMove (avoids mid-scroll hover recalculation & cursor stalls).
+        // Pass scroll pointer coordinates and device continuity directly without firing a
+        // synthetic PlatformEvent::MouseMove (avoids mid-scroll hover recalculation & cursor stalls).
         let (x, y) = event.position();
         LAST_SCROLL_POINTER_POS.with(|p| p.set(Some((x as f32, y as f32))));
+        LAST_SCROLL_IS_CONTINUOUS.with(|c| c.set(is_continuous));
 
         let scroll_ev = crate::events::PlatformEvent::Scroll {
             delta_x: dx,
@@ -6806,6 +7503,7 @@ where
 
         let redraw = (on_event_scroll.borrow_mut())(&scroll_ev);
         LAST_SCROLL_POINTER_POS.with(|p| p.set(None));
+        LAST_SCROLL_IS_CONTINUOUS.with(|c| c.set(false));
         if redraw {
             widget.queue_draw();
         }
@@ -7065,6 +7763,11 @@ where
         let _ = IS_WINDOW_DOCKED.try_with(|d| d.set(false));
         let _ = DRAG_STATE.try_with(|d| d.set(None));
         let _ = LAST_SCROLL_POINTER_POS.try_with(|p| p.set(None));
+        let _ = LAST_SCROLL_IS_CONTINUOUS.try_with(|c| c.set(false));
+        let _ = PENDING_SCROLL_BLIT.try_with(|b| b.set(None));
+        let _ = CURR_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
+        let _ = PREV_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
+        let _ = FRAME_CLOCK_EMPIRICAL_SLOW.try_with(|s| s.set(false));
         let _old_win = CURRENT_GTK_WINDOW
             .try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
         let _old_cb = EVENT_DISPATCH_CALLBACK
@@ -8057,6 +8760,312 @@ mod frameless_resize_tests {
         super::gtk_gpu_x11::destroy_active();
         super::gtk_gpu_x11::destroy_active();
         assert!(!super::gtk_gpu_x11::is_active());
+    }
+
+    #[test]
+    fn test_gdk_frame_clock_rejects_60hz_fallback_on_144hz_monitor() {
+        let refresh_144hz = std::time::Duration::from_nanos(1_000_000_000_000 / 144_003); // ~6944 us
+        let refresh_60hz = std::time::Duration::from_micros(16_667);
+
+        // X11 GdkFrameClockIdle hardcoded 60 Hz (16667 us) must be rejected on a 144 Hz monitor.
+        assert!(!super::gdk_frame_clock_matches_monitor_refresh(
+            16_667,
+            refresh_144hz
+        ));
+        // Unknown/zero clock refresh interval must be rejected.
+        assert!(!super::gdk_frame_clock_matches_monitor_refresh(
+            0,
+            refresh_144hz
+        ));
+        // True native 144 Hz frame clock (~6944 us) is accepted.
+        assert!(super::gdk_frame_clock_matches_monitor_refresh(
+            6_944,
+            refresh_144hz
+        ));
+        // True native 60 Hz frame clock (~16667 us) on a 60 Hz monitor is accepted.
+        assert!(super::gdk_frame_clock_matches_monitor_refresh(
+            16_667,
+            refresh_60hz
+        ));
+    }
+
+    #[test]
+    fn test_vsync_idle_pacing_gates_on_active_present_and_refresh_window() {
+        let refresh_144hz = std::time::Duration::from_micros(6_944);
+        // Active Fifo VSync frame that just presented with next wakeup within 1 refresh period
+        // self-paces via idle_add_local_full so Vulkan VBlank drives exact 144 Hz cadence.
+        assert!(super::should_use_vsync_idle_pacing(
+            std::time::Duration::from_micros(6_100),
+            refresh_144hz,
+            true,
+            true
+        ));
+        // Once on_frame returns Unchanged (no present happened), idle pacing MUST stop (zero spin).
+        assert!(!super::should_use_vsync_idle_pacing(
+            std::time::Duration::from_micros(6_100),
+            refresh_144hz,
+            false,
+            true
+        ));
+        // Explicit slower timer (e.g. 16 ms or 250 ms caret blink) must NOT accelerate to 144 Hz.
+        assert!(!super::should_use_vsync_idle_pacing(
+            std::time::Duration::from_millis(16),
+            refresh_144hz,
+            true,
+            true
+        ));
+        // Uncapped / Immediate surface must not treat present as blocking VBlank pacing.
+        assert!(!super::should_use_vsync_idle_pacing(
+            std::time::Duration::from_micros(6_100),
+            refresh_144hz,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn test_classify_gtk_scroll_event_separates_discrete_wheel_from_touchpad_and_hires_mouse() {
+        use gtk::gdk::ScrollDirection;
+
+        // Standard discrete notched mouse wheel (±1.0 detent) -> NOT continuous (uses smooth spring).
+        let (dx, dy, is_cont, is_hires) = super::classify_gtk_scroll_event(
+            Some((0.0, 1.0)),
+            ScrollDirection::Smooth,
+            false,
+            false,
+            false,
+        )
+        .expect("discrete mouse detent must emit");
+        assert_eq!((dx, dy), (0.0, super::GTK_DISCRETE_WHEEL_STEP_PX));
+        assert!(!is_cont);
+        assert!(!is_hires);
+
+        // Legacy discrete Direction::Down -> NOT continuous.
+        let (_, dy_leg, is_cont_leg, _) =
+            super::classify_gtk_scroll_event(None, ScrollDirection::Down, false, false, false)
+                .expect("legacy discrete scroll must emit");
+        assert_eq!(dy_leg, super::GTK_DISCRETE_WHEEL_STEP_PX);
+        assert!(!is_cont_leg);
+
+        // Touchpad smooth delta -> continuous 1:1 tracking (even if delta happens to be 1.0).
+        let (_, dy_tp, is_cont_tp, _) = super::classify_gtk_scroll_event(
+            Some((0.0, 0.35)),
+            ScrollDirection::Smooth,
+            false,
+            true,
+            false,
+        )
+        .expect("touchpad scroll must emit");
+        assert!((dy_tp - 14.0).abs() < 1e-3);
+        assert!(is_cont_tp);
+
+        // High-resolution mouse wheel (fractional detent e.g. 1/12 or 0.25) -> continuous 1:1 tracking!
+        let (_, dy_hr, is_cont_hr, is_hires_hr) = super::classify_gtk_scroll_event(
+            Some((0.0, 0.25)),
+            ScrollDirection::Smooth,
+            false,
+            false,
+            false,
+        )
+        .expect("high-res mouse wheel must emit");
+        assert!((dy_hr - 16.0).abs() < 1e-3);
+        assert!(is_cont_hr);
+        assert!(is_hires_hr);
+
+        // Occasional 1.0 packet during an active high-res mouse spin stays continuous via hysteresis.
+        let (_, _, is_cont_hyst, _) = super::classify_gtk_scroll_event(
+            Some((0.0, 1.0)),
+            ScrollDirection::Smooth,
+            false,
+            false,
+            true,
+        )
+        .expect("hysteresis packet must emit");
+        assert!(is_cont_hyst);
+    }
+
+    #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+    #[test]
+    fn test_cairo_scroll_blit_matches_full_rasterization_byte_for_byte() {
+        use strata_layout::Rect;
+        use strata_render::compositor::{DisplayList, DrawCommand, ScrollBlitHint};
+        use strata_style::types::{BorderRadius, Color, EdgeInsets};
+
+        let w = 240u32;
+        let h = 220u32;
+        let clip_rect = Rect::new(10.0, 20.0, 200.0, 180.0);
+        let clip_radius = BorderRadius::all(6.0);
+
+        let build_list = |scroll_y: f32, thumb_y: f32, with_top_overlay: bool| -> DisplayList {
+            let mut list = DisplayList::new();
+            // Window solid backdrop
+            list.push(DrawCommand::DrawRect {
+                bounds: Rect::new(0.0, 0.0, w as f32, h as f32),
+                color: Color::rgba(15, 23, 42, 255),
+            });
+            // Scroller container background
+            list.push(DrawCommand::DrawRoundedRect {
+                bounds: clip_rect,
+                color: Color::rgba(30, 41, 59, 255),
+                border_radius: clip_radius,
+                border_width: EdgeInsets::all(0.0),
+                border_color: None,
+            });
+            // Scroller clipped interior
+            list.push(DrawCommand::PushClip {
+                bounds: clip_rect,
+                radius: clip_radius,
+            });
+            for i in 0..14 {
+                let row_y = clip_rect.y + 8.0 + (i as f32) * 24.0 - scroll_y;
+                list.push(DrawCommand::DrawRoundedRect {
+                    bounds: Rect::new(clip_rect.x + 8.0, row_y, 170.0, 20.0),
+                    color: if i % 2 == 0 {
+                        Color::rgba(51, 65, 85, 255)
+                    } else {
+                        Color::rgba(39, 52, 73, 255)
+                    },
+                    border_radius: BorderRadius::all(3.0),
+                    border_width: EdgeInsets::all(0.0),
+                    border_color: None,
+                });
+                list.push(DrawCommand::DrawText {
+                    text: format!("Channel Row {i:02}"),
+                    origin: (clip_rect.x + 14.0, row_y + 14.0),
+                    font_size: 12.0,
+                    font_weight: strata_style::types::FontWeight::Normal,
+                    font_family: strata_primitives::AtomId(0),
+                    color: Color::rgba(226, 232, 240, 255),
+                    bounds_width: Some(150.0),
+                    bounds_height: Some(20.0),
+                    line_height: 16.0,
+                    text_align: strata_style::types::TextAlign::Left,
+                    is_monospace: false,
+                });
+            }
+            list.push(DrawCommand::PopClip);
+            // Hoisted scrollbar thumb clipped to the same clip_rect
+            list.push(DrawCommand::PushClip {
+                bounds: clip_rect,
+                radius: clip_radius,
+            });
+            list.push(DrawCommand::DrawRoundedRect {
+                bounds: Rect::new(clip_rect.x + clip_rect.width - 8.0, thumb_y, 5.0, 44.0),
+                color: Color::rgba(255, 255, 255, 110),
+                border_radius: BorderRadius::all(2.5),
+                border_width: EdgeInsets::all(0.0),
+                border_color: None,
+            });
+            list.push(DrawCommand::PopClip);
+
+            if with_top_overlay {
+                list.push(DrawCommand::DrawRect {
+                    bounds: Rect::new(40.0, 60.0, 80.0, 30.0),
+                    color: Color::rgba(239, 68, 68, 220),
+                });
+            }
+            list
+        };
+
+        let render_full = |list: &DisplayList| -> cairo::ImageSurface {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32)
+                .expect("create surface");
+            {
+                let cr = cairo::Context::new(&surf).expect("create context");
+                cr.set_font_options(&super::parity_font_options());
+                cr.set_operator(cairo::Operator::Source);
+                cr.set_source_rgb(0.035, 0.035, 0.043);
+                let _ = cr.paint();
+                cr.set_operator(cairo::Operator::Over);
+                super::render_display_list_to_cairo_impl(&cr, list, true);
+            }
+            surf.flush();
+            surf
+        };
+
+        let list_0 = build_list(0.0, 24.0, false);
+        let list_down = build_list(7.0, 27.0, false);
+        let list_up = build_list(2.0, 25.0, false);
+        let list_overlay = build_list(7.0, 27.0, true);
+
+        let hint_down = ScrollBlitHint {
+            clip_bounds: clip_rect,
+            clip_radius,
+            dx_px: 0,
+            dy_px: -7,
+            old_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 24.0, 5.0, 44.0)),
+            new_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 27.0, 5.0, 44.0)),
+            opaque_background: true,
+        };
+        assert!(
+            super::gtk_gpu_x11::validate_scroll_blit_in_display_list(
+                &list_down, &hint_down, w, h, None
+            ),
+            "clean scroll container must validate for Cairo scroll-blit"
+        );
+        assert!(
+            !super::gtk_gpu_x11::validate_scroll_blit_in_display_list(
+                &list_overlay, &hint_down, w, h, None
+            ),
+            "higher-z overlay sitting on top of scroll container must reject scroll-blit"
+        );
+
+        let mut surf_blit = render_full(&list_0);
+        let upload_rects = super::gtk_gpu_x11::apply_cairo_scroll_blit(
+            &mut surf_blit,
+            w,
+            h,
+            false,
+            &list_down,
+            &hint_down,
+            &[],
+            None,
+        )
+        .expect("scroll-down blit must succeed");
+        assert!(!upload_rects.is_empty());
+        surf_blit.flush();
+
+        let mut surf_ref_down = render_full(&list_down);
+        {
+            let blit_bytes = surf_blit.data().expect("blit data");
+            let ref_bytes = surf_ref_down.data().expect("ref data");
+            assert_eq!(
+                &*blit_bytes, &*ref_bytes,
+                "Scroll-down Cairo scroll-blit must match fresh full rasterization byte-for-byte"
+            );
+        }
+
+        // Now scroll UP (+5 px, content shifts down by +5) and verify byte-for-byte parity again!
+        let hint_up = ScrollBlitHint {
+            clip_bounds: clip_rect,
+            clip_radius,
+            dx_px: 0,
+            dy_px: 5,
+            old_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 27.0, 5.0, 44.0)),
+            new_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 25.0, 5.0, 44.0)),
+            opaque_background: true,
+        };
+        super::gtk_gpu_x11::apply_cairo_scroll_blit(
+            &mut surf_blit,
+            w,
+            h,
+            false,
+            &list_up,
+            &hint_up,
+            &[],
+            None,
+        )
+        .expect("scroll-up blit must succeed");
+        surf_blit.flush();
+        let mut surf_ref_up = render_full(&list_up);
+        {
+            let blit_bytes = surf_blit.data().expect("blit data up");
+            let ref_bytes = surf_ref_up.data().expect("ref data up");
+            assert_eq!(
+                &*blit_bytes, &*ref_bytes,
+                "Scroll-up Cairo scroll-blit must match fresh full rasterization byte-for-byte"
+            );
+        }
     }
 }
 

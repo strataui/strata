@@ -518,9 +518,30 @@ where
     if let (Some(px), Some(py)) = (x, y) {
         out.merge(exec_mcp_move(runtime, px, py, false, user_event_hook));
     }
-    for _ in 0..count.max(1) {
+    for click_idx in 0..count.max(1) {
         out.merge(exec_mcp_down(runtime, button, None, None, user_event_hook));
         out.merge(exec_mcp_up(runtime, button, None, None, user_event_hook));
+        if click_idx % 2 == 1 && button == MouseButton::Left {
+            let (px, py) = current_mcp_pointer_pos(runtime);
+            let dbl_ev = PlatformEvent::DoubleClick {
+                button,
+                x: px,
+                y: py,
+            };
+            let (intercepted, h_rb, h_rd) =
+                dispatch_synthetic_event_to_hook(runtime, &dbl_ev, user_event_hook);
+            out.merge(McpDrainOutcome {
+                needs_rebuild: h_rb,
+                needs_redraw: h_rd,
+            });
+            if !intercepted {
+                let (rb, rd) = runtime.mcp_dispatch_dblclick_outcome(px, py);
+                out.merge(McpDrainOutcome {
+                    needs_rebuild: rb,
+                    needs_redraw: rd,
+                });
+            }
+        }
     }
     out
 }
@@ -890,6 +911,26 @@ where
                 out,
             )
         }
+        "mouse_double_click" => {
+            let x = params.get("x").and_then(|v| v.as_f64()).map(|f| f as f32);
+            let y = params.get("y").and_then(|v| v.as_f64()).map(|f| f as f32);
+            let btn_str = params
+                .get("button")
+                .and_then(|b| b.as_str())
+                .unwrap_or("left");
+            let button = parse_mouse_button(btn_str);
+
+            let out = exec_mcp_click(runtime, button, x, y, 2, user_event_hook);
+            (
+                Ok(json!({
+                    "clicked": true,
+                    "double_clicked": true,
+                    "needs_rebuild": out.needs_rebuild,
+                    "needs_redraw": out.needs_redraw,
+                })),
+                out,
+            )
+        }
         "mouse_down" => {
             let x = params.get("x").and_then(|v| v.as_f64()).map(|f| f as f32);
             let y = params.get("y").and_then(|v| v.as_f64()).map(|f| f as f32);
@@ -983,20 +1024,24 @@ where
         "inspect_element" => {
             let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let (tag, classes, bounds, text, cursor_icon) = runtime.mcp_inspect_element(x, y);
+            let info = runtime.mcp_inspect_element_details(x, y);
 
             (
                 Ok(json!({
-                    "tag": tag,
-                    "classes": classes,
+                    "tag": info.tag,
+                    "element_id": info.element_id,
+                    "title": info.title,
+                    "aria_label": info.aria_label,
+                    "data": info.data,
+                    "classes": info.classes,
                     "bounds": {
-                        "x": bounds.x,
-                        "y": bounds.y,
-                        "width": bounds.width,
-                        "height": bounds.height,
+                        "x": info.bounds.x,
+                        "y": info.bounds.y,
+                        "width": info.bounds.width,
+                        "height": info.bounds.height,
                     },
-                    "text": text,
-                    "cursor_icon": format!("{:?}", cursor_icon),
+                    "text": info.text,
+                    "cursor_icon": format!("{:?}", info.cursor_icon),
                 })),
                 clean,
             )
@@ -1054,6 +1099,22 @@ where
                             x,
                             y,
                             count,
+                            user_event_hook,
+                        ));
+                        executed += 1;
+                    }
+                    "double_click" => {
+                        let x = act.get("x").and_then(|v| v.as_f64()).map(|f| f as f32);
+                        let y = act.get("y").and_then(|v| v.as_f64()).map(|f| f as f32);
+                        let btn = parse_mouse_button(
+                            act.get("button").and_then(|b| b.as_str()).unwrap_or("left"),
+                        );
+                        batch_outcome.merge(exec_mcp_click(
+                            runtime,
+                            btn,
+                            x,
+                            y,
+                            2,
                             user_event_hook,
                         ));
                         executed += 1;

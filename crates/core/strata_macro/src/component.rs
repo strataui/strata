@@ -6,13 +6,16 @@
 //! `strata_dom::ComponentScopeGuard` so React-style hooks persist per component instance.
 
 use crate::cursor::TokenCursor;
-use proc_macro::{Delimiter, TokenStream, TokenTree};
+use proc_macro::{Delimiter, Group, TokenStream, TokenTree};
 
 #[derive(Debug, Clone)]
 enum ParamDefault {
     None,
     TraitDefault,
-    Expr(String),
+    Expr {
+        text: String,
+        tokens: TokenStream,
+    },
 }
 
 struct ParamInfo {
@@ -21,8 +24,8 @@ struct ParamInfo {
     is_option: bool,
     is_option_string: bool,
     default: ParamDefault,
-    /// Parameter tokens with `#[prop(...)]` stripped, ready to emit in the `fn` signature.
-    clean_param_code: String,
+    /// Original parameter tokens with only `#[prop(...)]` stripped, preserving source spans.
+    clean_param_tokens: Vec<TokenTree>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,24 +169,28 @@ impl ParsedGenerics {
 pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut cursor = TokenCursor::new(item.clone());
 
-    // 1. Consume leading outer attributes (e.g. `#[allow(...)]`, `#[doc = "..."]`)
-    let mut outer_attrs = Vec::new();
+    // 1. Consume leading outer attributes (e.g. `#[allow(...)]`, `#[doc = "..."]`), preserving spans
+    let mut outer_attr_tokens: Vec<TokenTree> = Vec::new();
     while cursor.peek_punct('#') {
         let hash = cursor.next().unwrap();
-        outer_attrs.push(hash.to_string());
+        outer_attr_tokens.push(hash);
         if let Some(g) = cursor.consume_group(Delimiter::Bracket) {
-            outer_attrs.push(format!("[{}]", g.stream()));
+            outer_attr_tokens.push(TokenTree::Group(g));
         }
     }
 
-    // 2. Consume visibility (e.g. `pub` or `pub(crate)`)
+    // 2. Consume visibility (e.g. `pub` or `pub(crate)`), preserving spans
     let mut vis = String::new();
+    let mut vis_tokens: Vec<TokenTree> = Vec::new();
     if cursor.peek_ident().as_deref() == Some("pub") {
         vis.push_str("pub");
-        cursor.consume_ident();
+        if let Some(pub_tok) = cursor.next() {
+            vis_tokens.push(pub_tok);
+        }
         if cursor.peek_group(Delimiter::Parenthesis).is_some() {
             let g = cursor.consume_group(Delimiter::Parenthesis).unwrap();
             vis.push_str(&format!("({})", g.stream()));
+            vis_tokens.push(TokenTree::Group(g));
         }
         vis.push(' ');
     }
@@ -192,16 +199,17 @@ pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
     if cursor.peek_ident().as_deref() != Some("fn") {
         return item;
     }
-    cursor.consume_ident(); // consume `fn`
+    let fn_kw_tok = cursor.next().unwrap(); // consume `fn`
 
-    // 4. Function name
-    let fn_name = match cursor.consume_ident() {
-        Some(name) => name,
-        None => return item,
+    // 4. Function name (preserve original Ident span)
+    let fn_name_tok = match cursor.next() {
+        Some(tok @ TokenTree::Ident(_)) => tok,
+        _ => return item,
     };
+    let fn_name = fn_name_tok.to_string();
 
     // 5. Consume optional generics e.g. `<'a, T: Clone + 'static, const N: usize>`
-    let parsed_generics = parse_optional_fn_generics(&mut cursor);
+    let (parsed_generics, generics_tokens) = parse_optional_fn_generics(&mut cursor);
 
     // 6. Parameter list group `(...)`
     let params_group = match cursor.consume_group(Delimiter::Parenthesis) {
@@ -223,33 +231,59 @@ pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
         None => return item,
     };
 
-    let (ret_part, where_clause) = split_ret_and_where(&pre_body_tokens);
+    let (_ret_part, where_clause) = split_ret_and_where(&pre_body_tokens);
 
-    // Reconstruct the function with `#[prop(...)]` stripped and `ComponentScopeGuard` injected
-    // right after any leading inner `#![...]` attributes.
-    let clean_params_joined: String = params
-        .iter()
-        .map(|p| p.clean_param_code.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let (inner_attrs, body_rest) = split_leading_inner_attrs(body_group.stream());
-    let fn_rebuilt = format!(
-        "{outer_attrs}\n{vis}fn {fn_name}{struct_generics}({clean_params}){ret_part}{where_pad}{where_clause} {{\n    {inner_attrs}\n    let __strata_component_scope_guard = strata_dom::ComponentScopeGuard::enter(concat!(module_path!(), \"::\", stringify!({fn_name})));\n    {body_rest}\n}}",
-        outer_attrs = outer_attrs.join("\n"),
-        vis = vis,
-        fn_name = fn_name,
-        struct_generics = parsed_generics.struct_generics(),
-        clean_params = clean_params_joined,
-        ret_part = if ret_part.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", ret_part)
-        },
-        where_pad = if where_clause.is_empty() { "" } else { "\n" },
-        where_clause = where_clause,
-        inner_attrs = inner_attrs,
-        body_rest = body_rest,
+    // Reconstruct the function directly from original TokenTrees so every span in the
+    // signature, parameter types, return type, where clause, and function body is preserved.
+    let mut clean_params_stream = TokenStream::new();
+    for (idx, param) in params.iter().enumerate() {
+        clean_params_stream.extend(param.clean_param_tokens.iter().cloned());
+        if idx + 1 < params.len()
+            && !matches!(
+                param.clean_param_tokens.last(),
+                Some(TokenTree::Punct(p)) if p.as_char() == ','
+            )
+        {
+            clean_params_stream.extend(std::iter::once(TokenTree::Punct(proc_macro::Punct::new(
+                ',',
+                proc_macro::Spacing::Alone,
+            ))));
+        }
+    }
+    let mut rebuilt_params_group = Group::new(Delimiter::Parenthesis, clean_params_stream);
+    rebuilt_params_group.set_span(params_group.span());
+
+    let (inner_attr_tokens, body_rest_tokens) = split_leading_inner_attrs(body_group.stream());
+    let guard_code = format!(
+        "let __strata_component_scope_guard = strata_dom::ComponentScopeGuard::enter(concat!(module_path!(), \"::\", stringify!({fn_name})));",
+        fn_name = fn_name
     );
+    let guard_stream: TokenStream = match guard_code.parse() {
+        Ok(ts) => ts,
+        Err(_) => return item,
+    };
+
+    let mut rebuilt_body_stream = TokenStream::new();
+    rebuilt_body_stream.extend(inner_attr_tokens);
+    rebuilt_body_stream.extend(guard_stream);
+    rebuilt_body_stream.extend(body_rest_tokens);
+    let mut rebuilt_body_group = Group::new(Delimiter::Brace, rebuilt_body_stream);
+    rebuilt_body_group.set_span(body_group.span());
+
+    let allow_component_lints: TokenStream =
+        "#[allow(non_snake_case, clippy::too_many_arguments, clippy::type_complexity)]"
+            .parse()
+            .unwrap();
+    let mut fn_rebuilt_stream = TokenStream::new();
+    fn_rebuilt_stream.extend(allow_component_lints);
+    fn_rebuilt_stream.extend(outer_attr_tokens);
+    fn_rebuilt_stream.extend(vis_tokens);
+    fn_rebuilt_stream.extend(std::iter::once(fn_kw_tok));
+    fn_rebuilt_stream.extend(std::iter::once(fn_name_tok));
+    fn_rebuilt_stream.extend(generics_tokens);
+    fn_rebuilt_stream.extend(std::iter::once(TokenTree::Group(rebuilt_params_group)));
+    fn_rebuilt_stream.extend(pre_body_tokens);
+    fn_rebuilt_stream.extend(std::iter::once(TokenTree::Group(rebuilt_body_group)));
 
     // Generate companion struct and builder
     let builder_name = format!("{}Builder", fn_name);
@@ -265,8 +299,16 @@ pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut builder_setters = Vec::new();
     let mut callback_traits = Vec::new();
     let mut build_args = Vec::new();
+    let mut default_expr_streams: Vec<(String, TokenStream)> = Vec::new();
     let mut has_children_param = false;
     let mut has_key_param = false;
+
+    let mut register_default_expr = |tokens: &TokenStream| -> String {
+        let idx = default_expr_streams.len();
+        let marker = format!("__STRATA_PROP_DEFAULT_EXPR_{idx}__");
+        default_expr_streams.push((marker.clone(), tokens.clone()));
+        marker
+    };
 
     for param in &params {
         if param.name == "children" {
@@ -292,12 +334,18 @@ pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
             ));
             if param.is_option {
                 build_args.push(match &param.default {
-                    ParamDefault::Expr(expr) => format!("self.onclick.or_else(|| ({expr}).into())"),
+                    ParamDefault::Expr { tokens, .. } => {
+                        let expr = register_default_expr(tokens);
+                        format!("self.onclick.or_else(|| ({expr}).into())")
+                    }
                     ParamDefault::TraitDefault | ParamDefault::None => "self.onclick".to_string(),
                 });
             } else {
                 build_args.push(match &param.default {
-                    ParamDefault::Expr(expr) => format!("self.onclick.unwrap_or_else(|| ({expr}))"),
+                    ParamDefault::Expr { tokens, .. } => {
+                        let expr = register_default_expr(tokens);
+                        format!("self.onclick.unwrap_or_else(|| ({expr}))")
+                    }
                     ParamDefault::TraitDefault | ParamDefault::None => format!(
                         "self.onclick.expect(\"Prop `{}` is required for <{}>\")",
                         param.name, fn_name
@@ -375,7 +423,8 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
             ));
             if param.is_option {
                 build_args.push(match &param.default {
-                    ParamDefault::Expr(expr) => {
+                    ParamDefault::Expr { tokens, .. } => {
+                        let expr = register_default_expr(tokens);
                         format!("self.{}.or_else(|| ({expr}).into())", param.name)
                     }
                     ParamDefault::TraitDefault | ParamDefault::None => {
@@ -384,7 +433,8 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
                 });
             } else {
                 build_args.push(match &param.default {
-                    ParamDefault::Expr(expr) => {
+                    ParamDefault::Expr { tokens, .. } => {
+                        let expr = register_default_expr(tokens);
                         format!("self.{}.unwrap_or_else(|| ({expr}))", param.name)
                     }
                     ParamDefault::TraitDefault | ParamDefault::None => format!(
@@ -401,10 +451,13 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
                 name = param.name,
             ));
             build_args.push(match &param.default {
-                ParamDefault::Expr(expr) => format!(
-                    "self.{}.or_else(|| strata_dom::IntoOptionalString::into_optional_string({expr}))",
-                    param.name
-                ),
+                ParamDefault::Expr { tokens, .. } => {
+                    let expr = register_default_expr(tokens);
+                    format!(
+                        "self.{}.or_else(|| strata_dom::IntoOptionalString::into_optional_string({expr}))",
+                        param.name
+                    )
+                }
                 ParamDefault::TraitDefault | ParamDefault::None => format!("self.{}", param.name),
             });
         } else if param.is_option {
@@ -424,9 +477,13 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
                 ));
             }
             build_args.push(match &param.default {
-                ParamDefault::Expr(expr) => {
-                    let trimmed = expr.trim();
-                    if trimmed == "None" || trimmed.starts_with("Some(") || trimmed.starts_with("Some (") {
+                ParamDefault::Expr { text, tokens } => {
+                    let expr = register_default_expr(tokens);
+                    let trimmed = text.trim();
+                    if trimmed == "None"
+                        || trimmed.starts_with("Some(")
+                        || trimmed.starts_with("Some (")
+                    {
                         format!("self.{}.or_else(|| {expr})", param.name)
                     } else if is_numeric_literal(trimmed) {
                         format!("self.{}.or_else(|| Some({expr}))", param.name)
@@ -460,7 +517,8 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
                 ));
             }
             build_args.push(match &param.default {
-                ParamDefault::Expr(expr) => {
+                ParamDefault::Expr { tokens, .. } => {
+                    let expr = register_default_expr(tokens);
                     if is_plain_string(&param.ty) || is_class_list(&param.ty) {
                         format!("self.{}.unwrap_or_else(|| ({expr}).into())", param.name)
                     } else {
@@ -488,7 +546,8 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
     if !has_children_param {
         builder_fields.push("pub children: Option<Vec<strata_dom::NodeBlueprint>>,".to_string());
         default_inits.push("children: None,".to_string());
-        spread_merges.push("if other.children.is_some() { self.children = other.children; }".to_string());
+        spread_merges
+            .push("if other.children.is_some() { self.children = other.children; }".to_string());
         builder_setters.push(format!(
             "#[allow(dead_code)]\n    {vis}fn children(mut self, children: Vec<strata_dom::NodeBlueprint>) -> Self {{\n        self.children = Some(children);\n        self\n    }}",
             vis = vis,
@@ -500,7 +559,8 @@ impl{impl_f_generics} {trait_name}{args_rc_fn} for std::rc::Rc<__F> {where_claus
         builder_fields.push("pub __strata_key: Option<String>,".to_string());
         default_inits.push("__strata_key: None,".to_string());
         spread_merges.push(
-            "if other.__strata_key.is_some() { self.__strata_key = other.__strata_key; }".to_string(),
+            "if other.__strata_key.is_some() { self.__strata_key = other.__strata_key; }"
+                .to_string(),
         );
         builder_setters.push(format!(
             "#[allow(dead_code)]\n    {vis}fn key(mut self, key: impl std::fmt::Display) -> Self {{\n        self.__strata_key = Some(key.to_string());\n        self\n    }}",
@@ -600,18 +660,57 @@ impl{impl_generics} {builder_name}{ty_generics} {where_clause} {{
         build_call = build_call,
     );
 
-    let full_expanded = format!("{}\n{}", fn_rebuilt, companion_code);
+    let companion_stream: TokenStream = match companion_code.parse() {
+        Ok(stream) => {
+            if default_expr_streams.is_empty() {
+                stream
+            } else {
+                splice_placeholder_tokens(stream, &default_expr_streams)
+            }
+        }
+        Err(_) => return item,
+    };
 
-    match full_expanded.parse() {
-        Ok(stream) => stream,
-        Err(_) => item,
-    }
+    let mut out = fn_rebuilt_stream;
+    out.extend(companion_stream);
+    out
 }
 
-fn parse_optional_fn_generics(cursor: &mut TokenCursor) -> ParsedGenerics {
+fn splice_placeholder_tokens(
+    stream: TokenStream,
+    replacements: &[(String, TokenStream)],
+) -> TokenStream {
+    let mut out = TokenStream::new();
+    for tok in stream {
+        match tok {
+            TokenTree::Ident(ref id) => {
+                let s = id.to_string();
+                if let Some((_, replacement)) = replacements.iter().find(|(k, _)| *k == s) {
+                    out.extend(replacement.clone());
+                } else {
+                    out.extend(std::iter::once(tok));
+                }
+            }
+            TokenTree::Group(g) => {
+                let inner = splice_placeholder_tokens(g.stream(), replacements);
+                let mut rebuilt = Group::new(g.delimiter(), inner);
+                rebuilt.set_span(g.span());
+                out.extend(std::iter::once(TokenTree::Group(rebuilt)));
+            }
+            other => out.extend(std::iter::once(other)),
+        }
+    }
+    out
+}
+
+fn parse_optional_fn_generics(cursor: &mut TokenCursor) -> (ParsedGenerics, Vec<TokenTree>) {
     let mut parsed = ParsedGenerics::default();
-    if !cursor.consume_punct('<') {
-        return parsed;
+    let mut raw_tokens: Vec<TokenTree> = Vec::new();
+    if !cursor.peek_punct('<') {
+        return (parsed, raw_tokens);
+    }
+    if let Some(lt) = cursor.next() {
+        raw_tokens.push(lt);
     }
 
     let mut depth = 1usize;
@@ -622,24 +721,31 @@ fn parse_optional_fn_generics(cursor: &mut TokenCursor) -> ParsedGenerics {
         if cursor.peek_punct('<') {
             depth += 1;
             if let Some(tok) = cursor.next() {
+                raw_tokens.push(tok.clone());
                 current.push(tok);
             }
         } else if cursor.peek_punct('>') {
             depth -= 1;
             if depth == 0 {
-                cursor.next();
+                if let Some(tok) = cursor.next() {
+                    raw_tokens.push(tok);
+                }
                 if !current.is_empty() {
                     raw_params.push(std::mem::take(&mut current));
                 }
             } else if let Some(tok) = cursor.next() {
+                raw_tokens.push(tok.clone());
                 current.push(tok);
             }
         } else if cursor.peek_punct(',') && depth == 1 {
-            cursor.next();
+            if let Some(tok) = cursor.next() {
+                raw_tokens.push(tok);
+            }
             if !current.is_empty() {
                 raw_params.push(std::mem::take(&mut current));
             }
         } else if let Some(tok) = cursor.next() {
+            raw_tokens.push(tok.clone());
             current.push(tok);
         }
     }
@@ -689,7 +795,7 @@ fn parse_optional_fn_generics(cursor: &mut TokenCursor) -> ParsedGenerics {
         });
     }
 
-    parsed
+    (parsed, raw_tokens)
 }
 
 fn strip_generic_default(tokens: &[TokenTree]) -> String {
@@ -739,23 +845,23 @@ fn split_ret_and_where(tokens: &[TokenTree]) -> (String, String) {
     }
 }
 
-fn split_leading_inner_attrs(stream: TokenStream) -> (String, String) {
+fn split_leading_inner_attrs(stream: TokenStream) -> (Vec<TokenTree>, Vec<TokenTree>) {
     let mut cursor = TokenCursor::new(stream);
     let mut inner = Vec::new();
     while cursor.peek_punct('#') && cursor.peek_punct_at(1, '!') {
         let hash = cursor.next().unwrap();
         let bang = cursor.next().unwrap();
-        inner.push(hash.to_string());
-        inner.push(bang.to_string());
+        inner.push(hash);
+        inner.push(bang);
         if let Some(g) = cursor.consume_group(Delimiter::Bracket) {
-            inner.push(format!("[{}]", g.stream()));
+            inner.push(TokenTree::Group(g));
         }
     }
-    let mut rest = TokenStream::new();
+    let mut rest = Vec::new();
     while let Some(tok) = cursor.next() {
-        rest.extend(std::iter::once(tok));
+        rest.push(tok);
     }
-    (inner.join(""), rest.to_string())
+    (inner, rest)
 }
 
 fn strip_single_generic_wrapper<'a>(ty: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -989,7 +1095,10 @@ fn parse_prop_attr_default(group_stream: TokenStream) -> ParamDefault {
                 }
                 let expr_str = expr_toks.to_string().trim().to_string();
                 if !expr_str.is_empty() {
-                    return ParamDefault::Expr(expr_str);
+                    return ParamDefault::Expr {
+                        text: expr_str,
+                        tokens: expr_toks,
+                    };
                 }
                 return ParamDefault::TraitDefault;
             }
@@ -1014,12 +1123,12 @@ fn parse_component_params(stream: TokenStream) -> Vec<ParamInfo> {
 
     while !cursor.is_eof() {
         // Consume leading parameter attributes (`#[prop(...)]` is extracted & stripped;
-        // other attributes like `#[allow(...)]` are preserved on the emitted function param).
-        let mut kept_attrs = Vec::new();
+        // other attributes like `#[allow(...)]` are preserved with original spans).
+        let mut clean_param_tokens: Vec<TokenTree> = Vec::new();
         let mut param_default = ParamDefault::None;
 
         while cursor.peek_punct('#') {
-            cursor.consume_punct('#');
+            let hash_tok = cursor.next().unwrap();
             if let Some(g) = cursor.consume_group(Delimiter::Bracket) {
                 let mut attr_cursor = TokenCursor::new(g.stream());
                 if attr_cursor.peek_ident().as_deref() == Some("prop") {
@@ -1031,30 +1140,34 @@ fn parse_component_params(stream: TokenStream) -> Vec<ParamInfo> {
                         }
                     }
                 } else {
-                    kept_attrs.push(format!("#[{}]", g.stream()));
+                    clean_param_tokens.push(hash_tok);
+                    clean_param_tokens.push(TokenTree::Group(g));
                 }
             }
         }
 
         // Optional leading `mut`
-        let has_mut = if cursor.peek_ident().as_deref() == Some("mut") {
-            cursor.consume_ident();
-            true
-        } else {
-            false
-        };
+        if cursor.peek_ident().as_deref() == Some("mut") {
+            if let Some(mut_tok) = cursor.next() {
+                clean_param_tokens.push(mut_tok);
+            }
+        }
 
-        let name = match cursor.consume_ident() {
-            Some(n) => n,
-            None => break,
+        let name_tok = match cursor.next() {
+            Some(tok @ TokenTree::Ident(_)) => tok,
+            _ => break,
         };
+        let name = name_tok.to_string();
+        clean_param_tokens.push(name_tok);
 
-        if !cursor.consume_punct(':') {
+        if !cursor.peek_punct(':') {
             break;
+        }
+        if let Some(colon_tok) = cursor.next() {
+            clean_param_tokens.push(colon_tok);
         }
 
         // Collect type tokens until comma `,` at top level
-        let mut ty_raw_stream = TokenStream::new();
         let mut ty_tokens = Vec::new();
         let mut angle_depth = 0;
 
@@ -1064,13 +1177,15 @@ fn parse_component_params(stream: TokenStream) -> Vec<ParamInfo> {
             } else if cursor.peek_punct('>') && angle_depth > 0 {
                 angle_depth -= 1;
             } else if cursor.peek_punct(',') && angle_depth == 0 {
-                cursor.consume_punct(',');
+                if let Some(comma_tok) = cursor.next() {
+                    clean_param_tokens.push(comma_tok);
+                }
                 break;
             }
 
             if let Some(tok) = cursor.next() {
                 ty_tokens.push(tok.to_string());
-                ty_raw_stream.extend(std::iter::once(tok));
+                clean_param_tokens.push(tok);
             }
         }
 
@@ -1084,25 +1199,13 @@ fn parse_component_params(stream: TokenStream) -> Vec<ParamInfo> {
             || ty_trimmed.starts_with("core::option::Option");
         let is_option_string = is_option && is_option_string_type(ty_trimmed);
 
-        let mut clean = String::new();
-        if !kept_attrs.is_empty() {
-            clean.push_str(&kept_attrs.join(" "));
-            clean.push(' ');
-        }
-        if has_mut {
-            clean.push_str("mut ");
-        }
-        clean.push_str(&name);
-        clean.push_str(": ");
-        clean.push_str(&ty_raw_stream.to_string());
-
         params.push(ParamInfo {
             name,
             ty: ty_str,
             is_option,
             is_option_string,
             default: param_default,
-            clean_param_code: clean,
+            clean_param_tokens,
         });
     }
 

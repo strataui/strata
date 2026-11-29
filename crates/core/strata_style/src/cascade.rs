@@ -473,6 +473,7 @@ impl CascadeSolver {
                     "font-weight" => style.font_weight = p.font_weight,
                     "font-style" => style.font_style = p.font_style,
                     "text-align" => style.text_align = p.text_align,
+                    "object-fit" => style.object_fit = p.object_fit,
                     "line-height" => style.line_height = p.line_height,
                     "letter-spacing" => style.letter_spacing = p.letter_spacing,
                     "text-decoration" => style.text_decoration = p.text_decoration,
@@ -534,6 +535,7 @@ impl CascadeSolver {
                 "font-weight" => style.font_weight = initial.font_weight,
                 "font-style" => style.font_style = initial.font_style,
                 "text-align" => style.text_align = initial.text_align,
+                "object-fit" => style.object_fit = initial.object_fit,
                 "line-height" => style.line_height = initial.line_height,
                 "letter-spacing" => style.letter_spacing = initial.letter_spacing,
                 "text-decoration" => style.text_decoration = initial.text_decoration,
@@ -1424,6 +1426,14 @@ impl CascadeSolver {
                 "center" => style.text_align = TextAlign::Center,
                 "right" => style.text_align = TextAlign::Right,
                 "justify" => style.text_align = TextAlign::Justify,
+                _ => {}
+            },
+            "object-fit" => match val.trim().to_ascii_lowercase().as_str() {
+                "fill" => style.object_fit = ObjectFit::Fill,
+                "contain" => style.object_fit = ObjectFit::Contain,
+                "cover" => style.object_fit = ObjectFit::Cover,
+                "none" => style.object_fit = ObjectFit::None,
+                "scale-down" => style.object_fit = ObjectFit::ScaleDown,
                 _ => {}
             },
             "line-height" => {

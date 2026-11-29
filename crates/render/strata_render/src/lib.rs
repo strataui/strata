@@ -80,6 +80,8 @@ pub use gpu_pipeline::{
     QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
 };
 #[cfg(feature = "wgpu-backend")]
+pub use gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
+#[cfg(feature = "wgpu-backend")]
 pub use wgpu_2d::{GpuStencilClipPipeline, Wgpu2DRenderer};
 pub use kinetic_scroll::{
     KineticScrollController, ScrollAxis, DEFAULT_FRICTION, REST_VELOCITY_THRESHOLD,
@@ -129,6 +131,8 @@ pub mod prelude {
         GpuSwapchain,
     };
     pub use crate::gpu_pipeline::GpuSlugTextPipeline;
+    #[cfg(feature = "wgpu-backend")]
+    pub use crate::gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
     pub use crate::kinetic_scroll::KineticScrollController;
     pub use crate::math3d::{Mat4, Ray3D, Vec3, Vec4};
     pub use crate::multi_window_compositor::MultiWindowCompositor;

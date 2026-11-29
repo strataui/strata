@@ -2577,36 +2577,59 @@ impl AppRuntime {
     }
 
     /// Returns `true` when the active pointer capture target or element at `(px, py)` belongs to
-    /// a retained `<Canvas3D>` viewport tracked by this runtime.
+    /// a specific `<Canvas3D>` viewport carrying a `RetainedScene3D` handle.
     pub fn target_is_retained_canvas3d(&self, px: f32, py: f32) -> bool {
         if self.tracked_retained_3d.is_empty() {
             return false;
         }
-        let path_is_canvas = |path: &[usize]| -> bool {
-            let mut current = &self.root_blueprint;
-            if let NodeBlueprint::Element { tag, .. } = current {
-                if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
+        let payload_is_retained = |any: &std::sync::Arc<dyn std::any::Any + Send + Sync>| -> bool {
+            let scene_ref = any
+                .downcast_ref::<strata_render::scene3d::Scene3D>()
+                .or_else(|| {
+                    any.downcast_ref::<std::sync::Arc<strata_render::scene3d::Scene3D>>()
+                        .map(|arc| arc.as_ref())
+                });
+            scene_ref.is_some_and(|s| s.retained_handle().is_some())
+        };
+        let bp_is_retained_canvas = |bp: &NodeBlueprint, layout: Option<&LayoutNode>| -> bool {
+            let NodeBlueprint::Element {
+                tag, attributes, ..
+            } = bp
+            else {
+                return false;
+            };
+            if !matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
+                return false;
+            }
+            for attr in attributes {
+                if let strata_dom::Attribute::ScenePayload(scene) = attr {
+                    if payload_is_retained(scene) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(l) = layout {
+                if l.scene_3d
+                    .as_ref()
+                    .is_some_and(|handle| payload_is_retained(&handle.0))
+                {
                     return true;
                 }
             }
-            for &idx in path {
-                let mut flat = Vec::new();
-                match current {
-                    NodeBlueprint::Element { children, .. }
-                    | NodeBlueprint::Fragment(children) => {
-                        for child in children {
-                            Self::flatten_blueprints(child, &mut flat);
+            false
+        };
+        let path_is_retained_canvas = |path: &[usize]| -> bool {
+            // Walk from deepest hit node upward so an overlay <Canvas3D> determines its own
+            // retained status rather than inheriting an ancestor canvas's retained handle.
+            for len in (0..=path.len()).rev() {
+                let prefix = &path[..len];
+                if let Some((bp, layout)) =
+                    Self::find_node_by_path(&self.root_blueprint, &self.layout_root, prefix)
+                {
+                    if let NodeBlueprint::Element { tag, .. } = bp {
+                        if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
+                            return bp_is_retained_canvas(bp, Some(layout));
                         }
-                    }
-                    _ => return false,
-                }
-                if idx >= flat.len() {
-                    return false;
-                }
-                current = flat[idx];
-                if let NodeBlueprint::Element { tag, .. } = current {
-                    if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
-                        return true;
                     }
                 }
             }
@@ -2614,14 +2637,12 @@ impl AppRuntime {
         };
         if let Some(ref cap) = self.pointer_capture_target {
             if let CaptureResolution::Resolved(cap_path) = self.resolve_pointer_capture(cap) {
-                if path_is_canvas(&cap_path) {
-                    return true;
-                }
+                return path_is_retained_canvas(&cap_path);
             }
         }
         Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
             .as_deref()
-            .is_some_and(path_is_canvas)
+            .is_some_and(path_is_retained_canvas)
     }
 
     /// Resolves the root-to-target `(NodeBlueprint, LayoutNode)` ancestor chain at `(px, py)`
@@ -3245,36 +3266,107 @@ impl AppRuntime {
         (false, false)
     }
 
-    pub(crate) fn find_first_event_listener<'a>(
-        blueprint: &'a NodeBlueprint,
-        layout: &'a LayoutNode,
-        event_type: strata_dom::EventType,
-    ) -> Option<(
-        std::rc::Rc<dyn Fn(strata_dom::Event)>,
-        &'a strata_layout::Rect,
-    )> {
-        if let NodeBlueprint::Element { attributes, .. } = blueprint {
-            for attr in attributes {
-                if let strata_dom::Attribute::EventListener { event, handler } = attr {
-                    if *event == event_type {
-                        return Some((handler.clone(), &layout.geometry.border_box));
+    /// Resolves the nearest ancestor at `(px, py)` that explicitly registers an OS-compatible
+    /// drag/drop listener (`DragEnter`, `DragOver`, `DragLeave`, or `Drop`). Returns `None` when
+    /// the pointer is outside all drop zones so out-of-bounds hovers emit `DragLeave` cleanly.
+    pub(crate) fn find_os_drop_zone_path_at(&self, px: f32, py: f32) -> Option<Vec<usize>> {
+        let hit_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)?;
+        for len in (0..=hit_path.len()).rev() {
+            let prefix = &hit_path[..len];
+            let Some(NodeBlueprint::Element { attributes, .. }) =
+                Self::find_blueprint_at_path(&self.root_blueprint, prefix)
+            else {
+                continue;
+            };
+            let is_drop_zone = attributes.iter().any(|attr| {
+                matches!(
+                    attr,
+                    strata_dom::Attribute::EventListener {
+                        event: strata_dom::EventType::DragEnter
+                            | strata_dom::EventType::DragOver
+                            | strata_dom::EventType::DragLeave
+                            | strata_dom::EventType::Drop,
+                        ..
                     }
-                }
-            }
-        }
-        for (_idx, child_bp, child_layout) in Self::paired_blueprint_children(blueprint, layout) {
-            if let Some(found) =
-                Self::find_first_event_listener(child_bp, child_layout, event_type)
-            {
-                return Some(found);
+                )
+            });
+            if is_drop_zone {
+                return Some(prefix.to_vec());
             }
         }
         None
     }
 
-    /// Dispatches an OS file drop (`PlatformEvent::FileDrop`) to the drop target under `last_mouse_pos`
-    /// (or the primary `ondrop` listener in the tree), populating `event.files` and `event.data`.
+    /// Dispatches OS external file drag hover (`PlatformEvent::FileDragOver`) as DOM
+    /// `DragLeave` / `DragEnter` / `DragOver` events on the drop zone under `(px, py)`.
+    pub fn dispatch_file_drag_over(&mut self, px: f32, py: f32) -> bool {
+        self.last_mouse_pos = (px, py);
+        let new_path = self.find_os_drop_zone_path_at(px, py);
+        let empty_dt = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let mut handled = false;
+
+        if new_path != self.active_os_file_drag_over_path {
+            if let Some(prev_path) = self.active_os_file_drag_over_path.take() {
+                let (h, _) = self.dispatch_drag_event_at_path(
+                    &prev_path,
+                    strata_dom::EventType::DragLeave,
+                    px,
+                    py,
+                    &empty_dt,
+                );
+                handled |= h;
+            }
+            if let Some(ref next_path) = new_path {
+                let (h, _) = self.dispatch_drag_event_at_path(
+                    next_path,
+                    strata_dom::EventType::DragEnter,
+                    px,
+                    py,
+                    &empty_dt,
+                );
+                handled |= h;
+            }
+            self.active_os_file_drag_over_path = new_path;
+        }
+
+        if let Some(target_path) = self.active_os_file_drag_over_path.clone() {
+            let (h, _) = self.dispatch_drag_event_at_path(
+                &target_path,
+                strata_dom::EventType::DragOver,
+                px,
+                py,
+                &empty_dt,
+            );
+            handled |= h;
+        }
+
+        handled
+    }
+
+    /// Dispatches DOM `DragLeave` when an external OS file drag leaves the window or is cancelled.
+    pub fn dispatch_file_drag_leave(&mut self) -> bool {
+        let Some(prev_path) = self.active_os_file_drag_over_path.take() else {
+            return false;
+        };
+        let (px, py) = self.last_mouse_pos;
+        let empty_dt = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let (handled, _) = self.dispatch_drag_event_at_path(
+            &prev_path,
+            strata_dom::EventType::DragLeave,
+            px,
+            py,
+            &empty_dt,
+        );
+        handled
+    }
+
+    /// Dispatches an OS file drop (`PlatformEvent::FileDrop`) strictly to the `ondrop` target
+    /// geometrically hit under `last_mouse_pos`, populating `event.files` and `event.data`.
+    ///
+    /// Drops occurring outside any `EventType::Drop` listener return `false` without silently
+    /// falling back to an unrelated drop zone elsewhere in the tree.
     pub fn dispatch_file_drop(&mut self, paths: Vec<std::path::PathBuf>) -> bool {
+        self.active_os_file_drag_over_path = None;
         if paths.is_empty() {
             return false;
         }
@@ -3285,14 +3377,7 @@ impl AppRuntime {
             px,
             py,
             strata_dom::EventType::Drop,
-        )
-        .or_else(|| {
-            Self::find_first_event_listener(
-                &self.root_blueprint,
-                &self.layout_root,
-                strata_dom::EventType::Drop,
-            )
-        });
+        );
 
         if let Some((handler, target_box)) = hit {
             let target_box_copy = *target_box;

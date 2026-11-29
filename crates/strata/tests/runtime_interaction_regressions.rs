@@ -1117,6 +1117,8 @@ fn test_fixed_overlay_text_update_uses_isolated_boundary_relayout() {
     assert!(rt.layout_root.layout_cache.is_valid);
     assert!(rt.layout_root.children[0].layout_cache.is_valid);
     assert_eq!(rt.isolated_boundary_layouts, 0);
+    assert_eq!(rt.isolated_display_list_patches, 0);
+    let initial_a11y_updates = rt.a11y_updates_count;
     let initial_hud_rect = rt
         .query_element_rect("hud-overlay")
         .expect("hud-overlay rect must exist");
@@ -1127,6 +1129,14 @@ fn test_fixed_overlay_text_update_uses_isolated_boundary_relayout() {
     assert_eq!(
         rt.isolated_boundary_layouts, 1,
         "Updating text inside a position: fixed overlay must take the isolated boundary relayout path"
+    );
+    assert_eq!(
+        rt.isolated_display_list_patches, 1,
+        "Updating text inside a position: fixed overlay must patch display_list in-place without a full compile"
+    );
+    assert_eq!(
+        rt.a11y_updates_count, initial_a11y_updates,
+        "Isolated fixed overlay update must defer full accessibility tree rebuild when no screen reader is active"
     );
     assert!(
         rt.layout_root.layout_cache.is_valid,
@@ -1157,7 +1167,20 @@ fn test_fixed_overlay_text_update_uses_isolated_boundary_relayout() {
         "Compiled display list must include the updated fixed HUD overlay text"
     );
 
-    // 2. Also verify fine-grained sync_dynamic_text inside a position: fixed overlay uses isolated relayout.
+    // Consecutive update_view (fresh EntityIds) must continue patching in place and match a full compile.
+    let third_label = "ALT 50m";
+    rt.update_view(build_scene(third_label));
+    assert_eq!(rt.isolated_boundary_layouts, 2);
+    assert_eq!(rt.isolated_display_list_patches, 2);
+    let patched_snapshot = format!("{:?}", rt.display_list.commands);
+    rt.compile_display_list();
+    let full_snapshot = format!("{:?}", rt.display_list.commands);
+    assert_eq!(
+        patched_snapshot, full_snapshot,
+        "Patched display list must match a fresh full compile_display_list() exactly"
+    );
+
+    // 2. Also verify fine-grained sync_dynamic_text inside a position: fixed overlay uses isolated relayout + patch.
     let dyn_text = Rc::new(RefCell::new("FPS 144".to_string()));
     let dyn_reader = dyn_text.clone();
     let dyn_view = View::new(NodeBlueprint::element(
@@ -1190,6 +1213,232 @@ fn test_fixed_overlay_text_update_uses_isolated_boundary_relayout() {
         rt_dyn.isolated_boundary_layouts, 1,
         "sync_dynamic_text inside a position: fixed overlay must take the isolated boundary relayout path"
     );
+    assert_eq!(
+        rt_dyn.isolated_display_list_patches, 1,
+        "sync_dynamic_text inside a position: fixed overlay must patch display_list in-place"
+    );
     assert!(rt_dyn.layout_root.layout_cache.is_valid);
     assert!(rt_dyn.layout_root.children[0].layout_cache.is_valid);
 }
+
+#[test]
+fn test_retained_canvas3d_preserves_isolated_boundary_and_patches_hud_in_place() {
+    use strata_render::scene3d::{Canvas3D, RetainedCameraUniforms, RetainedScene3D};
+
+    let retained = RetainedScene3D::new(RetainedCameraUniforms::default());
+
+    // 1. Canvas3DBuilder::build() must reuse the exact same Arc<Scene3D> across renders while live,
+    //    and drop cleanly when unmounted (weak cache -> no reference cycle).
+    {
+        let a = retained.canvas_scene_arc();
+        let b = retained.canvas_scene_arc();
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "RetainedScene3D::canvas_scene_arc() must reuse the exact same Arc<Scene3D> while mounted"
+        );
+        let weak_check = std::sync::Arc::downgrade(&a);
+        drop(a);
+        drop(b);
+        assert!(
+            weak_check.upgrade().is_none(),
+            "RetainedScene3D cached canvas scene must use Weak to avoid Arc reference cycles"
+        );
+    }
+
+    let build_app = |hud_a: &str, hud_b: &str, hud_a_z: &str| -> View {
+        let mut sidebar_items = Vec::with_capacity(48);
+        for i in 0..48 {
+            sidebar_items.push(NodeBlueprint::element(
+                Tag::Div,
+                vec!["w-full".into(), "h-[20px]".into()],
+                vec![],
+                vec![NodeBlueprint::text(format!("Sensor Feed {i}"))],
+            ));
+        }
+        let canvas_bp = Canvas3D::builder()
+            .id("viewport-3d")
+            .class("w-full h-full")
+            .responsive(true)
+            .retained(retained.clone())
+            .build()
+            .root;
+
+        View::new(NodeBlueprint::element(
+            Tag::Div,
+            vec!["w-full".into(), "h-full".into(), "relative".into()],
+            vec![],
+            vec![
+                NodeBlueprint::element(
+                    Tag::Div,
+                    vec!["w-full".into(), "h-full".into(), "flex".into()],
+                    vec![],
+                    vec![
+                        NodeBlueprint::element(
+                            Tag::Div,
+                            vec!["w-[240px]".into(), "flex".into(), "flex-col".into()],
+                            vec![],
+                            sidebar_items,
+                        ),
+                        NodeBlueprint::element(
+                            Tag::Div,
+                            vec!["flex-1".into(), "h-full".into()],
+                            vec![],
+                            vec![canvas_bp],
+                        ),
+                    ],
+                ),
+                NodeBlueprint::element(
+                    Tag::Div,
+                    vec![
+                        "fixed".into(),
+                        "bottom-4".into(),
+                        "right-4".into(),
+                        hud_a_z.into(),
+                        "px-3".into(),
+                        "py-1".into(),
+                    ],
+                    vec![Attribute::Property {
+                        key: "id".into(),
+                        value: "hud-a".into(),
+                    }],
+                    vec![NodeBlueprint::element(
+                        Tag::Span,
+                        vec!["text-xs".into()],
+                        vec![],
+                        vec![NodeBlueprint::text(hud_a.to_string())],
+                    )],
+                ),
+                NodeBlueprint::element(
+                    Tag::Div,
+                    vec![
+                        "fixed".into(),
+                        "top-4".into(),
+                        "right-4".into(),
+                        "z-20".into(),
+                        "px-3".into(),
+                        "py-1".into(),
+                    ],
+                    vec![Attribute::Property {
+                        key: "id".into(),
+                        value: "hud-b".into(),
+                    }],
+                    vec![NodeBlueprint::element(
+                        Tag::Span,
+                        vec!["text-xs".into()],
+                        vec![],
+                        vec![NodeBlueprint::text(hud_b.to_string())],
+                    )],
+                ),
+            ],
+        ))
+    };
+
+    let mut rt = AppRuntime::new(build_app("LAT 37.00", "SPD 10", "z-10"), 1280.0, 720.0, 1.0);
+    let initial_a11y = rt.a11y_updates_count;
+    let initial_hud_a = rt.query_element_rect("hud-a").expect("hud-a rect");
+
+    // 2. Update ONLY HUD A text while <Canvas3D retained={...}> is re-rendered every frame.
+    rt.update_view(build_app(
+        "LAT 37.774929 | LON -122.419418",
+        "SPD 10",
+        "z-10",
+    ));
+    assert_eq!(
+        rt.isolated_boundary_layouts, 1,
+        "Retained Canvas3D must not defeat MutatedIsolatedBoundary on fixed HUD update"
+    );
+    assert_eq!(
+        rt.isolated_display_list_patches, 1,
+        "Fixed HUD update alongside retained Canvas3D must splice display_list in-place"
+    );
+    assert_eq!(
+        rt.a11y_updates_count, initial_a11y,
+        "Isolated HUD update must not trigger full accessibility tree rebuild"
+    );
+    assert!(
+        rt.last_reconcile_stats().rebuilt_nodes <= 3,
+        "Only mutated HUD span/text nodes should rebuild (got {} rebuilt nodes; Canvas3D must be reused)",
+        rt.last_reconcile_stats().rebuilt_nodes
+    );
+    assert!(rt.layout_root.layout_cache.is_valid);
+    assert!(rt.layout_root.children[0].layout_cache.is_valid);
+
+    let updated_hud_a = rt.query_element_rect("hud-a").expect("updated hud-a rect");
+    assert!(updated_hud_a.width > initial_hud_a.width);
+
+    // Spatial index must reflect the newly expanded HUD A bounds and updated EntityId.
+    let hud_a_eid = rt.layout_root.children[1].entity_id;
+    let spatial_hud_a = rt
+        .spatial_index
+        .get_bounds(hud_a_eid)
+        .expect("SpatialIndex must track updated HUD A EntityId");
+    assert!(
+        (spatial_hud_a.width - updated_hud_a.width).abs() < 1.0,
+        "SpatialIndex hud-a bounds must match updated layout: {:?} vs {:?}",
+        spatial_hud_a,
+        updated_hud_a
+    );
+    let hit_cx = updated_hud_a.x + updated_hud_a.width * 0.5;
+    let hit_cy = updated_hud_a.y + updated_hud_a.height * 0.5;
+    assert!(
+        rt.spatial_index.query_entity_at_point(hit_cx, hit_cy).is_some(),
+        "SpatialIndex point query must hit the updated isolated HUD A"
+    );
+
+    // UiIrGraph must reflect updated HUD A layout_rect in-place.
+    let ir_root = rt.ir_graph.root_id.expect("ir root");
+    let ir_c0 = rt.ir_graph.get(ir_root).unwrap().first_child;
+    let ir_hud_a = rt.ir_graph.get(ir_c0).unwrap().next_sibling;
+    let (_, _, ir_hud_a_w, _) = rt.ir_graph.get(ir_hud_a).unwrap().layout_rect.to_f32();
+    assert!(
+        (ir_hud_a_w - updated_hud_a.width).abs() < 1.0,
+        "UiIrGraph hud-a width must match updated layout: ir={} vs layout={}",
+        ir_hud_a_w,
+        updated_hud_a.width
+    );
+
+    // Patched DisplayList (including DrawViewport3D) must match a full compile_display_list() exactly.
+    let patched_a = format!("{:?}", rt.display_list.commands);
+    assert!(
+        rt.display_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawViewport3D { .. })),
+        "Patched display list must preserve DrawViewport3D untouched"
+    );
+    rt.compile_display_list();
+    assert_eq!(
+        patched_a,
+        format!("{:?}", rt.display_list.commands),
+        "Patched display list after HUD A update must equal a full compile"
+    );
+
+    // 3. Second consecutive update mutating DIFFERENT HUD B (tests path-keyed slot stability).
+    rt.update_view(build_app(
+        "LAT 37.774929 | LON -122.419418",
+        "SPD 245.8 KT",
+        "z-10",
+    ));
+    assert_eq!(rt.isolated_boundary_layouts, 2);
+    assert_eq!(rt.isolated_display_list_patches, 2);
+    let patched_b = format!("{:?}", rt.display_list.commands);
+    rt.compile_display_list();
+    assert_eq!(
+        patched_b,
+        format!("{:?}", rt.display_list.commands),
+        "Patched display list after HUD B update must equal a full compile"
+    );
+
+    // 4. Changing HUD A's z-index must safely fall back to full compile_display_list() for stacking order.
+    rt.update_view(build_app(
+        "LAT 37.774929 | LON -122.419418",
+        "SPD 245.8 KT",
+        "z-50",
+    ));
+    assert_eq!(rt.isolated_boundary_layouts, 3);
+    assert_eq!(
+        rt.isolated_display_list_patches, 2,
+        "Changing an isolated boundary's z-index must fall back to full compile_display_list() to preserve stacking order"
+    );
+}
+

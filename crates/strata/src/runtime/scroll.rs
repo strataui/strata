@@ -476,11 +476,32 @@ impl AppRuntime {
         }
     }
 
-    fn hit_path_and_canvas_depth(&self, px: f32, py: f32) -> (Option<Vec<usize>>, Option<usize>) {
-        let hit_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
-        let canvas_depth = hit_path.as_ref().and_then(|hp| {
-            let mut cur_bp = &self.root_blueprint;
-            let mut deepest = None;
+    fn canvas_depth_for_path(&self, hp: &[usize]) -> Option<usize> {
+        let mut cur_bp = &self.root_blueprint;
+        let mut deepest = None;
+        if matches!(
+            cur_bp,
+            NodeBlueprint::Element {
+                tag: Tag::Canvas | Tag::Custom("Canvas3D"),
+                ..
+            }
+        ) {
+            deepest = Some(0);
+        }
+        for (depth, &idx) in hp.iter().enumerate() {
+            let mut flat = Vec::new();
+            match cur_bp {
+                NodeBlueprint::Element { children, .. } | NodeBlueprint::Fragment(children) => {
+                    for c in children {
+                        Self::flatten_blueprints(c, &mut flat);
+                    }
+                }
+                _ => break,
+            }
+            let Some(next) = flat.get(idx).copied() else {
+                break;
+            };
+            cur_bp = next;
             if matches!(
                 cur_bp,
                 NodeBlueprint::Element {
@@ -488,35 +509,17 @@ impl AppRuntime {
                     ..
                 }
             ) {
-                deepest = Some(0);
+                deepest = Some(depth + 1);
             }
-            for (depth, &idx) in hp.iter().enumerate() {
-                let mut flat = Vec::new();
-                match cur_bp {
-                    NodeBlueprint::Element { children, .. }
-                    | NodeBlueprint::Fragment(children) => {
-                        for c in children {
-                            Self::flatten_blueprints(c, &mut flat);
-                        }
-                    }
-                    _ => break,
-                }
-                let Some(next) = flat.get(idx).copied() else {
-                    break;
-                };
-                cur_bp = next;
-                if matches!(
-                    cur_bp,
-                    NodeBlueprint::Element {
-                        tag: Tag::Canvas | Tag::Custom("Canvas3D"),
-                        ..
-                    }
-                ) {
-                    deepest = Some(depth + 1);
-                }
-            }
-            deepest
-        });
+        }
+        deepest
+    }
+
+    fn hit_path_and_canvas_depth(&self, px: f32, py: f32) -> (Option<Vec<usize>>, Option<usize>) {
+        let hit_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
+        let canvas_depth = hit_path
+            .as_deref()
+            .and_then(|hp| self.canvas_depth_for_path(hp));
         (hit_path, canvas_depth)
     }
 
@@ -1162,11 +1165,47 @@ impl AppRuntime {
         py: f32,
         delta_x: f32,
         delta_y: f32,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         if !Self::blueprint_has_wheel_listener(&self.root_blueprint) {
-            return (false, false);
+            return (false, false, false);
         }
-        self.dispatch_bubbling_event_at(
+        if let Some(cap) = self.pointer_capture_target.clone() {
+            if let CaptureResolution::Resolved(resolved_path) = self.resolve_pointer_capture(&cap) {
+                if let Some(ref mut live_cap) = self.pointer_capture_target {
+                    if live_cap.path != resolved_path {
+                        live_cap.path = resolved_path.clone();
+                    }
+                    if let Some((_, l)) = Self::resolve_chain_for_path(
+                        &self.root_blueprint,
+                        &self.layout_root,
+                        &resolved_path,
+                    )
+                    .last()
+                    {
+                        if l.entity_id.is_valid() {
+                            live_cap.entity_id = Some(l.entity_id);
+                        }
+                    }
+                }
+                let outcome = self.dispatch_bubbling_event_from_path(
+                    strata_dom::EventType::Wheel,
+                    &resolved_path,
+                    px,
+                    py,
+                    0,
+                    0,
+                    |ev| {
+                        ev.delta_x = delta_x as f64;
+                        ev.delta_y = delta_y as f64;
+                    },
+                );
+                let captured_canvas = self.canvas_depth_for_path(&resolved_path).is_some();
+                if outcome.handled || cap.explicit {
+                    return (outcome.handled, outcome.default_prevented, captured_canvas);
+                }
+            }
+        }
+        let (handled, default_prevented) = self.dispatch_bubbling_event_at(
             strata_dom::EventType::Wheel,
             px,
             py,
@@ -1176,7 +1215,8 @@ impl AppRuntime {
                 ev.delta_x = delta_x as f64;
                 ev.delta_y = delta_y as f64;
             },
-        )
+        );
+        (handled, default_prevented, false)
     }
 
     /// Dispatches an immediate synchronous scroll wheel delta to the innermost scrollable container under (px, py).
@@ -1184,10 +1224,17 @@ impl AppRuntime {
     /// Returns true if a scroll offset changed or a DOM wheel listener handled the event.
     pub fn dispatch_scroll(&mut self, px: f32, py: f32, delta_x: f32, delta_y: f32) -> bool {
         self.last_mouse_pos = (px, py);
-        self.active_smooth_scroll = None;
+        self.cancel_active_scroll_motion();
 
-        let (wheel_handled, default_prevented) =
+        let (wheel_handled, default_prevented, captured_canvas) =
             self.dispatch_dom_wheel_event(px, py, delta_x, delta_y);
+        let hits_canvas = captured_canvas || self.hit_path_and_canvas_depth(px, py).1.is_some();
+        if wheel_handled && hits_canvas {
+            if self.target_is_retained_canvas3d(px, py) {
+                self.mark_viewport_3d_dirty();
+            }
+            return true;
+        }
         if default_prevented {
             return wheel_handled;
         }
@@ -1382,24 +1429,184 @@ impl AppRuntime {
         false
     }
 
-    /// Dispatches a smooth kinetic scroll impulse to the innermost scrollable container under (px, py).
-    /// Accumulates velocity for rapid consecutive wheel events and initiates a critically damped
-    /// kinetic transition curve with Chromium Blink parity.
+    #[inline]
+    pub(crate) fn cancel_active_scroll_motion(&mut self) {
+        self.active_smooth_scroll = None;
+        self.pending_direct_scroll = None;
+        self.smooth_scroll_phase = SmoothScrollPhaseState::default();
+    }
+
+    #[inline]
+    fn quantize_scroll_to_device_pixel(y: f32, dpr: f32) -> f32 {
+        let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+        (y * scale).round() / scale
+    }
+
+    fn scroll_container_can_blit(node: &LayoutNode) -> bool {
+        if Self::is_multiline_text_scroll_leaf(node)
+            || node.is_top_layer
+            || node.scene_3d.is_some()
+            || node.style.background_gradient.is_some()
+            || node.style.backdrop_filter.is_some()
+            || node.style.filter.is_some()
+            || node.style.box_shadow.iter().any(|s| s.inset)
+        {
+            return false;
+        }
+        let target_fixed_cb = node.style.establishes_fixed_containing_block();
+        let target_abs_cb =
+            node.style.position != strata_style::types::Position::Static || target_fixed_cb;
+        let mut stack: Vec<(&LayoutNode, bool, bool)> = Vec::new();
+        for child in &node.children {
+            stack.push((child, target_abs_cb, target_fixed_cb));
+        }
+        while let Some((cur, abs_cb_inside, fixed_cb_inside)) = stack.pop() {
+            if cur.style.display == strata_style::types::Display::None
+                || cur.style.content_visibility
+                    == strata_style::types::ContentVisibility::Hidden
+            {
+                continue;
+            }
+            if cur.is_top_layer
+                || cur.scene_3d.is_some()
+                || cur.style.backdrop_filter.is_some()
+                || cur.style.position == strata_style::types::Position::Sticky
+                || (cur.style.position == strata_style::types::Position::Fixed && !fixed_cb_inside)
+                || (cur.style.position == strata_style::types::Position::Absolute && !abs_cb_inside)
+            {
+                return false;
+            }
+            let next_fixed_cb =
+                fixed_cb_inside || cur.style.establishes_fixed_containing_block();
+            let next_abs_cb = abs_cb_inside
+                || cur.style.position != strata_style::types::Position::Static
+                || next_fixed_cb;
+            for child in &cur.children {
+                stack.push((child, next_abs_cb, next_fixed_cb));
+            }
+        }
+        true
+    }
+
+    fn find_scrollbar_thumb_bounds(&self, path: &[usize], is_id: bool, id: &str) -> Option<Rect> {
+        self.active_scrollbars
+            .iter()
+            .find(|bar| {
+                if is_id && !id.is_empty() && bar.is_id {
+                    bar.id == id
+                } else {
+                    bar.path == path
+                }
+            })
+            .map(|b| b.thumb_bounds)
+    }
+
+    /// Applies a scroll delta to `path`, attempts an in-place [`Self::patch_display_list_for_scroll`]
+    /// splice (avoiding full-tree display-list recompilation), and queues a pixel-exact
+    /// [`strata_render::compositor::ScrollBlitHint`] when eligible for Cairo surface shifting.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_scroll_frame_update(
+        &mut self,
+        path: &[usize],
+        is_id: bool,
+        id: &str,
+        new_scroll_x: f32,
+        new_scroll_y: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        let old_thumb = self.find_scrollbar_thumb_bounds(path, is_id, id);
+        self.apply_scroll_xy_delta_to_container(path, is_id, id, new_scroll_x, new_scroll_y, dx, dy);
+        let new_thumb = self.find_scrollbar_thumb_bounds(path, is_id, id);
+
+        if !self.patch_display_list_for_scroll(path, new_thumb) {
+            self.mark_paint_dirty();
+        }
+
+        // Queue a pixel-exact Cairo scroll-blit hint for pure vertical integer pixel shifts.
+        if dx.abs() < 1e-4 && dy.abs() >= 0.5 && (self.dpr - 1.0).abs() < 0.01 {
+            let dy_px = (-dy).round() as i32;
+            if dy_px != 0 && (dy_px as f32 + dy).abs() < 1e-3 {
+                if let Some(node) = Self::get_layout_node(&self.layout_root, path) {
+                    if Self::scroll_container_can_blit(node) {
+                        let clip_bounds = if node.geometry.padding_box.width > 0.0
+                            && node.geometry.padding_box.height > 0.0
+                        {
+                            node.geometry.padding_box
+                        } else {
+                            node.geometry.border_box
+                        };
+                        let opaque_background = node
+                            .style
+                            .background_color
+                            .is_some_and(|c| c.a == 255)
+                            && node.style.background_gradient.is_none();
+                        let hint = strata_render::compositor::ScrollBlitHint {
+                            clip_bounds,
+                            clip_radius: node.style.border_radius,
+                            dx_px: 0,
+                            dy_px,
+                            old_thumb_bounds: old_thumb,
+                            new_thumb_bounds: new_thumb,
+                            opaque_background,
+                        };
+                        match self.pending_scroll_blit {
+                            Some(ref mut prev)
+                                if (prev.clip_bounds.x - hint.clip_bounds.x).abs() < 0.5
+                                    && (prev.clip_bounds.y - hint.clip_bounds.y).abs() < 0.5
+                                    && (prev.clip_bounds.width - hint.clip_bounds.width).abs() < 0.5
+                                    && (prev.clip_bounds.height - hint.clip_bounds.height).abs()
+                                        < 0.5 =>
+                            {
+                                prev.dy_px = prev.dy_px.saturating_add(hint.dy_px);
+                                prev.new_thumb_bounds = hint.new_thumb_bounds;
+                            }
+                            Some(_) => {
+                                // Two distinct containers scrolled before presenting; fall back cleanly.
+                                self.pending_scroll_blit = None;
+                            }
+                            None => {
+                                self.pending_scroll_blit = Some(hint);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        self.pending_scroll_blit = None;
+    }
+
     /// Dispatches a smooth scroll or DOM wheel event, returning `(wheel_handled, scroll_changed)`.
-    pub fn dispatch_smooth_scroll_action(
+    ///
+    /// Routes discrete notched wheels through a uniform, VSync-aligned critically damped spring
+    /// (with zero frame-0 teleport and zero 0.40 s hard snap), and routes continuous/high-res
+    /// touchpad & smooth-wheel streams through direct 1:1 VSync-aligned tracking.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_scroll_input(
         &mut self,
         px: f32,
         py: f32,
         delta_x: f32,
         delta_y: f32,
+        is_continuous: bool,
+        defer_to_vsync: bool,
+        frame_interval: std::time::Duration,
     ) -> (bool, bool) {
         self.last_mouse_pos = (px, py);
         if delta_y.abs() < 0.01 && delta_x.abs() < 0.01 {
             return (false, false);
         }
 
-        let (wheel_handled, default_prevented) =
+        let (wheel_handled, default_prevented, captured_canvas) =
             self.dispatch_dom_wheel_event(px, py, delta_x, delta_y);
+        let hits_canvas = captured_canvas || self.hit_path_and_canvas_depth(px, py).1.is_some();
+        if wheel_handled && hits_canvas {
+            if self.target_is_retained_canvas3d(px, py) {
+                self.mark_viewport_3d_dirty();
+            }
+            return (true, false);
+        }
         if default_prevented {
             return (wheel_handled, false);
         }
@@ -1487,20 +1694,88 @@ impl AppRuntime {
         let now = self.now();
         self.last_scroll_interaction = Some(now);
 
-        let cur_y = if bar.is_id {
+        let (cur_x, cur_y) = if bar.is_id {
             self.scroll_offsets_by_id
                 .get(&bar.id)
                 .copied()
                 .or_else(|| self.scroll_offsets.get(&bar.path).copied())
-                .map(|(_, y)| y)
-                .unwrap_or(bar.scroll_y)
+                .unwrap_or((0.0, bar.scroll_y))
         } else {
             self.scroll_offsets
                 .get(&bar.path)
                 .copied()
-                .map(|(_, y)| y)
-                .unwrap_or(bar.scroll_y)
+                .unwrap_or((0.0, bar.scroll_y))
         };
+
+        // Direct 1:1 tracking for continuous touchpad / high-resolution wheels / OS momentum:
+        // bypasses the discrete wheel spring completely for zero lag and crisp VSync alignment.
+        if is_continuous {
+            self.active_smooth_scroll = None;
+            self.smooth_scroll_phase.last_tick_time = None;
+            self.smooth_scroll_phase.vsync_phase_align = false;
+
+            let clamped_probe = (cur_y + delta_y).clamp(0.0, bar.max_scroll_y);
+            if (clamped_probe - cur_y).abs() <= 0.0001 && delta_x.abs() < 0.01 {
+                self.smooth_scroll_phase.direct_subpixel_rem_y = 0.0;
+                return (wheel_handled, false);
+            }
+
+            if defer_to_vsync {
+                if let Some(ref mut pending) = self.pending_direct_scroll {
+                    let same_target = if pending.is_id && bar.is_id {
+                        !pending.container_id.is_empty() && pending.container_id == bar.id
+                    } else if !pending.is_id && !bar.is_id {
+                        pending.container_path == bar.path
+                    } else {
+                        false
+                    };
+                    if same_target {
+                        pending.container_path = bar.path;
+                        pending.delta_x += delta_x;
+                        pending.delta_y += delta_y;
+                        self.smooth_scroll_phase.first_frame_pending = true;
+                        return (wheel_handled, true);
+                    }
+                }
+                self.pending_direct_scroll = Some(PendingDirectScroll {
+                    container_path: bar.path,
+                    container_id: bar.id,
+                    is_id: bar.is_id,
+                    delta_x,
+                    delta_y,
+                });
+                self.smooth_scroll_phase.first_frame_pending = true;
+                return (wheel_handled, true);
+            }
+
+            // Synchronous headless/direct path: apply 1:1 immediately with sub-pixel carry.
+            let raw_y = (cur_y + delta_y + self.smooth_scroll_phase.direct_subpixel_rem_y)
+                .clamp(0.0, bar.max_scroll_y);
+            let q_y = if raw_y <= 0.001 {
+                0.0
+            } else if raw_y >= bar.max_scroll_y - 0.001 {
+                bar.max_scroll_y
+            } else {
+                Self::quantize_scroll_to_device_pixel(raw_y, self.dpr).clamp(0.0, bar.max_scroll_y)
+            };
+            self.smooth_scroll_phase.direct_subpixel_rem_y =
+                if q_y <= 0.001 || q_y >= bar.max_scroll_y - 0.001 {
+                    0.0
+                } else {
+                    (raw_y - q_y).clamp(-1.0, 1.0)
+                };
+            let dy = q_y - cur_y;
+            if dy.abs() > 0.001 {
+                self.commit_scroll_frame_update(&bar.path, bar.is_id, &bar.id, cur_x, q_y, 0.0, dy);
+                return (wheel_handled, true);
+            }
+            return (wheel_handled, false);
+        }
+
+        // Discrete notched mouse wheel: smooth, uniform VSync-aligned critically damped spring.
+        self.pending_direct_scroll = None;
+        self.smooth_scroll_phase.direct_subpixel_rem_y = 0.0;
+        let frame_dt = frame_interval.as_secs_f32().clamp(1.0 / 360.0, 1.0 / 24.0);
 
         if self
             .active_smooth_scroll
@@ -1514,7 +1789,9 @@ impl AppRuntime {
                 tracker.available_travel = bar.available_travel;
                 tracker.bounds_y = bar.bounds.y;
 
-                let dt_flick = now.duration_since(tracker.last_event_time).as_secs_f32();
+                let dt_flick = now
+                    .saturating_duration_since(tracker.last_event_time)
+                    .as_secs_f32();
                 let remaining = tracker.target_y - tracker.current_y;
                 let same_dir = remaining == 0.0 || (remaining > 0.0) == (delta_y > 0.0);
                 // Continuous touchpad / high-resolution streams emit <48px packets or arrive on a
@@ -1528,38 +1805,53 @@ impl AppRuntime {
                     1.0
                 };
 
-                let t_prev = now.duration_since(tracker.start_time).as_secs_f32();
+                let eval_time = self
+                    .smooth_scroll_phase
+                    .last_tick_time
+                    .map_or(now, |lt| lt.max(now));
+                let t_prev = eval_time
+                    .saturating_duration_since(tracker.start_time)
+                    .as_secs_f32();
                 let omega = tracker.omega;
                 let e0 = tracker.start_y - tracker.target_y;
                 let c2 = tracker.initial_velocity + omega * e0;
                 let decay = (-omega * t_prev).exp();
-                let y_now =
-                    (tracker.target_y + (e0 + c2 * t_prev) * decay).clamp(0.0, bar.max_scroll_y);
                 let v_now = (tracker.initial_velocity - omega * c2 * t_prev) * decay;
-
-                let catchup_dy = y_now - tracker.current_y;
-                if catchup_dy.abs() > 0.001 {
-                    self.apply_scroll_delta_to_container(
-                        &tracker.container_path,
-                        tracker.is_id,
-                        &tracker.container_id,
-                        y_now,
-                        catchup_dy,
-                        bar.max_scroll_y,
-                        bar.available_travel,
-                        bar.bounds.y,
-                    );
-                    tracker.current_y = y_now;
-                }
 
                 let impulse = delta_y * accel;
                 let new_target = (tracker.target_y + impulse).clamp(0.0, bar.max_scroll_y);
+                let new_remaining = new_target - tracker.current_y;
 
-                tracker.start_y = y_now;
-                tracker.initial_velocity = v_now;
+                // Keep Notch 1 and Notch 2+ completely uniform: never teleport off-VSync,
+                // anchor cleanly to the last painted VSync frame when mid-frame, and clamp
+                // initial_velocity below omega * new_remaining for strictly monotonic glide.
+                let next_vel = if self.smooth_scroll_phase.last_tick_time.is_none() {
+                    new_remaining * (omega * 0.25)
+                } else if same_dir && new_remaining.abs() > 0.01 {
+                    let max_v = new_remaining.abs() * omega * 0.85;
+                    let boosted = v_now + impulse * (omega * 0.15);
+                    if new_remaining > 0.0 {
+                        boosted.clamp(0.0, max_v)
+                    } else {
+                        boosted.clamp(-max_v, 0.0)
+                    }
+                } else {
+                    new_remaining * (omega * 0.25)
+                };
+
+                let mid_frame_anchor = self.smooth_scroll_phase.last_tick_time.filter(|&lt| {
+                    lt <= now && now.duration_since(lt).as_secs_f32() <= frame_dt * 1.5
+                });
+
+                tracker.start_y = tracker.current_y;
+                tracker.initial_velocity = next_vel;
                 tracker.target_y = new_target;
-                tracker.start_time = now;
+                tracker.start_time = mid_frame_anchor.unwrap_or(now);
                 tracker.last_event_time = now;
+                self.smooth_scroll_phase.nominal_frame_dt = frame_dt;
+                self.smooth_scroll_phase.vsync_phase_align = defer_to_vsync;
+                self.smooth_scroll_phase.first_frame_pending =
+                    self.smooth_scroll_phase.last_tick_time.is_none();
                 self.active_smooth_scroll = Some(tracker);
                 return (wheel_handled, true);
             }
@@ -1571,52 +1863,56 @@ impl AppRuntime {
             return (wheel_handled, false);
         }
 
-        // Apply an immediate frame-0 displacement step so the first painted frame
-        // responds immediately instead of lagging by one ~16ms AnimationTick.
-        let omega = 18.0_f32;
-        let first_dy = if total_delta.abs() <= 0.5 {
-            total_delta
-        } else {
-            total_delta * 0.22
+        // Uniform VSync-aligned critically damped spring: zero uneven 22% frame-0 teleport,
+        // smooth proportional initial velocity (0.25 * omega * delta < omega * delta -> monotonic,
+        // zero overshoot) stepped cleanly on the next VSync AnimationTick.
+        let omega = 20.0_f32;
+        let initial_velocity = total_delta * (omega * 0.25);
+        self.active_smooth_scroll = Some(SmoothScrollTracker {
+            container_path: bar.path,
+            container_id: bar.id,
+            is_id: bar.is_id,
+            max_scroll_y: bar.max_scroll_y,
+            available_travel: bar.available_travel,
+            bounds_y: bar.bounds.y,
+            current_y: cur_y,
+            target_y: new_target,
+            start_y: cur_y,
+            initial_velocity,
+            start_time: now,
+            last_event_time: now,
+            omega,
+        });
+        self.smooth_scroll_phase = SmoothScrollPhaseState {
+            last_tick_time: None,
+            vsync_phase_align: defer_to_vsync,
+            nominal_frame_dt: frame_dt,
+            first_frame_pending: true,
+            rendered_y: cur_y,
+            direct_subpixel_rem_y: 0.0,
         };
-        let first_y = (cur_y + first_dy).clamp(0.0, bar.max_scroll_y);
-        let applied_dy = first_y - cur_y;
-        if applied_dy.abs() > 0.001 {
-            self.apply_scroll_delta_to_container(
-                &bar.path,
-                bar.is_id,
-                &bar.id,
-                first_y,
-                applied_dy,
-                bar.max_scroll_y,
-                bar.available_travel,
-                bar.bounds.y,
-            );
-        }
-
-        let remaining = new_target - first_y;
-        if remaining.abs() > 0.25 {
-            // Seed monotonic initial velocity (< omega * remaining) so the spring
-            // eases smoothly without overshoot while keeping y(t=0) == first_y.
-            let initial_velocity = remaining * (omega * 0.35);
-            self.active_smooth_scroll = Some(SmoothScrollTracker {
-                container_path: bar.path,
-                container_id: bar.id,
-                is_id: bar.is_id,
-                max_scroll_y: bar.max_scroll_y,
-                available_travel: bar.available_travel,
-                bounds_y: bar.bounds.y,
-                current_y: first_y,
-                target_y: new_target,
-                start_y: first_y,
-                initial_velocity,
-                start_time: now,
-                last_event_time: now,
-                omega,
-            });
-        }
 
         (wheel_handled, true)
+    }
+
+    /// Dispatches a smooth kinetic scroll impulse to the innermost scrollable container under (px, py).
+    /// Returns `(wheel_handled, scroll_changed)`.
+    pub fn dispatch_smooth_scroll_action(
+        &mut self,
+        px: f32,
+        py: f32,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> (bool, bool) {
+        self.dispatch_scroll_input(
+            px,
+            py,
+            delta_x,
+            delta_y,
+            false,
+            false,
+            std::time::Duration::from_millis(16),
+        )
     }
 
     /// Matches an active smooth-scroll tracker against a live [`ActiveScrollbar`],
@@ -1660,12 +1956,80 @@ impl AppRuntime {
         wheel_handled || scroll_changed
     }
 
-    /// Polls and updates active kinetic smooth scroll animation at a specific timestamp.
-    /// Returns true if a position changed and a redraw is required.
+    /// Polls and updates active VSync-aligned direct/continuous and discrete smooth scroll
+    /// animations at a specific timestamp. Returns `true` if a position changed and a redraw
+    /// is required.
     pub fn poll_smooth_scroll_at(&mut self, now: std::time::Instant) -> bool {
+        let mut redraw = false;
+
+        // 1. Flush any coalesced 1:1 continuous/high-resolution scroll delta on this VSync tick.
+        if let Some(pending) = self.pending_direct_scroll.take() {
+            self.smooth_scroll_phase.first_frame_pending = false;
+            if let Some(live_bar) = self
+                .active_scrollbars
+                .iter()
+                .find(|b| {
+                    if pending.is_id && b.is_id {
+                        !pending.container_id.is_empty() && pending.container_id == b.id
+                    } else if !pending.is_id && !b.is_id {
+                        pending.container_path == b.path
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
+            {
+                let (cur_x, cur_y) = if live_bar.is_id {
+                    self.scroll_offsets_by_id
+                        .get(&live_bar.id)
+                        .copied()
+                        .or_else(|| self.scroll_offsets.get(&live_bar.path).copied())
+                        .unwrap_or((0.0, live_bar.scroll_y))
+                } else {
+                    self.scroll_offsets
+                        .get(&live_bar.path)
+                        .copied()
+                        .unwrap_or((0.0, live_bar.scroll_y))
+                };
+                let raw_y = (cur_y
+                    + pending.delta_y
+                    + self.smooth_scroll_phase.direct_subpixel_rem_y)
+                    .clamp(0.0, live_bar.max_scroll_y);
+                let q_y = if raw_y <= 0.001 {
+                    0.0
+                } else if raw_y >= live_bar.max_scroll_y - 0.001 {
+                    live_bar.max_scroll_y
+                } else {
+                    Self::quantize_scroll_to_device_pixel(raw_y, self.dpr)
+                        .clamp(0.0, live_bar.max_scroll_y)
+                };
+                self.smooth_scroll_phase.direct_subpixel_rem_y =
+                    if q_y <= 0.001 || q_y >= live_bar.max_scroll_y - 0.001 {
+                        0.0
+                    } else {
+                        (raw_y - q_y).clamp(-1.0, 1.0)
+                    };
+                let dy = q_y - cur_y;
+                if dy.abs() > 0.001 {
+                    self.commit_scroll_frame_update(
+                        &live_bar.path,
+                        live_bar.is_id,
+                        &live_bar.id,
+                        cur_x,
+                        q_y,
+                        0.0,
+                        dy,
+                    );
+                    redraw = true;
+                }
+            }
+        }
+
         let Some(mut tracker) = self.active_smooth_scroll.take() else {
-            return false;
+            return redraw;
         };
+
+        self.smooth_scroll_phase.first_frame_pending = false;
 
         // Re-resolve the live scrollbar container so sibling DOM insertions/removals
         // update `container_path` & bounds cleanly, and unmounted targets drop cleanly.
@@ -1675,13 +2039,37 @@ impl AppRuntime {
             .find(|b| Self::smooth_scroll_matches_bar(&tracker, b))
             .cloned()
         else {
-            return false;
+            self.smooth_scroll_phase.last_tick_time = None;
+            self.smooth_scroll_phase.vsync_phase_align = false;
+            return redraw;
         };
         tracker.container_path = live_bar.path;
         tracker.max_scroll_y = live_bar.max_scroll_y;
         tracker.available_travel = live_bar.available_travel;
         tracker.bounds_y = live_bar.bounds.y;
         tracker.target_y = tracker.target_y.clamp(0.0, tracker.max_scroll_y);
+
+        if now <= tracker.start_time {
+            self.active_smooth_scroll = Some(tracker);
+            return redraw;
+        }
+
+        // VSync first-frame phase alignment: when a wheel notch arrived just before an already-armed
+        // VBlank tick (e.g. 0.5-1.0 ms prior), anchor frame 1 to one clean nominal refresh period
+        // instead of emitting a jittery ~0.3 px micro-step followed by a full-frame step.
+        if self.smooth_scroll_phase.last_tick_time.is_none()
+            && self.smooth_scroll_phase.vsync_phase_align
+        {
+            let nominal = self.smooth_scroll_phase.nominal_frame_dt.max(1.0 / 360.0);
+            let raw_t = now.duration_since(tracker.start_time).as_secs_f32();
+            if raw_t < nominal * 0.75 {
+                if let Some(aligned_start) =
+                    now.checked_sub(std::time::Duration::from_secs_f32(nominal))
+                {
+                    tracker.start_time = aligned_start;
+                }
+            }
+        }
 
         let t = now.duration_since(tracker.start_time).as_secs_f32();
         let omega = tracker.omega;
@@ -1693,34 +2081,56 @@ impl AppRuntime {
         let clamped_y = raw_y.clamp(0.0, tracker.max_scroll_y);
         let vel = (tracker.initial_velocity - omega * c2 * t) * decay;
 
+        // Converge physically once within half a pixel and low velocity (< 15 px/s ~= 0.10 px/frame
+        // at 144 Hz, where device-pixel rounding already hits target_y), with a 1.50 s safety cap so
+        // large flicks never hard-snap at 0.40 s.
         let is_settled =
-            t >= 0.40 || ((clamped_y - tracker.target_y).abs() < 0.25 && vel.abs() < 1.0);
+            ((clamped_y - tracker.target_y).abs() < 0.50 && vel.abs() < 15.0) || t >= 1.50;
         let new_y = if is_settled {
             tracker.target_y
         } else {
-            clamped_y
+            Self::quantize_scroll_to_device_pixel(clamped_y, self.dpr)
+                .clamp(0.0, tracker.max_scroll_y)
         };
 
         let dy = new_y - tracker.current_y;
-        let mut redraw = false;
-
         if dy.abs() > 0.001 {
-            self.apply_scroll_delta_to_container(
+            let cur_x = if tracker.is_id && !tracker.container_id.is_empty() {
+                self.scroll_offsets_by_id
+                    .get(&tracker.container_id)
+                    .map(|(x, _)| *x)
+                    .unwrap_or_else(|| {
+                        self.scroll_offsets
+                            .get(&tracker.container_path)
+                            .map(|(x, _)| *x)
+                            .unwrap_or(0.0)
+                    })
+            } else {
+                self.scroll_offsets
+                    .get(&tracker.container_path)
+                    .map(|(x, _)| *x)
+                    .unwrap_or(0.0)
+            };
+            self.commit_scroll_frame_update(
                 &tracker.container_path,
                 tracker.is_id,
                 &tracker.container_id,
+                cur_x,
                 new_y,
+                0.0,
                 dy,
-                tracker.max_scroll_y,
-                tracker.available_travel,
-                tracker.bounds_y,
             );
             tracker.current_y = new_y;
+            self.smooth_scroll_phase.rendered_y = new_y;
             redraw = true;
         }
 
         if !is_settled {
+            self.smooth_scroll_phase.last_tick_time = Some(now);
             self.active_smooth_scroll = Some(tracker);
+        } else {
+            self.smooth_scroll_phase.last_tick_time = None;
+            self.smooth_scroll_phase.vsync_phase_align = false;
         }
 
         redraw
@@ -1734,7 +2144,7 @@ impl AppRuntime {
 
     /// Scrolls the innermost scroll container under (px, py) to the very top.
     pub fn scroll_to_top(&mut self, px: f32, py: f32) -> bool {
-        self.active_smooth_scroll = None;
+        self.cancel_active_scroll_motion();
         let matching_bars = self.matching_scrollbars_at(px, py);
 
         if let Some(bar) = matching_bars.into_iter().next_back() {
@@ -1760,7 +2170,7 @@ impl AppRuntime {
 
     /// Scrolls the innermost scroll container under (px, py) to the very bottom.
     pub fn scroll_to_bottom(&mut self, px: f32, py: f32) -> bool {
-        self.active_smooth_scroll = None;
+        self.cancel_active_scroll_motion();
         let matching_bars = self.matching_scrollbars_at(px, py);
 
         if let Some(bar) = matching_bars.into_iter().next_back() {
@@ -1804,7 +2214,7 @@ impl AppRuntime {
     /// Scrolls the scroll container with element `id` (or the primary scroll container if `id` is empty)
     /// to `(scroll_x, scroll_y)`, clamping to the container's maximum scroll bounds and firing `EventType::Scroll`.
     pub fn scroll_to_by_id(&mut self, id: &str, scroll_x: f32, scroll_y: f32) -> bool {
-        self.active_smooth_scroll = None;
+        self.cancel_active_scroll_motion();
         let target_path = if id.is_empty() {
             self.active_scrollbars
                 .iter()
@@ -1995,7 +2405,7 @@ impl AppRuntime {
 
         let dy = new_y - cur_y;
         if dy.abs() > 0.01 {
-            self.active_smooth_scroll = None;
+            self.cancel_active_scroll_motion();
             self.last_scroll_interaction = Some(self.now());
             self.apply_scroll_delta_to_container(
                 &bar.path,

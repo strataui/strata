@@ -54,6 +54,7 @@ fn build_rich_display_list() -> DisplayList {
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
             ]),
         },
+        object_fit: strata_style::types::ObjectFit::Fill,
     });
     dl
 }

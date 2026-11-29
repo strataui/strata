@@ -123,14 +123,16 @@ impl AppRuntime {
         path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
         out: &mut std::collections::HashMap<u64, (f32, f32)>,
     ) {
-        if let Some(&id) = path_node_ids.get(path) {
-            out.insert(
-                id,
-                (
-                    node.geometry.border_box.width,
-                    node.geometry.border_box.height,
-                ),
-            );
+        if !node.style.transitions.is_empty() {
+            if let Some(&id) = path_node_ids.get(path) {
+                out.insert(
+                    id,
+                    (
+                        node.geometry.border_box.width,
+                        node.geometry.border_box.height,
+                    ),
+                );
+            }
         }
         for (idx, child) in node.children.iter().enumerate() {
             path.push(idx);
@@ -282,6 +284,148 @@ impl AppRuntime {
         }
 
         self.apply_animations_to_layout_tree();
+    }
+
+    /// Incrementally synchronizes animations and transitions strictly within the given isolated
+    /// boundary paths (`boundaries`) without cloning or traversing clean sibling subtrees.
+    ///
+    /// Returns `true` when all boundaries synced cleanly in place, or `false` if a full-tree
+    /// [`Self::sync_tree_animations`] pass is needed (e.g., an auto-dimension transition probe or
+    /// missing path).
+    pub(crate) fn sync_tree_animations_for_boundaries(
+        &mut self,
+        boundaries: &[Vec<usize>],
+        now_ms: f64,
+    ) -> bool {
+        if boundaries.is_empty() || self.base_node_styles.is_empty() {
+            return false;
+        }
+
+        let mut sorted: Vec<&[usize]> = boundaries.iter().map(|p| p.as_slice()).collect();
+        sorted.sort_unstable();
+        let mut roots: Vec<&[usize]> = Vec::with_capacity(sorted.len());
+        for path in sorted {
+            if path.is_empty() {
+                return false;
+            }
+            if roots.last().is_some_and(|prev| path.starts_with(prev)) {
+                continue;
+            }
+            roots.push(path);
+        }
+
+        let mut trans_events = Vec::new();
+        let mut anim_events = Vec::new();
+
+        for &bp_path in &roots {
+            // Walk O(depth) from root to compute exact parent_hash for the boundary's parent.
+            let mut cur_layout = &self.layout_root;
+            let mut cur_bp: Option<&NodeBlueprint> = Some(&self.root_blueprint);
+            let mut parent_hash =
+                blueprint_node_identity_hash(0xcbf29ce484222325u64, 0, cur_bp);
+            for (step_idx, &child_idx) in bp_path.iter().enumerate() {
+                let flat = flattened_blueprint_children(cur_bp);
+                let next_bp = flat.get(child_idx).copied();
+                let Some(next_layout) = cur_layout.children.get(child_idx) else {
+                    return false;
+                };
+                if step_idx + 1 < bp_path.len() {
+                    parent_hash = blueprint_node_identity_hash(parent_hash, child_idx, next_bp);
+                }
+                cur_layout = next_layout;
+                cur_bp = next_bp;
+            }
+            let last_child_idx = bp_path[bp_path.len() - 1];
+
+            // If any node inside the boundary is transitioning to Dimension::Auto, fall back
+            // cleanly to the full sync_tree_animations probe.
+            if Self::has_transition_to_auto_dim(
+                cur_layout,
+                cur_bp,
+                parent_hash,
+                last_child_idx,
+                &self.previous_node_styles,
+            ) {
+                return false;
+            }
+
+            // Sync ONLY the boundary subtree into small local maps (previous_node_sizes was
+            // already captured pre-reconcile).
+            let mut path_buf = bp_path.to_vec();
+            let mut sub_base_styles = std::collections::HashMap::new();
+            let mut sub_node_paths = std::collections::HashMap::new();
+            let mut sub_path_node_ids = std::collections::HashMap::new();
+            let mut sub_child_counts = std::collections::HashMap::new();
+            Self::sync_tree_animations_rec(
+                cur_layout,
+                cur_bp,
+                parent_hash,
+                last_child_idx,
+                false,
+                &mut path_buf,
+                now_ms,
+                &self.previous_node_styles,
+                &self.previous_node_sizes,
+                &self.previous_child_counts,
+                None,
+                &mut sub_base_styles,
+                &mut sub_node_paths,
+                &mut sub_path_node_ids,
+                &mut sub_child_counts,
+                &mut self.transition_manager,
+                &mut self.animation_manager,
+                &mut trans_events,
+                &mut anim_events,
+            );
+
+            // Prune stale nodes that used to live under `bp_path` but were removed/replaced.
+            let mut removed_ids = Vec::new();
+            self.path_node_ids.retain(|p, &mut id| {
+                if p.starts_with(bp_path) && !sub_path_node_ids.contains_key(p) {
+                    removed_ids.push(id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in removed_ids {
+                if !sub_base_styles.contains_key(&id) {
+                    self.base_node_styles.remove(&id);
+                    self.previous_node_styles.remove(&id);
+                    self.node_paths.remove(&id);
+                    self.previous_child_counts.remove(&id);
+                    self.previous_node_sizes.remove(&id);
+                    trans_events.extend(self.transition_manager.cancel_node(id, now_ms));
+                }
+            }
+
+            // Merge the tiny boundary updates directly into the live maps without cloning clean nodes.
+            for (id, style) in sub_base_styles {
+                self.previous_node_styles.insert(id, style.clone());
+                self.base_node_styles.insert(id, style);
+            }
+            for (id, p) in sub_node_paths {
+                self.node_paths.insert(id, p);
+            }
+            for (p, id) in sub_path_node_ids {
+                self.path_node_ids.insert(p, id);
+            }
+            for (id, count) in sub_child_counts {
+                self.previous_child_counts.insert(id, count);
+            }
+        }
+
+        for ev in trans_events {
+            self.dispatch_transition_event(ev);
+        }
+        for ev in anim_events {
+            self.dispatch_animation_event(ev);
+        }
+
+        if self.has_active_animations() {
+            self.apply_animations_to_layout_tree();
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

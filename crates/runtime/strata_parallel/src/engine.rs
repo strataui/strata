@@ -312,9 +312,14 @@ pub fn translate_draw_command(cmd: &DrawCommand, offset: (f32, f32)) -> DrawComm
         DrawCommand::PopClip => DrawCommand::PopClip,
         DrawCommand::PushTransform { matrix } => DrawCommand::PushTransform { matrix: *matrix },
         DrawCommand::PopTransform => DrawCommand::PopTransform,
-        DrawCommand::DrawImage { bounds, image } => DrawCommand::DrawImage {
+        DrawCommand::DrawImage {
+            bounds,
+            image,
+            object_fit,
+        } => DrawCommand::DrawImage {
             bounds: Rect::new(bounds.x + dx, bounds.y + dy, bounds.width, bounds.height),
             image: image.clone(),
+            object_fit: *object_fit,
         },
     }
 }

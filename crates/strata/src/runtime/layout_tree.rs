@@ -95,6 +95,90 @@ impl AppRuntime {
         }
     }
 
+    /// Synchronizes computed 2D geometry into `ir_graph` strictly within the subtree at `path`.
+    ///
+    /// Returns `true` when `path` matched the existing IR tree topology in-place (preserving all
+    /// untouched nodes without rebuilding `UiIrGraph`), or `false` if child counts diverged and
+    /// a full `build_ir_graph` + `sync_layout_to_ir` rebuild is required.
+    pub(crate) fn sync_layout_to_ir_for_path(
+        layout_root: &LayoutNode,
+        ir_graph: &mut strata_dom::UiIrGraph,
+        path: &[usize],
+    ) -> bool {
+        let Some(mut ir_id) = ir_graph.root_id else {
+            return false;
+        };
+        let mut layout_node = layout_root;
+        for &idx in path {
+            let Some(next_layout) = layout_node.children.get(idx) else {
+                return false;
+            };
+            let mut curr_ir = ir_graph
+                .get(ir_id)
+                .map(|n| n.first_child)
+                .unwrap_or(strata_dom::NodeId::NULL);
+            for _ in 0..idx {
+                if curr_ir.is_null() {
+                    return false;
+                }
+                curr_ir = ir_graph
+                    .get(curr_ir)
+                    .map(|n| n.next_sibling)
+                    .unwrap_or(strata_dom::NodeId::NULL);
+            }
+            if curr_ir.is_null() {
+                return false;
+            }
+            ir_id = curr_ir;
+            layout_node = next_layout;
+        }
+        Self::sync_layout_to_ir_checked(layout_node, ir_graph, ir_id)
+    }
+
+    fn sync_layout_to_ir_checked(
+        layout_node: &LayoutNode,
+        ir_graph: &mut strata_dom::UiIrGraph,
+        ir_id: strata_dom::NodeId,
+    ) -> bool {
+        let Some(node) = ir_graph.get_mut(ir_id) else {
+            return false;
+        };
+        if node.child_count as usize != layout_node.children.len() {
+            return false;
+        }
+        node.layout_rect = strata_dom::FixedRect::from_f32(
+            layout_node.geometry.border_box.x,
+            layout_node.geometry.border_box.y,
+            layout_node.geometry.border_box.width,
+            layout_node.geometry.border_box.height,
+        );
+        if node.tag == strata_dom::IrTag::Text {
+            if let Some(ref text) = layout_node.text {
+                let mut h = 0xcbf29ce484222325u64;
+                for &b in text.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3u64);
+                }
+                node.memo_hash = h;
+            }
+        }
+        let mut curr_ir_child = node.first_child;
+        for child_layout in &layout_node.children {
+            if curr_ir_child.is_null() {
+                return false;
+            }
+            let next_ir_child = ir_graph
+                .get(curr_ir_child)
+                .map(|n| n.next_sibling)
+                .unwrap_or(strata_dom::NodeId::NULL);
+            if !Self::sync_layout_to_ir_checked(child_layout, ir_graph, curr_ir_child) {
+                return false;
+            }
+            curr_ir_child = next_ir_child;
+        }
+        curr_ir_child.is_null()
+    }
+
     /// Reconstructs a LayoutNode hierarchy directly from a UiIrGraph.
     pub fn build_layout_from_ir(
         graph: &strata_dom::UiIrGraph,
@@ -1956,23 +2040,16 @@ impl AppRuntime {
             }
         }
         let src = src_value?;
-        let payload = data_uri_base64_payload(src)?;
-        let decoded = decode_base64(payload)?;
-        let (width, height) = png_dimensions(&decoded)?;
+        let image = load_img_resource(src)?;
         if style.width == Dimension::Auto {
-            style.width = Dimension::Px(width as f32);
+            style.width = Dimension::Px(image.width as f32);
         }
         if style.height == Dimension::Auto {
-            style.height = Dimension::Px(height as f32);
+            style.height = Dimension::Px(image.height as f32);
         }
         if style.display == Display::Inline {
             style.display = Display::InlineBlock;
         }
-        let image = strata_layout::ImageResource {
-            data: std::sync::Arc::new(decoded),
-            width,
-            height,
-        };
         Some(LayoutNode::with_image(style.clone(), image).with_entity_id(entity_id))
     }
 

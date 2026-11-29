@@ -140,6 +140,7 @@ fn test_pure_rust_image_blitting_and_bilinear_scaling() {
     dl.push(DrawCommand::DrawImage {
         bounds: Rect::new(0.0, 0.0, 40.0, 40.0),
         image: img,
+        object_fit: strata_style::types::ObjectFit::Fill,
     });
 
     fb.execute_display_list(&dl);
@@ -198,6 +199,7 @@ fn test_png_image_decode_and_blitting() {
     dl.push(DrawCommand::DrawImage {
         bounds: Rect::new(0.0, 0.0, 32.0, 32.0),
         image: img,
+        object_fit: strata_style::types::ObjectFit::Fill,
     });
 
     dst_fb.execute_display_list(&dl);
@@ -207,6 +209,75 @@ fn test_png_image_decode_and_blitting() {
     assert!((px.g as f32 / 255.0 - 0.8).abs() < 0.1);
     assert!((px.b as f32 / 255.0 - 0.4).abs() < 0.1);
     assert_eq!(px.a, 255);
+}
+
+#[test]
+fn test_image_object_fit_contain_and_cover_preserve_aspect_ratio() {
+    use strata_render::compositor::compute_object_fit_rect;
+    use strata_style::types::ObjectFit;
+
+    // 10x10 square red image placed inside a wide 80x40 container
+    let square_pixels: Vec<u8> = [255u8, 0, 0, 255].repeat(10 * 10);
+    let square_img = ImageResource {
+        data: Arc::new(square_pixels),
+        width: 10,
+        height: 10,
+    };
+    let container = Rect::new(0.0, 0.0, 80.0, 40.0);
+
+    // Geometry helper checks
+    let contain_rect = compute_object_fit_rect(container, 10, 10, ObjectFit::Contain);
+    assert!((contain_rect.x - 20.0).abs() < 0.01);
+    assert!((contain_rect.y - 0.0).abs() < 0.01);
+    assert!((contain_rect.width - 40.0).abs() < 0.01);
+    assert!((contain_rect.height - 40.0).abs() < 0.01);
+
+    let cover_rect = compute_object_fit_rect(container, 10, 10, ObjectFit::Cover);
+    assert!((cover_rect.x - 0.0).abs() < 0.01);
+    assert!((cover_rect.y - (-20.0)).abs() < 0.01);
+    assert!((cover_rect.width - 80.0).abs() < 0.01);
+    assert!((cover_rect.height - 80.0).abs() < 0.01);
+
+    let none_rect = compute_object_fit_rect(container, 10, 10, ObjectFit::None);
+    assert!((none_rect.x - 35.0).abs() < 0.01);
+    assert!((none_rect.y - 15.0).abs() < 0.01);
+    assert!((none_rect.width - 10.0).abs() < 0.01);
+    assert!((none_rect.height - 10.0).abs() < 0.01);
+
+    let scale_down_small = compute_object_fit_rect(container, 10, 10, ObjectFit::ScaleDown);
+    assert_eq!(scale_down_small, none_rect);
+    let scale_down_large = compute_object_fit_rect(container, 100, 100, ObjectFit::ScaleDown);
+    assert_eq!(scale_down_large, contain_rect);
+
+    // Rasterize `object-fit: contain`: pillarbox regions [0..20) and [60..80) remain untouched,
+    // while center [20..60) is red.
+    let mut fb_contain = FrameBuffer::new(80, 40);
+    let mut dl_contain = DisplayList::new();
+    dl_contain.push(DrawCommand::DrawImage {
+        bounds: container,
+        image: square_img.clone(),
+        object_fit: ObjectFit::Contain,
+    });
+    fb_contain.execute_display_list(&dl_contain);
+    assert_eq!(fb_contain.get_pixel(5, 20).a, 0, "left letterbox must stay empty");
+    assert_eq!(fb_contain.get_pixel(75, 20).a, 0, "right letterbox must stay empty");
+    assert_eq!(fb_contain.get_pixel(40, 20).r, 255, "centered square must be red");
+
+    // Rasterize `object-fit: cover` inside an offset sub-rect: must fill container completely
+    // AND clip strictly to container bounds (never bleed above/below).
+    let sub_container = Rect::new(10.0, 20.0, 80.0, 40.0);
+    let mut fb_cover = FrameBuffer::new(100, 80);
+    let mut dl_cover = DisplayList::new();
+    dl_cover.push(DrawCommand::DrawImage {
+        bounds: sub_container,
+        image: square_img,
+        object_fit: ObjectFit::Cover,
+    });
+    fb_cover.execute_display_list(&dl_cover);
+    assert_eq!(fb_cover.get_pixel(15, 25).r, 255, "cover fills left edge of container");
+    assert_eq!(fb_cover.get_pixel(85, 55).r, 255, "cover fills right edge of container");
+    assert_eq!(fb_cover.get_pixel(50, 10).a, 0, "cover must clip above container");
+    assert_eq!(fb_cover.get_pixel(50, 70).a, 0, "cover must clip below container");
 }
 
 #[test]

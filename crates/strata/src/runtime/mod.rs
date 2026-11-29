@@ -63,6 +63,46 @@ enum ReconcileOutcome {
     MutatedIsolatedBoundary,
 }
 
+/// Cached isolated stacking context slot annotated with its stable tree path and z-index
+/// so repeated `update_view()` passes (which mint fresh `EntityId`s) can splice in-place cleanly.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeIsolatedPaintSlot {
+    pub(crate) path: Vec<usize>,
+    pub(crate) z_index: Option<i32>,
+    pub(crate) slot: strata_render::compositor::IsolatedPaintSlot,
+}
+
+/// Cached scroll container paint slot annotated with its stable tree path so scroll ticks
+/// can splice ONLY that container's draw commands without recompiling clean siblings.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeScrollPaintSlot {
+    pub(crate) path: Vec<usize>,
+    pub(crate) slot: strata_render::compositor::ScrollPaintSlot,
+}
+
+/// Coalesced 1:1 continuous/high-resolution scroll delta queued for the next VSync frame.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDirectScroll {
+    pub(crate) container_path: Vec<usize>,
+    pub(crate) container_id: String,
+    pub(crate) is_id: bool,
+    pub(crate) delta_x: f32,
+    pub(crate) delta_y: f32,
+}
+
+/// Runtime-internal VSync phase alignment and quantized pixel state accompanying
+/// `AppRuntime::active_smooth_scroll` (kept outside `SmoothScrollTracker` to preserve
+/// public struct-literal backwards compatibility).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SmoothScrollPhaseState {
+    pub(crate) last_tick_time: Option<std::time::Instant>,
+    pub(crate) vsync_phase_align: bool,
+    pub(crate) nominal_frame_dt: f32,
+    pub(crate) first_frame_pending: bool,
+    pub(crate) rendered_y: f32,
+    pub(crate) direct_subpixel_rem_y: f32,
+}
+
 /// Live running application instance holding active state, layout tree, and display list.
 #[derive(Debug)]
 pub struct AppRuntime {
@@ -84,6 +124,24 @@ pub struct AppRuntime {
     pub(crate) input_last_prop_values: std::collections::HashMap<String, String>,
     /// Number of layout passes satisfied strictly by isolated boundary relayout (e.g. fixed HUD overlays).
     pub isolated_boundary_layouts: u64,
+    /// Number of display-list updates satisfied by splicing isolated boundary slots without a full compile.
+    pub isolated_display_list_patches: u64,
+    /// Number of scroll frames satisfied by splicing ONLY the scrolled container's display-list slot.
+    pub scroll_display_list_patches: u64,
+    /// Cached isolated stacking context command slices recorded on the last full display-list compile.
+    pub(crate) isolated_paint_slots: Vec<RuntimeIsolatedPaintSlot>,
+    /// Cached scrollable container command slices recorded on the last full display-list compile.
+    pub(crate) scroll_paint_slots: Vec<RuntimeScrollPaintSlot>,
+    /// Optional pixel-exact scroll blit hint queued for the next software/Cairo overlay present.
+    pub(crate) pending_scroll_blit: Option<strata_render::compositor::ScrollBlitHint>,
+    /// Coalesced continuous/high-res scroll impulse waiting for the next VSync `AnimationTick`.
+    pub(crate) pending_direct_scroll: Option<PendingDirectScroll>,
+    /// VSync phase-alignment & quantized pixel state for `active_smooth_scroll` and direct scroll.
+    pub(crate) smooth_scroll_phase: SmoothScrollPhaseState,
+    /// Index in `display_list.commands` where transient caret/tooltip overlay commands begin.
+    pub(crate) display_list_overlay_tail_start: usize,
+    /// Deferred accessibility rebuild flag set during isolated boundary ticks when no screen reader is attached.
+    pub(crate) a11y_tree_dirty: bool,
     pub caret_blink_epoch: std::time::Instant,
     pub last_caret_blink_state: bool,
     pub current_cursor: strata_platform::window::CursorIcon,
@@ -242,6 +300,8 @@ pub struct AppRuntime {
     pub(crate) prev_layout_cls_rects: Vec<(f32, f32, f32, f32)>,
     /// Active native DOM drag-and-drop operation (`ondragstart`, `ondragover`, `ondrop`, etc.).
     pub(crate) active_dom_drag: Option<ActiveDomDrag>,
+    /// Active OS external file drag hover target path (`PlatformEvent::FileDragOver` / `FileDragLeave`).
+    pub(crate) active_os_file_drag_over_path: Option<Vec<usize>>,
     /// Multi-click streak state `(timestamp, x, y, button, detail)` for DOM `PointerDown`/`MouseDown` events.
     pub(crate) last_dom_click: Option<(std::time::Instant, f32, f32, i16, i32)>,
     /// Previous frame's flattened child count per animation node ID for unkeyed list shift detection.
@@ -410,6 +470,15 @@ impl AppRuntime {
             active_input_last_prop_value: None,
             input_last_prop_values: std::collections::HashMap::new(),
             isolated_boundary_layouts: 0,
+            isolated_display_list_patches: 0,
+            scroll_display_list_patches: 0,
+            isolated_paint_slots: Vec::new(),
+            scroll_paint_slots: Vec::new(),
+            pending_scroll_blit: None,
+            pending_direct_scroll: None,
+            smooth_scroll_phase: SmoothScrollPhaseState::default(),
+            display_list_overlay_tail_start: 0,
+            a11y_tree_dirty: false,
             caret_blink_epoch: init_now,
             last_caret_blink_state: true,
             current_cursor: strata_platform::window::CursorIcon::Default,
@@ -490,6 +559,7 @@ impl AppRuntime {
             profile_history: FrameProfileHistory::default(),
             prev_layout_cls_rects: Vec::new(),
             active_dom_drag: None,
+            active_os_file_drag_over_path: None,
             last_dom_click: None,
             previous_child_counts: std::collections::HashMap::new(),
             pending_click: None,
@@ -628,6 +698,7 @@ impl AppRuntime {
 
     /// Re-evaluates layout and compiles display commands for the current frame.
     pub fn tick_frame(&mut self) -> &DisplayList {
+        self.pending_scroll_blit = None;
         self.frame_count += 1;
         self.unapply_scroll_offsets();
         let compute_start = std::time::Instant::now();
@@ -679,9 +750,469 @@ impl AppRuntime {
         false
     }
 
-    /// Recomputes layout strictly for isolated boundary subtrees (such as `position: fixed`
-    /// HUD overlays or `contain: strict` panels) without invalidating or running full root
-    /// layout across clean siblings.
+    fn subtree_has_scene_3d(node: &LayoutNode) -> bool {
+        let mut stack = vec![node];
+        while let Some(curr) = stack.pop() {
+            if curr.scene_3d.is_some() {
+                return true;
+            }
+            for child in &curr.children {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    /// Resolves raw compositor `IsolatedPaintSlot`s (keyed by current-frame `EntityId`) into
+    /// path- and z-index-annotated runtime slots so subsequent `update_view()` passes (which mint
+    /// fresh `EntityId`s) still match every isolated boundary deterministically.
+    fn bind_isolated_paint_slots(
+        root: &LayoutNode,
+        prefix: &[usize],
+        raw_slots: Vec<strata_render::compositor::IsolatedPaintSlot>,
+    ) -> Vec<RuntimeIsolatedPaintSlot> {
+        if raw_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut by_eid: std::collections::HashMap<strata_primitives::EntityId, Vec<usize>> =
+            std::collections::HashMap::with_capacity(raw_slots.len());
+        for (idx, s) in raw_slots.iter().enumerate() {
+            if s.entity_id.is_valid() {
+                by_eid.entry(s.entity_id).or_default().push(idx);
+            }
+        }
+        if by_eid.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved: Vec<Option<(Vec<usize>, Option<i32>)>> = vec![None; raw_slots.len()];
+        let mut path_buf = prefix.to_vec();
+        fn walk(
+            node: &LayoutNode,
+            path_buf: &mut Vec<usize>,
+            by_eid: &std::collections::HashMap<strata_primitives::EntityId, Vec<usize>>,
+            resolved: &mut [Option<(Vec<usize>, Option<i32>)>],
+        ) {
+            if node.entity_id.is_valid() {
+                if let Some(indices) = by_eid.get(&node.entity_id) {
+                    for &slot_idx in indices {
+                        resolved[slot_idx] = Some((path_buf.clone(), node.style.z_index));
+                    }
+                }
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path_buf.push(i);
+                walk(child, path_buf, by_eid, resolved);
+                path_buf.pop();
+            }
+        }
+        walk(root, &mut path_buf, &by_eid, &mut resolved);
+        raw_slots
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(slot, info)| {
+                info.map(|(path, z_index)| RuntimeIsolatedPaintSlot {
+                    path,
+                    z_index,
+                    slot,
+                })
+            })
+            .collect()
+    }
+
+    /// Splices freshly painted draw commands strictly for the dirty isolated stacking-context
+    /// boundaries (`roots`) into `self.display_list` without re-walking clean siblings.
+    ///
+    /// Returns `true` when all boundaries were patched in place, or `false` when a full
+    /// [`Self::compile_display_list`] pass is required.
+    fn patch_display_list_for_isolated_boundaries(&mut self, roots: &[&[usize]]) -> bool {
+        if self.gpu_2d_paths_enabled
+            || self.isolated_paint_slots.is_empty()
+            || roots.is_empty()
+            || self.display_list_overlay_tail_start > self.display_list.commands.len()
+        {
+            return false;
+        }
+
+        // Pre-validate every boundary root has a unique, valid, non-3D, same-z-index slot.
+        let mut targets: Vec<(usize, &[usize])> = Vec::with_capacity(roots.len());
+        for &bp_path in roots {
+            let Some(node) = Self::get_layout_node(&self.layout_root, bp_path) else {
+                return false;
+            };
+            if Self::subtree_has_scene_3d(node) {
+                return false;
+            }
+            let mut matched_start: Option<usize> = None;
+            let mut match_count = 0usize;
+            for rslot in &self.isolated_paint_slots {
+                if rslot.path.as_slice() == bp_path {
+                    match_count += 1;
+                    if rslot.z_index == node.style.z_index
+                        && rslot.slot.start <= rslot.slot.end
+                        && rslot.slot.end <= self.display_list_overlay_tail_start
+                    {
+                        matched_start = Some(rslot.slot.start);
+                    }
+                }
+            }
+            let Some(start) = matched_start else {
+                return false;
+            };
+            if match_count != 1 {
+                return false;
+            }
+            targets.push((start, bp_path));
+        }
+
+        // Patch right-to-left (descending start index) so splicing never invalidates earlier slots.
+        targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+
+        let compile_start = std::time::Instant::now();
+        for (_orig_start, bp_path) in targets {
+            let Some(slot_pos) = self
+                .isolated_paint_slots
+                .iter()
+                .position(|s| s.path.as_slice() == bp_path)
+            else {
+                return false;
+            };
+            let rslot = self.isolated_paint_slots[slot_pos].clone();
+            let Some(boundary_node) = Self::get_layout_node(&self.layout_root, bp_path) else {
+                return false;
+            };
+
+            let (sub_list, mut new_sub_slots) =
+                strata_render::compositor::Compositor::paint_isolated_slot(
+                    boundary_node,
+                    &rslot.slot,
+                    &[],
+                );
+
+            let old_start = rslot.slot.start;
+            let old_end = rslot.slot.end;
+            let old_len = old_end - old_start;
+            let new_len = sub_list.commands.len();
+            let delta = new_len as isize - old_len as isize;
+
+            self.display_list
+                .commands
+                .splice(old_start..old_end, sub_list.commands);
+
+            // Drop replaced slots within [old_start..old_end], adjust enclosing and trailing slots.
+            self.isolated_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.isolated_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
+            self.scroll_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.scroll_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+                if let Some(ref mut tidx) = s.slot.thumb_cmd_idx {
+                    if *tidx >= old_end {
+                        *tidx = (*tidx as isize + delta) as usize;
+                    }
+                }
+            }
+            for s in &mut new_sub_slots {
+                s.start += old_start;
+                s.end += old_start;
+            }
+            let bound_sub_slots =
+                Self::bind_isolated_paint_slots(boundary_node, bp_path, new_sub_slots);
+            self.isolated_paint_slots.extend(bound_sub_slots);
+            self.display_list_overlay_tail_start =
+                (self.display_list_overlay_tail_start as isize + delta) as usize;
+        }
+
+        // Refresh transient top-of-list caret / hover tooltip tail commands cleanly.
+        if self.active_focus.is_some()
+            || self.hover_tooltip_visible
+            || self.display_list.commands.len() > self.display_list_overlay_tail_start
+        {
+            self.display_list
+                .commands
+                .truncate(self.display_list_overlay_tail_start);
+            self.render_active_input_caret();
+            self.render_hover_tooltip();
+        }
+
+        self.pending_scroll_blit = None;
+        self.frame_profile.compile += compile_start.elapsed();
+        self.paint_dirty = false;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        self.isolated_display_list_patches += 1;
+        true
+    }
+
+    /// Returns `true` when a newly dispatched scroll impulse (discrete or continuous) is waiting
+    /// to paint its first VSync-aligned frame.
+    #[inline]
+    pub fn has_pending_scroll_frame(&self) -> bool {
+        self.smooth_scroll_phase.first_frame_pending || self.pending_direct_scroll.is_some()
+    }
+
+    /// Consumes and returns the pending pixel-exact Cairo scroll blit hint, if any.
+    #[inline]
+    pub fn take_pending_scroll_blit(&mut self) -> Option<strata_render::compositor::ScrollBlitHint> {
+        self.pending_scroll_blit.take()
+    }
+
+    /// Clears any pending scroll blit hint when a non-scroll display-list mutation occurs.
+    #[inline]
+    pub(crate) fn clear_pending_scroll_blit(&mut self) {
+        self.pending_scroll_blit = None;
+    }
+
+    /// Resolves raw compositor `ScrollPaintSlot`s (keyed by current-frame `EntityId`) into
+    /// path-annotated runtime slots.
+    fn bind_scroll_paint_slots(
+        root: &LayoutNode,
+        prefix: &[usize],
+        raw_slots: Vec<strata_render::compositor::ScrollPaintSlot>,
+    ) -> Vec<RuntimeScrollPaintSlot> {
+        if raw_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut by_eid: std::collections::HashMap<strata_primitives::EntityId, Vec<usize>> =
+            std::collections::HashMap::with_capacity(raw_slots.len());
+        for (idx, s) in raw_slots.iter().enumerate() {
+            if s.entity_id.is_valid() {
+                by_eid.entry(s.entity_id).or_default().push(idx);
+            }
+        }
+        if by_eid.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved: Vec<Option<Vec<usize>>> = vec![None; raw_slots.len()];
+        let mut path_buf = prefix.to_vec();
+        fn walk(
+            node: &LayoutNode,
+            path_buf: &mut Vec<usize>,
+            by_eid: &std::collections::HashMap<strata_primitives::EntityId, Vec<usize>>,
+            resolved: &mut [Option<Vec<usize>>],
+        ) {
+            if node.entity_id.is_valid() {
+                if let Some(indices) = by_eid.get(&node.entity_id) {
+                    for &slot_idx in indices {
+                        resolved[slot_idx] = Some(path_buf.clone());
+                    }
+                }
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path_buf.push(i);
+                walk(child, path_buf, by_eid, resolved);
+                path_buf.pop();
+            }
+        }
+        walk(root, &mut path_buf, &by_eid, &mut resolved);
+        raw_slots
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(slot, path_opt)| path_opt.map(|path| RuntimeScrollPaintSlot { path, slot }))
+            .collect()
+    }
+
+    /// Splices freshly painted draw commands strictly for a single scrolled container (`path`)
+    /// into `self.display_list` without recompiling clean siblings, HUD overlays, or 3D viewports.
+    ///
+    /// Returns `true` when patched cleanly in-place, or `false` when a full
+    /// [`Self::compile_display_list`] pass is required.
+    pub(crate) fn patch_display_list_for_scroll(
+        &mut self,
+        path: &[usize],
+        updated_thumb_bounds: Option<strata_layout::Rect>,
+    ) -> bool {
+        if self.gpu_2d_paths_enabled
+            || self.has_anchored_portals
+            || self.scroll_paint_slots.is_empty()
+            || self.display_list_overlay_tail_start > self.display_list.commands.len()
+        {
+            return false;
+        }
+        let mut matched_pos: Option<usize> = None;
+        let mut match_count = 0usize;
+        for (idx, rslot) in self.scroll_paint_slots.iter().enumerate() {
+            if rslot.path.as_slice() == path {
+                match_count += 1;
+                if rslot.slot.start <= rslot.slot.end
+                    && rslot.slot.end <= self.display_list_overlay_tail_start
+                {
+                    matched_pos = Some(idx);
+                }
+            }
+        }
+        if match_count != 1 {
+            return false;
+        }
+        let Some(slot_pos) = matched_pos else {
+            return false;
+        };
+        let rslot = self.scroll_paint_slots[slot_pos].clone();
+        // If this is a non-stacking-context slot whose thumb was hoisted into Layer 6,
+        // require a valid thumb_cmd_idx so we never leave a stale scrollbar thumb behind.
+        if !rslot.slot.is_stacking_context && rslot.slot.skip_hoisted && updated_thumb_bounds.is_some()
+        {
+            let Some(tidx) = rslot.slot.thumb_cmd_idx else {
+                return false;
+            };
+            if tidx >= self.display_list_overlay_tail_start
+                || !matches!(
+                    self.display_list.commands.get(tidx),
+                    Some(strata_render::compositor::DrawCommand::DrawRoundedRect { .. })
+                )
+            {
+                return false;
+            }
+        }
+
+        let Some(scroll_node) = Self::get_layout_node(&self.layout_root, path) else {
+            return false;
+        };
+        if Self::subtree_has_scene_3d(scroll_node) {
+            return false;
+        }
+
+        let compile_start = std::time::Instant::now();
+        let target_ptr = scroll_node as *const LayoutNode as usize;
+        let target_overlay = self
+            .build_scrollbar_overlays()
+            .into_iter()
+            .find(|b| b.node_ptr == target_ptr);
+        let local_scrollbars = if rslot.slot.is_stacking_context || !rslot.slot.skip_hoisted {
+            target_overlay.iter().cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+
+        let (sub_list, mut new_iso_slots, mut new_scroll_slots) =
+            strata_render::compositor::Compositor::paint_scroll_slot(
+                scroll_node,
+                &rslot.slot,
+                &local_scrollbars,
+            );
+
+        let old_start = rslot.slot.start;
+        let old_end = rslot.slot.end;
+        let old_len = old_end - old_start;
+        let new_len = sub_list.commands.len();
+        let delta = new_len as isize - old_len as isize;
+        let shifted_thumb_idx = rslot.slot.thumb_cmd_idx.map(|tidx| {
+            if tidx >= old_end {
+                (tidx as isize + delta) as usize
+            } else {
+                tidx
+            }
+        });
+
+        self.display_list
+            .commands
+            .splice(old_start..old_end, sub_list.commands);
+
+        // Update hoisted Layer-6 scrollbar thumb bounds, color, and radius in-place if present.
+        if let Some(tidx) = shifted_thumb_idx {
+            if let Some(strata_render::compositor::DrawCommand::DrawRoundedRect {
+                bounds,
+                color,
+                border_radius,
+                ..
+            }) = self.display_list.commands.get_mut(tidx)
+            {
+                if let Some(ref ov) = target_overlay {
+                    *bounds = ov.thumb_bounds;
+                    *color = ov.color;
+                    *border_radius = ov.thumb_radius;
+                } else if let Some(new_tb) = updated_thumb_bounds {
+                    *bounds = new_tb;
+                }
+            }
+        }
+
+        // Adjust isolated_paint_slots.
+        self.isolated_paint_slots
+            .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+        for s in &mut self.isolated_paint_slots {
+            if s.slot.start >= old_end {
+                s.slot.start = (s.slot.start as isize + delta) as usize;
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            }
+        }
+        for s in &mut new_iso_slots {
+            s.start += old_start;
+            s.end += old_start;
+        }
+        let bound_iso = Self::bind_isolated_paint_slots(scroll_node, path, new_iso_slots);
+        self.isolated_paint_slots.extend(bound_iso);
+
+        // Adjust scroll_paint_slots.
+        self.scroll_paint_slots
+            .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+        for s in &mut self.scroll_paint_slots {
+            if s.slot.start >= old_end {
+                s.slot.start = (s.slot.start as isize + delta) as usize;
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            }
+            if let Some(ref mut tidx) = s.slot.thumb_cmd_idx {
+                if *tidx >= old_end {
+                    *tidx = (*tidx as isize + delta) as usize;
+                }
+            }
+        }
+        for s in &mut new_scroll_slots {
+            s.start += old_start;
+            s.end += old_start;
+            if let Some(ref mut tidx) = s.thumb_cmd_idx {
+                *tidx += old_start;
+            }
+        }
+        let mut bound_scroll = Self::bind_scroll_paint_slots(scroll_node, path, new_scroll_slots);
+        if let Some(tidx) = shifted_thumb_idx {
+            if let Some(self_slot) = bound_scroll.iter_mut().find(|s| s.path.as_slice() == path) {
+                self_slot.slot.thumb_cmd_idx = Some(tidx);
+            }
+        }
+        self.scroll_paint_slots.extend(bound_scroll);
+
+        self.display_list_overlay_tail_start =
+            (self.display_list_overlay_tail_start as isize + delta) as usize;
+
+        // Refresh transient caret / hover tooltip tail commands cleanly.
+        if self.active_focus.is_some()
+            || self.hover_tooltip_visible
+            || self.display_list.commands.len() > self.display_list_overlay_tail_start
+        {
+            self.display_list
+                .commands
+                .truncate(self.display_list_overlay_tail_start);
+            self.render_active_input_caret();
+            self.render_hover_tooltip();
+        }
+
+        self.frame_profile.compile += compile_start.elapsed();
+        self.paint_dirty = false;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        self.scroll_display_list_patches += 1;
+        true
+    }
+
+    /// Recomputes layout and post-layout passes strictly for isolated boundary subtrees (such as
+    /// `position: fixed` HUD overlays or `contain: strict` panels) without invalidating or
+    /// running full root layout, spatial, IR, accessibility, or display-list passes across clean
+    /// siblings.
     ///
     /// Returns `true` when all boundaries were relaid out cleanly in isolation, or `false`
     /// when a fallback to full [`Self::tick_frame`] is required.
@@ -745,7 +1276,20 @@ impl AppRuntime {
         self.frame_count += 1;
         self.layout_computations += 1;
         self.isolated_boundary_layouts += 1;
-        Self::sync_layout_to_ir(&self.layout_root, &mut self.ir_graph);
+
+        // Scoped IR geometry sync strictly inside dirty boundaries (falls back if topology changed).
+        let mut ir_synced_in_place = true;
+        for &bp_path in &roots {
+            if !Self::sync_layout_to_ir_for_path(&self.layout_root, &mut self.ir_graph, bp_path) {
+                ir_synced_in_place = false;
+                break;
+            }
+        }
+        if !ir_synced_in_place {
+            self.ir_graph = Self::build_ir_graph(&self.root_blueprint);
+            Self::sync_layout_to_ir(&self.layout_root, &mut self.ir_graph);
+        }
+
         self.frame_profile.layout += compute_start.elapsed();
         if perf_logging_enabled() {
             perf_log_ms(
@@ -754,12 +1298,23 @@ impl AppRuntime {
                 format!("{} boundary subtree(s)", roots.len()),
             );
         }
-        self.sync_active_input_layout();
-        self.dispatch_resize_observers();
-        self.spatial_index
-            .rebuild(&self.root_blueprint, &self.layout_root);
-        self.update_accessibility_tree();
-        self.compile_display_list();
+        if self.active_focus.is_some() {
+            self.sync_active_input_layout();
+        }
+        if self.has_resize_listeners {
+            self.dispatch_resize_observers();
+        }
+        if !self
+            .spatial_index
+            .update_isolated_boundaries(&self.root_blueprint, &self.layout_root, &roots)
+        {
+            self.spatial_index
+                .rebuild(&self.root_blueprint, &self.layout_root);
+        }
+        self.update_accessibility_tree_for_isolated_boundaries();
+        if !self.patch_display_list_for_isolated_boundaries(&roots) {
+            self.compile_display_list();
+        }
         true
     }
 
@@ -1119,6 +1674,34 @@ impl AppRuntime {
         })
     }
 
+    fn scene_payloads_share_retained_handle(
+        s1: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        s2: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> bool {
+        fn extract(
+            any: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+        ) -> Option<&strata_render::scene3d::Scene3D> {
+            any.downcast_ref::<strata_render::scene3d::Scene3D>()
+                .or_else(|| {
+                    any.downcast_ref::<std::sync::Arc<strata_render::scene3d::Scene3D>>()
+                        .map(|a| a.as_ref())
+                })
+        }
+        let (Some(a), Some(b)) = (extract(s1), extract(s2)) else {
+            return false;
+        };
+        let (Some(h1), Some(h2)) = (a.retained_handle(), b.retained_handle()) else {
+            return false;
+        };
+        h1.ptr_eq(h2)
+            && a.meshes.is_empty()
+            && b.meshes.is_empty()
+            && a.lights.is_empty()
+            && b.lights.is_empty()
+            && a.retained_terrain().is_none()
+            && b.retained_terrain().is_none()
+    }
+
     fn attributes_visually_equal(a: &[strata_dom::Attribute], b: &[strata_dom::Attribute]) -> bool {
         let mut iter_a = a.iter().filter(|attr| {
             !matches!(
@@ -1147,7 +1730,8 @@ impl AppRuntime {
                     (
                         strata_dom::Attribute::ScenePayload(s1),
                         strata_dom::Attribute::ScenePayload(s2),
-                    ) if std::sync::Arc::ptr_eq(s1, s2) => {}
+                    ) if std::sync::Arc::ptr_eq(s1, s2)
+                        || Self::scene_payloads_share_retained_handle(s1, s2) => {}
                     _ => return false,
                 },
                 _ => return false,
@@ -1717,8 +2301,6 @@ impl AppRuntime {
         let mut next_blueprint = new_view.root.flatten_fragments();
         next_blueprint.ensure_entity_ids();
         let old_blueprint = std::mem::replace(&mut self.root_blueprint, next_blueprint);
-        self.has_resize_listeners = Self::blueprint_has_resize_listeners(&self.root_blueprint);
-        self.ir_graph = Self::build_ir_graph(&self.root_blueprint);
         let sheets = Self::collect_stylesheets_from_blueprint(&self.root_blueprint);
         let sheets_unchanged = self.cached_stylesheets == sheets;
         if !sheets_unchanged {
@@ -1828,26 +2410,8 @@ impl AppRuntime {
         }
         let active_input_reconciled = self.reconcile_active_input_from_blueprint();
         self.sync_active_input_layout();
-        self.dynamic_text_bindings.clear();
-        let mut path_buf = Vec::new();
-        Self::collect_dynamic_text_bindings(
-            &self.root_blueprint,
-            &mut path_buf,
-            &mut self.dynamic_text_bindings,
-        );
-        let now_ms = self.now_ms();
-        let sync_start = std::time::Instant::now();
-        self.sync_tree_animations(now_ms);
-        if self.had_active_animations || self.has_active_animations() {
-            strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
-        }
-        if perf_logging_enabled() {
-            perf_log_ms("sync_tree_animations", sync_start, "update_view");
-        }
-        self.reconcile_pointer_capture_after_view_update();
-        self.refresh_hover_tooltip_after_view_update();
 
-        let can_use_isolated_relayout = matches!(
+        let can_try_isolated = matches!(
             reconcile_outcome,
             Some(ReconcileOutcome::MutatedIsolatedBoundary)
         ) && !isolated_boundaries.is_empty()
@@ -1858,8 +2422,79 @@ impl AppRuntime {
             && !self.has_active_animations()
             && !active_input_reconciled;
 
-        if can_use_isolated_relayout && self.tick_isolated_boundaries(&isolated_boundaries) {
-            return;
+        let now_ms = self.now_ms();
+        let mut isolated_anim_synced = false;
+        let mut post_reconcile_updated = false;
+        if can_try_isolated {
+            if !self.has_resize_listeners {
+                for bp_path in &isolated_boundaries {
+                    if let Some(bp) = Self::find_blueprint_at_path(&self.root_blueprint, bp_path) {
+                        if Self::blueprint_has_resize_listeners(bp) {
+                            self.has_resize_listeners = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.dynamic_text_bindings
+                .retain(|b| !isolated_boundaries.iter().any(|bp| b.path.starts_with(bp)));
+            for bp_path in &isolated_boundaries {
+                if let Some(bp) = Self::find_blueprint_at_path(&self.root_blueprint, bp_path) {
+                    let mut path_buf = bp_path.clone();
+                    Self::collect_dynamic_text_bindings(
+                        bp,
+                        &mut path_buf,
+                        &mut self.dynamic_text_bindings,
+                    );
+                }
+            }
+            let sync_start = std::time::Instant::now();
+            isolated_anim_synced =
+                self.sync_tree_animations_for_boundaries(&isolated_boundaries, now_ms);
+            if perf_logging_enabled() {
+                perf_log_ms(
+                    "sync_tree_animations_isolated",
+                    sync_start,
+                    format!(
+                        "{} boundary(s), synced={}",
+                        isolated_boundaries.len(),
+                        isolated_anim_synced
+                    ),
+                );
+            }
+            if isolated_anim_synced && !self.had_active_animations && !self.has_active_animations() {
+                self.reconcile_pointer_capture_after_view_update();
+                self.refresh_hover_tooltip_after_view_update();
+                post_reconcile_updated = true;
+                if self.tick_isolated_boundaries(&isolated_boundaries) {
+                    return;
+                }
+            }
+        }
+
+        // Full fallback path (non-isolated mutation, new animations, or isolated tick bailout).
+        self.has_resize_listeners = Self::blueprint_has_resize_listeners(&self.root_blueprint);
+        self.ir_graph = Self::build_ir_graph(&self.root_blueprint);
+        self.dynamic_text_bindings.clear();
+        let mut path_buf = Vec::new();
+        Self::collect_dynamic_text_bindings(
+            &self.root_blueprint,
+            &mut path_buf,
+            &mut self.dynamic_text_bindings,
+        );
+        if !isolated_anim_synced {
+            let sync_start = std::time::Instant::now();
+            self.sync_tree_animations(now_ms);
+            if perf_logging_enabled() {
+                perf_log_ms("sync_tree_animations", sync_start, "update_view");
+            }
+        }
+        if self.had_active_animations || self.has_active_animations() {
+            strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
+        }
+        if !post_reconcile_updated {
+            self.reconcile_pointer_capture_after_view_update();
+            self.refresh_hover_tooltip_after_view_update();
         }
 
         if matches!(
@@ -2038,12 +2673,17 @@ impl AppRuntime {
             None
         };
         let scrollbar_overlays = self.build_scrollbar_overlays();
-        self.display_list =
-            strata_render::compositor::Compositor::build_document_display_list_with_scrollbars(
+        let (display_list, raw_slots, raw_scroll_slots) =
+            strata_render::compositor::Compositor::build_document_display_list_with_scrollbars_and_all_slots(
                 &self.layout_root,
                 viewport,
                 &scrollbar_overlays,
             );
+        self.display_list = display_list;
+        self.isolated_paint_slots =
+            Self::bind_isolated_paint_slots(&self.layout_root, &[], raw_slots);
+        self.scroll_paint_slots =
+            Self::bind_scroll_paint_slots(&self.layout_root, &[], raw_scroll_slots);
         strata_render::compositor::Compositor::append_top_layer_portals_with_scrollbars(
             &self.layout_root,
             &mut self.display_list,
@@ -2059,6 +2699,7 @@ impl AppRuntime {
                 }
             }
         }
+        self.display_list_overlay_tail_start = self.display_list.commands.len();
         self.render_active_input_caret();
         self.render_hover_tooltip();
         if self.gpu_2d_paths_enabled {
@@ -2191,14 +2832,19 @@ impl AppRuntime {
             PlatformEvent::WindowFocused(true) => false,
             PlatformEvent::WindowCloseRequested => false,
             PlatformEvent::Scroll {
-                delta_x, delta_y, ..
+                delta_x,
+                delta_y,
+                is_momentum,
             } => {
                 let tooltip_dismissed = self.dismiss_hover_tooltip_and_repaint();
-                let (wheel_handled, scroll_changed) = self.dispatch_smooth_scroll_action(
+                let (wheel_handled, scroll_changed) = self.dispatch_scroll_input(
                     self.last_mouse_pos.0,
                     self.last_mouse_pos.1,
                     *delta_x,
                     *delta_y,
+                    *is_momentum,
+                    false,
+                    std::time::Duration::from_millis(16),
                 );
                 if wheel_handled {
                     self.rebuild_layout_tree();
@@ -2218,7 +2864,12 @@ impl AppRuntime {
                 self.last_mouse_pos = (*x, *y);
                 self.mark_pending_click_dragged_if_moved(*x, *y);
                 let hover_changed = self.update_hover(*x, *y);
-                let move_changed = self.dispatch_pointer_move_action(*x, *y).needs_redraw();
+                let is_retained_canvas = self.target_is_retained_canvas3d(*x, *y);
+                let move_action = self.dispatch_pointer_move_action(*x, *y);
+                if move_action == PointerMoveAction::DomListenerInvoked && is_retained_canvas {
+                    self.mark_viewport_3d_dirty();
+                }
+                let move_changed = move_action.needs_redraw();
                 self.current_cursor = self.resolved_cursor_at(*x, *y);
                 move_changed || hover_changed
             }
@@ -2345,23 +2996,37 @@ impl AppRuntime {
                 if *button != strata_platform::MouseButton::Right {
                     self.record_pending_click(btn_idx, *x, *y);
                 }
+                let signals_before = strata_dom::reactive::has_dirty_signals();
                 let action = self.dispatch_pointer_down_action_with_button_and_modifiers(
                     *x,
                     *y,
                     btn_idx,
                     Default::default(),
                 );
+                let retained_canvas = action == PointerDownAction::DomListenerInvoked
+                    && !signals_before
+                    && !strata_dom::reactive::has_dirty_signals()
+                    && self.target_is_retained_canvas3d(*x, *y);
+                if retained_canvas {
+                    self.mark_viewport_3d_dirty();
+                }
                 let ctx_invoked = if *button == strata_platform::MouseButton::Right {
                     self.dispatch_context_menu(*x, *y)
                 } else {
                     false
                 };
                 let dynamic_updated = self.sync_dynamic_text();
-                let changed = if action.needs_rebuild() || ctx_invoked || dynamic_updated {
+                let changed = if (!retained_canvas && action.needs_rebuild())
+                    || ctx_invoked
+                    || dynamic_updated
+                {
                     self.rebuild_layout_tree();
                     true
                 } else {
-                    tooltip_dismissed || action.needs_redraw() || self.restyle_for_active_change()
+                    retained_canvas
+                        || tooltip_dismissed
+                        || action.needs_redraw()
+                        || self.restyle_for_active_change()
                 };
                 self.current_cursor = self.resolved_cursor_at(*x, *y);
                 changed
@@ -2374,20 +3039,32 @@ impl AppRuntime {
                     self.is_mouse_down = false;
                 }
                 let suppressed_by_drag = self.is_pointer_drag_suppressing_click();
+                let signals_before = strata_dom::reactive::has_dirty_signals();
+                let was_retained_canvas = self.target_is_retained_canvas3d(*x, *y);
                 let action = self.dispatch_pointer_up_action_with_button(*x, *y, btn_idx);
+                let retained_canvas = action == PointerUpAction::DomListenerInvoked
+                    && !signals_before
+                    && !strata_dom::reactive::has_dirty_signals()
+                    && was_retained_canvas;
+                if retained_canvas {
+                    self.mark_viewport_3d_dirty();
+                }
                 let click_invoked = if *button != strata_platform::MouseButton::Right {
                     self.dispatch_click_on_mouse_up(btn_idx, *x, *y, suppressed_by_drag)
                 } else {
                     false
                 };
                 let dynamic_updated = self.sync_dynamic_text();
-                let changed = if action.needs_rebuild() || click_invoked || dynamic_updated {
+                let changed = if (!retained_canvas && action.needs_rebuild())
+                    || click_invoked
+                    || dynamic_updated
+                {
                     self.rebuild_layout_tree();
                     true
                 } else if was_mouse_down {
-                    action.needs_redraw() || self.restyle_for_active_change()
+                    retained_canvas || action.needs_redraw() || self.restyle_for_active_change()
                 } else {
-                    action.needs_redraw()
+                    retained_canvas || action.needs_redraw()
                 };
                 self.current_cursor = self.resolved_cursor_at(*x, *y);
                 changed
@@ -2417,6 +3094,38 @@ impl AppRuntime {
                 let res = self.dispatch_key_event(event);
                 let dynamic_updated = self.sync_dynamic_text();
                 tooltip_dismissed || res.needs_redraw() || dynamic_updated
+            }
+            PlatformEvent::DoubleClick { x, y, .. } => {
+                self.last_mouse_pos = (*x, *y);
+                let tooltip_dismissed = self.dismiss_hover_tooltip_and_repaint();
+                let dbl_handled = self.dispatch_dblclick(*x, *y);
+                let dynamic_updated = self.sync_dynamic_text();
+                if dbl_handled || dynamic_updated {
+                    self.rebuild_layout_tree();
+                    true
+                } else {
+                    tooltip_dismissed
+                }
+            }
+            PlatformEvent::FileDragOver { x, y } => {
+                let hover_handled = self.dispatch_file_drag_over(*x, *y);
+                let dynamic_updated = self.sync_dynamic_text();
+                if hover_handled || dynamic_updated {
+                    self.rebuild_layout_tree();
+                    true
+                } else {
+                    false
+                }
+            }
+            PlatformEvent::FileDragLeave => {
+                let leave_handled = self.dispatch_file_drag_leave();
+                let dynamic_updated = self.sync_dynamic_text();
+                if leave_handled || dynamic_updated {
+                    self.rebuild_layout_tree();
+                    true
+                } else {
+                    false
+                }
             }
             PlatformEvent::FileDrop(paths) => {
                 let tooltip_dismissed = self.dismiss_hover_tooltip_and_repaint();

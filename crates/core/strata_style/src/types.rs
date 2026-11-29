@@ -486,6 +486,17 @@ pub enum TextAlign {
     Justify,
 }
 
+/// CSS `object-fit` sizing behavior for replaced content such as `<img>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
 /// Font style (normal, italic, oblique).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FontStyle {
@@ -1531,6 +1542,7 @@ pub struct ComputedStyle {
 
     // Aspect Ratio & Layout
     pub aspect_ratio: Option<f32>,
+    pub object_fit: ObjectFit,
 
     // Visual Effects
     pub backdrop_filter: Option<crate::effects::BackdropFilter>,
@@ -1664,6 +1676,7 @@ impl Default for ComputedStyle {
             outline_offset: 0.0,
 
             aspect_ratio: None,
+            object_fit: ObjectFit::Fill,
 
             backdrop_filter: None,
             filter: None,

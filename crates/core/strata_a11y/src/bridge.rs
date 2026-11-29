@@ -59,4 +59,10 @@ impl A11yBridge {
     pub fn current_tree(&self) -> Option<&A11yTree> {
         self.current_tree.as_ref()
     }
+
+    /// Returns `true` when an assistive-technology action handler is attached to this bridge.
+    #[inline]
+    pub fn has_action_handler(&self) -> bool {
+        self.action_handler.is_some()
+    }
 }

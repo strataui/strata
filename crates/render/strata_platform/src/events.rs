@@ -229,6 +229,8 @@ pub enum PlatformEvent {
     },
 
     // File Drag-and-Drop
+    FileDragOver { x: f32, y: f32 },
+    FileDragLeave,
     FileDrop(Vec<PathBuf>),
 
     // Desktop System Tray

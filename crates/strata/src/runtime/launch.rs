@@ -232,10 +232,16 @@ pub(crate) fn compute_next_wakeup(
             None => d,
         });
     };
+    let uncapped = uncapped_present || rt.has_uncapped_canvas3d();
+    let refresh_interval = primary_refresh_interval();
     if let Some(d) = frame_hook_due_in {
         consider(d);
-    } else if rt.poll_retained_3d_dirty() {
-        consider(std::time::Duration::ZERO);
+    }
+    if rt.poll_retained_3d_dirty() {
+        let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
+        if !armed_on_vsync {
+            consider(std::time::Duration::ZERO);
+        }
     }
     if let Some(d) = rt.next_hover_tooltip_due_in() {
         consider(d);
@@ -243,9 +249,18 @@ pub(crate) fn compute_next_wakeup(
     if strata_dom::reactive::has_dirty_signals() {
         consider(std::time::Duration::ZERO);
     }
-    let uncapped = uncapped_present || rt.has_uncapped_canvas3d();
+    if rt.has_pending_scroll_frame() {
+        // When an on_frame callback is already armed within one refresh period, ride that exact
+        // VSync tick instead of waking off-phase; when idle (or on a slow timer), wake on the next
+        // GLib idle pass so burst HID scroll packets coalesce and paint Frame 1 immediately.
+        let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
+        if !armed_on_vsync {
+            consider(std::time::Duration::ZERO);
+        }
+    }
     if rt.has_active_animations()
         || rt.active_smooth_scroll.is_some()
+        || rt.pending_direct_scroll.is_some()
         || rt.scrollbar_drag.is_some()
         || rt.pending_window_drag.is_some()
         || rt.drag_selection_active
@@ -254,7 +269,7 @@ pub(crate) fn compute_next_wakeup(
         let anim_interval = if uncapped {
             std::time::Duration::ZERO
         } else {
-            primary_refresh_interval()
+            refresh_interval
         };
         consider(anim_interval);
     } else if rt.active_focus.is_some() {
@@ -766,28 +781,41 @@ where
                 needs_redraw = true;
             }
             if let strata_platform::PlatformEvent::Scroll {
-                delta_x, delta_y, ..
+                delta_x,
+                delta_y,
+                is_momentum,
             } = event
             {
                 if let Some(pos) = strata_platform::gtk_take_scroll_pointer_pos() {
                     rt.last_mouse_pos = pos;
                 }
+                let is_continuous =
+                    *is_momentum || strata_platform::gtk_take_scroll_is_continuous();
                 let (px, py) = rt.last_mouse_pos;
                 let signals_before = strata_dom::reactive::has_dirty_signals();
-                let (wheel_handled, scroll_changed) =
-                    rt.dispatch_smooth_scroll_action(px, py, *delta_x, *delta_y);
+                let (wheel_handled, scroll_changed) = rt.dispatch_scroll_input(
+                    px,
+                    py,
+                    *delta_x,
+                    *delta_y,
+                    is_continuous,
+                    true,
+                    primary_refresh_interval(),
+                );
                 if wheel_handled {
                     let retained_only = !signals_before
                         && !strata_dom::reactive::has_dirty_signals()
                         && rt.target_is_retained_canvas3d(px, py);
-                    if !retained_only {
+                    if retained_only {
+                        rt.mark_viewport_3d_dirty();
+                    } else {
                         needs_rebuild = true;
                     }
                 }
-                if rt.dismiss_hover_tooltip_and_repaint() {
-                    needs_redraw = true;
-                }
-                if scroll_changed {
+                let tooltip_dismissed = rt.dismiss_hover_tooltip_and_repaint();
+                // Do not synchronously present off-VSync inside PlatformEvent::Scroll when a
+                // VSync-aligned scroll frame is queued; ride the upcoming AnimationTick instead.
+                if !rt.has_pending_scroll_frame() && (scroll_changed || tooltip_dismissed) {
                     needs_redraw = true;
                 }
             }
@@ -801,6 +829,12 @@ where
                 } else {
                     false
                 };
+                if anim_changed || caret_changed || tooltip_changed {
+                    rt.clear_pending_scroll_blit();
+                    rt.mark_paint_dirty();
+                } else if mcp_changed {
+                    rt.mark_paint_dirty();
+                }
                 if scroll_changed
                     || anim_changed
                     || caret_changed
@@ -823,16 +857,26 @@ where
                     let interval = explicit_interval.unwrap_or_else(primary_refresh_interval);
                     let now = std::time::Instant::now();
                     let deadline = *next_deadline_opt.get_or_insert_with(|| *last_called + interval);
+                    let vsync_driven = explicit_interval.is_none()
+                        && strata_platform::gtk_prev_tick_vsync_presented();
                     let tolerance = if explicit_interval.is_none() {
                         std::time::Duration::from_micros(1_500).min(interval / 3)
                     } else {
                         std::time::Duration::from_micros(600).min(interval / 3)
                     };
-                    if now + tolerance >= deadline {
+                    if vsync_driven || now + tolerance >= deadline {
                         let elapsed = now.saturating_duration_since(*last_called);
                         *last_called = now;
-                        let mut next_dl = deadline + interval;
-                        if next_dl < now + (interval / 2) {
+                        let mut next_dl = if vsync_driven {
+                            now + interval
+                        } else {
+                            let mut candidate = deadline + interval;
+                            if candidate < now + (interval / 2) {
+                                candidate = now + interval;
+                            }
+                            candidate
+                        };
+                        if next_dl < now {
                             next_dl = now + interval;
                         }
                         *next_deadline_opt = Some(next_dl);
@@ -913,9 +957,11 @@ where
                             && !signals_before
                             && !strata_dom::reactive::has_dirty_signals()
                             && rt.target_is_retained_canvas3d(*x, *y);
-                        if action.needs_rebuild() && !retained_only {
+                        if retained_only {
+                            rt.mark_viewport_3d_dirty();
+                        } else if action.needs_rebuild() {
                             needs_rebuild = true;
-                        } else if action.needs_redraw() && !retained_only {
+                        } else if action.needs_redraw() {
                             needs_redraw = true;
                         }
                         if rt.drain_edit_commands() {
@@ -937,9 +983,11 @@ where
                         && !signals_before
                         && !strata_dom::reactive::has_dirty_signals()
                         && rt.target_is_retained_canvas3d(*x, *y);
-                    if action.needs_rebuild() && !retained_only {
+                    if retained_only {
+                        rt.mark_viewport_3d_dirty();
+                    } else if action.needs_rebuild() {
                         needs_rebuild = true;
-                    } else if action.needs_redraw() && !retained_only {
+                    } else if action.needs_redraw() {
                         needs_redraw = true;
                     }
                 } else if *button == strata_platform::MouseButton::Right {
@@ -953,9 +1001,11 @@ where
                         && !signals_before
                         && !strata_dom::reactive::has_dirty_signals()
                         && rt.target_is_retained_canvas3d(*x, *y);
-                    if action.needs_rebuild() && !retained_only {
+                    if retained_only {
+                        rt.mark_viewport_3d_dirty();
+                    } else if action.needs_rebuild() {
                         needs_rebuild = true;
-                    } else if action.needs_redraw() && !retained_only {
+                    } else if action.needs_redraw() {
                         needs_redraw = true;
                     }
                     if rt.dispatch_context_menu(*x, *y) {
@@ -986,9 +1036,11 @@ where
                     && !signals_before
                     && !strata_dom::reactive::has_dirty_signals()
                     && was_retained_canvas;
-                if action.needs_rebuild() && !retained_only {
+                if retained_only {
+                    rt.mark_viewport_3d_dirty();
+                } else if action.needs_rebuild() {
                     needs_rebuild = true;
-                } else if action.needs_redraw() && !retained_only {
+                } else if action.needs_redraw() {
                     needs_redraw = true;
                 }
                 if *button != strata_platform::MouseButton::Right
@@ -1030,9 +1082,11 @@ where
                         && !signals_before
                         && !strata_dom::reactive::has_dirty_signals()
                         && is_retained_canvas;
-                    if action.needs_rebuild() && !retained_only {
+                    if retained_only {
+                        rt.mark_viewport_3d_dirty();
+                    } else if action.needs_rebuild() {
                         needs_rebuild = true;
-                    } else if action.needs_redraw() && !retained_only {
+                    } else if action.needs_redraw() {
                         needs_redraw = true;
                     }
                     let hover_changed = rt.update_hover(*x, *y);
@@ -1144,6 +1198,16 @@ where
                 } else if res.needs_redraw() {
                     needs_redraw = true;
                 }
+            }
+            if let strata_platform::PlatformEvent::FileDragOver { x, y } = event {
+                if rt.dispatch_file_drag_over(*x, *y) {
+                    needs_rebuild = true;
+                }
+            }
+            if matches!(event, strata_platform::PlatformEvent::FileDragLeave)
+                && rt.dispatch_file_drag_leave()
+            {
+                needs_rebuild = true;
             }
             if let strata_platform::PlatformEvent::FileDrop(paths) = event {
                 if rt.dismiss_hover_tooltip_and_repaint() {
@@ -1363,6 +1427,11 @@ where
                     (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
                     _ => None,
                 };
+                strata_platform::gtk_set_pending_scroll_blit(if overlay_dirty {
+                    rt.take_pending_scroll_blit()
+                } else {
+                    None
+                });
                 let gpu_timings = strata_platform::try_present_display_list_gpu_timed(
                     &rt.display_list,
                     w,
@@ -1371,6 +1440,7 @@ where
                     transparent_bg,
                     cursor_pair,
                 );
+                strata_platform::gtk_set_pending_scroll_blit(None);
                 if gpu_timings.presented {
                     last_presented_dl_gen_ev.set(dl_gen);
                     rt.record_raster_time(gpu_timings.raster_2d);
@@ -1583,4 +1653,52 @@ mod tests {
             "Blocking present stall under uncapped mode must be flagged"
         );
     }
+
+    #[test]
+    fn compute_next_wakeup_scroll_rides_armed_vsync_and_wakes_immediately_when_idle() {
+        reset_component_hooks();
+        let _ = take_dirty_signals();
+
+        let mut rt = crate::AppRuntime::new(
+            rsx! {
+                <div id="sc" class="flex flex-col w-[300px] h-[200px] overflow-y-auto">
+                    <div class="h-[1000px] w-full shrink-0" />
+                </div>
+            },
+            300.0,
+            200.0,
+            1.0,
+        );
+        let _ = take_dirty_signals();
+        assert_eq!(compute_next_wakeup(&rt, None, false), None);
+
+        let refresh = super::primary_refresh_interval();
+        let (_, queued) = rt.dispatch_scroll_input(50.0, 50.0, 0.0, 64.0, false, true, refresh);
+        assert!(queued);
+        assert!(rt.has_pending_scroll_frame());
+
+        // When window is idle (no armed on_frame), request immediate next-idle Frame 1.
+        assert_eq!(
+            compute_next_wakeup(&rt, None, false),
+            Some(Duration::ZERO),
+            "Idle window must wake immediately on next idle pass to coalesce and paint Frame 1"
+        );
+
+        // When a slow timer (500 ms) is armed, scroll must still wake immediately.
+        assert_eq!(
+            compute_next_wakeup(&rt, Some(Duration::from_millis(500)), false),
+            Some(Duration::ZERO),
+            "Slow background frame hook must not delay scroll Frame 1"
+        );
+
+        // When a VSync-paced on_frame tick is ALREADY armed within 1 refresh period (e.g. 2 ms away),
+        // ride that exact VSync tick instead of waking off-phase at Duration::ZERO!
+        let armed_in = Duration::from_millis(2).min(refresh);
+        assert_eq!(
+            compute_next_wakeup(&rt, Some(armed_in), false),
+            Some(armed_in),
+            "Active VSync-paced on_frame tick must be ridden without off-phase Duration::ZERO collision"
+        );
+    }
 }
+

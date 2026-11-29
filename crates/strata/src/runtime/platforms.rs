@@ -92,11 +92,20 @@ where
             needs_redraw = true;
         }
         strata_platform::PlatformEvent::Scroll {
-            delta_x, delta_y, ..
+            delta_x,
+            delta_y,
+            is_momentum,
         } => {
             let (px, py) = runtime.last_mouse_pos;
-            let (wheel_handled, scroll_changed) =
-                runtime.dispatch_smooth_scroll_action(px, py, *delta_x, *delta_y);
+            let (wheel_handled, scroll_changed) = runtime.dispatch_scroll_input(
+                px,
+                py,
+                *delta_x,
+                *delta_y,
+                *is_momentum,
+                false,
+                std::time::Duration::from_millis(16),
+            );
             if wheel_handled {
                 try_retained_canvas3d_redraw_only(
                     runtime,
@@ -170,7 +179,13 @@ where
                         Default::default(),
                     );
                     if action.needs_rebuild() {
-                        needs_rebuild = true;
+                        try_retained_canvas3d_redraw_only(
+                            runtime,
+                            *x,
+                            *y,
+                            &mut needs_rebuild,
+                            &mut needs_redraw,
+                        );
                     } else if action.needs_redraw() {
                         needs_redraw = true;
                     }
@@ -190,7 +205,13 @@ where
                     Default::default(),
                 );
                 if action.needs_rebuild() {
-                    needs_rebuild = true;
+                    try_retained_canvas3d_redraw_only(
+                        runtime,
+                        *x,
+                        *y,
+                        &mut needs_rebuild,
+                        &mut needs_redraw,
+                    );
                 } else if action.needs_redraw() {
                     needs_redraw = true;
                 }
@@ -202,7 +223,13 @@ where
                     Default::default(),
                 );
                 if action.needs_rebuild() {
-                    needs_rebuild = true;
+                    try_retained_canvas3d_redraw_only(
+                        runtime,
+                        *x,
+                        *y,
+                        &mut needs_rebuild,
+                        &mut needs_redraw,
+                    );
                 } else if action.needs_redraw() {
                     needs_redraw = true;
                 }
@@ -228,9 +255,15 @@ where
                 needs_redraw = true;
             }
             runtime.pending_window_drag = None;
+            let was_retained_canvas = runtime.target_is_retained_canvas3d(*x, *y);
             let action = runtime.dispatch_pointer_up_action_with_button(*x, *y, btn_idx);
             if action.needs_rebuild() {
-                needs_rebuild = true;
+                if was_retained_canvas && !strata_dom::reactive::has_dirty_signals() {
+                    runtime.mark_viewport_3d_dirty();
+                    needs_redraw = true;
+                } else {
+                    needs_rebuild = true;
+                }
             } else if action.needs_redraw() {
                 needs_redraw = true;
             }
@@ -368,6 +401,18 @@ where
         strata_platform::PlatformEvent::WindowMaximized(_) => {
             needs_rebuild = true;
             needs_redraw = true;
+        }
+        strata_platform::PlatformEvent::FileDragOver { x, y } => {
+            if runtime.dispatch_file_drag_over(*x, *y) {
+                needs_rebuild = true;
+                needs_redraw = true;
+            }
+        }
+        strata_platform::PlatformEvent::FileDragLeave => {
+            if runtime.dispatch_file_drag_leave() {
+                needs_rebuild = true;
+                needs_redraw = true;
+            }
         }
         strata_platform::PlatformEvent::FileDrop(paths) => {
             if runtime.dismiss_hover_tooltip_and_repaint() {

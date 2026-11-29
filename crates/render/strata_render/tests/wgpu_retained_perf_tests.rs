@@ -2155,6 +2155,352 @@ fn wgpu_steep_angle_ocean_zoom_preserves_luminance_without_darkening() {
     );
 }
 
+#[test]
+fn wgpu_headless_rgba8_constructor_and_texture_format_reexport() {
+    // Verify callers can name WgpuTextureFormat directly from strata_render without a wgpu dep.
+    let fmt: strata_render::WgpuTextureFormat = strata_render::WgpuTextureFormat::Rgba8Unorm;
+    assert_eq!(fmt, strata_render::gpu_wgpu::TextureFormat::Rgba8Unorm);
+
+    let Ok(mut renderer) = strata_render::Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let scene = Scene3D::new().with_background(Background3D::Solid(Color::rgba(32, 96, 192, 255)));
+    let px = renderer
+        .render_offscreen(&scene, 32, 32, true, true)
+        .expect("headless rgba8 render");
+    assert_eq!(px.len(), 32 * 32 * 4);
+    // new_headless_rgba8() renders directly to Rgba8Unorm ([R, G, B, A]).
+    let center = ((16 * 32 + 16) * 4) as usize;
+    assert_eq!(
+        &px[center..center + 4],
+        &[32, 96, 192, 255],
+        "expected exact RGBA8 solid blue background pixel"
+    );
+}
+
+#[test]
+fn declarative_scene3d_cache_fingerprint_tracks_all_material_fields() {
+    use strata_render::scene3d::{Geometry3D, Material3D, Mesh3D, TexturedMaterial3D, UvTransform};
+    use strata_render::texture3d::TextureId;
+
+    let make_scene = |mat: Material3D| {
+        let mut s = Scene3D::new();
+        s.meshes.push(Mesh3D::new(
+            Geometry3D::Sphere {
+                radius: 1.0,
+                width_segments: 12,
+                height_segments: 12,
+            },
+            mat,
+        ));
+        s
+    };
+
+    let base = make_scene(Material3D::Standard {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.4,
+        metalness: 0.2,
+        emissive: None,
+    });
+    let fp_base = base.cache_fingerprint();
+
+    let diff_color = make_scene(Material3D::Standard {
+        color: Color::rgba(80, 120, 180, 255),
+        roughness: 0.4,
+        metalness: 0.2,
+        emissive: None,
+    });
+    let diff_roughness = make_scene(Material3D::Standard {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.9,
+        metalness: 0.2,
+        emissive: None,
+    });
+    let diff_metalness = make_scene(Material3D::Standard {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.4,
+        metalness: 0.95,
+        emissive: None,
+    });
+    let diff_emissive = make_scene(Material3D::Standard {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.4,
+        metalness: 0.2,
+        emissive: Some(Color::rgba(255, 64, 0, 255)),
+    });
+    let phys_a = make_scene(Material3D::Physical {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.4,
+        metalness: 0.2,
+        clearcoat: 0.0,
+        transmission: 0.0,
+    });
+    let phys_b = make_scene(Material3D::Physical {
+        color: Color::rgba(180, 120, 80, 255),
+        roughness: 0.4,
+        metalness: 0.2,
+        clearcoat: 1.0,
+        transmission: 0.0,
+    });
+    let tex_a = make_scene(Material3D::Textured(TexturedMaterial3D::new(TextureId(1))));
+    let tex_b = make_scene(Material3D::Textured(
+        TexturedMaterial3D::new(TextureId(1))
+            .with_tint(Color::rgba(255, 100, 100, 255))
+            .with_uv_transform(UvTransform::IDENTITY),
+    ));
+
+    assert_ne!(fp_base, diff_color.cache_fingerprint(), "color must affect fingerprint");
+    assert_ne!(fp_base, diff_roughness.cache_fingerprint(), "roughness must affect fingerprint");
+    assert_ne!(fp_base, diff_metalness.cache_fingerprint(), "metalness must affect fingerprint");
+    assert_ne!(fp_base, diff_emissive.cache_fingerprint(), "emissive must affect fingerprint");
+    assert_ne!(phys_a.cache_fingerprint(), phys_b.cache_fingerprint(), "clearcoat must affect fingerprint");
+    assert_ne!(tex_a.cache_fingerprint(), tex_b.cache_fingerprint(), "textured tint must affect fingerprint");
+}
+
+#[test]
+fn declarative_scene3d_meshes_render_pbr_materials_and_euler_rotations_in_wgpu() {
+    use strata_render::scene3d::{Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, Transform3D};
+
+    let Ok(mut renderer) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let (w, h) = (128u32, 128u32);
+
+    let make_scene = |mat: Material3D, rotation: [f32; 3]| {
+        let mut scene =
+            Scene3D::new().with_background(Background3D::Solid(Color::rgba(0, 0, 0, 255)));
+        scene.camera = Camera3D::Perspective {
+            fov_horizontal_deg: 45.0,
+            near: 0.1,
+            far: 100.0,
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+        };
+        scene.lights.push(Light3D::Directional {
+            position: [0.6, 0.7, 0.4],
+            color: Color::rgba(255, 250, 240, 255),
+            intensity: 1.5,
+            cast_shadow: false,
+        });
+        scene.lights.push(Light3D::Ambient {
+            color: Color::rgba(50, 55, 65, 255),
+            intensity: 0.5,
+        });
+        let mesh = Mesh3D::new(
+            Geometry3D::Box {
+                width: 3.0,
+                height: 0.7,
+                depth: 0.7,
+            },
+            mat,
+        )
+        .with_transform(Transform3D {
+            position: [0.0, 0.0, 0.0],
+            rotation,
+            scale: [1.0, 1.0, 1.0],
+        });
+        scene.meshes.push(mesh);
+        scene
+    };
+
+    // 1. Horizontal bar (rot=0) vs 90-degree Z-rotated vertical bar: top pixel only hit when rotated!
+    let mat_standard = Material3D::Standard {
+        color: Color::rgba(220, 200, 180, 255),
+        roughness: 0.85,
+        metalness: 0.0,
+        emissive: None,
+    };
+    let horizontal = make_scene(mat_standard.clone(), [0.0, 0.0, 0.0]);
+    let vertical = make_scene(mat_standard.clone(), [0.0, 0.0, std::f32::consts::FRAC_PI_2]);
+    let px_h = renderer.render_offscreen(&horizontal, w, h, true, true).unwrap();
+    let px_v = renderer.render_offscreen(&vertical, w, h, true, true).unwrap();
+
+    let is_lit = |buf: &[u8], x: u32, y: u32| -> bool {
+        let i = ((y * w + x) * 4) as usize;
+        buf[i] > 10 || buf[i + 1] > 10 || buf[i + 2] > 10
+    };
+    // Probe (w/2, h/4) — above the horizontal bar, squarely inside the 90°-rotated vertical bar.
+    assert!(
+        !is_lit(&px_h, w / 2, h / 4),
+        "unrotated horizontal bar should not cover upper-middle pixel"
+    );
+    assert!(
+        is_lit(&px_v, w / 2, h / 4),
+        "90-degree Z-rotated declarative Mesh3D must cover upper-middle pixel"
+    );
+
+    // 2. Emissive PBR update on the SAME Scene3D (mutated in place) must invalidate fallback cache
+    //    and visibly glow bright green even in shadow.
+    let mut emissive_scene = make_scene(mat_standard, [0.0, 0.0, 0.0]);
+    let px_matte = renderer
+        .render_offscreen(&emissive_scene, w, h, true, true)
+        .unwrap();
+    emissive_scene.meshes[0].material = Material3D::Standard {
+        color: Color::rgba(40, 40, 40, 255),
+        roughness: 0.2,
+        metalness: 0.9,
+        emissive: Some(Color::rgba(0, 255, 80, 255)),
+    };
+    let px_emissive = renderer
+        .render_offscreen(&emissive_scene, w, h, true, true)
+        .unwrap();
+    let center = (((h / 2) * w + (w / 2)) * 4) as usize;
+    assert_ne!(
+        px_matte, px_emissive,
+        "mutating Material3D on declarative Scene3D must invalidate fallback cache and change pixels"
+    );
+    assert!(
+        px_emissive[center + 1] > 180 && px_emissive[center + 1] > px_emissive[center + 2] + 40,
+        "emissive green Material3D must glow green at center pixel, got bgra={:?}",
+        &px_emissive[center..center + 4]
+    );
+}
+
+#[test]
+fn wgpu_retained_geo_extended_pbr_maps_culling_wireframe_and_shadows() {
+    let Ok(mut renderer) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let (w, h) = (128u32, 128u32);
+    let anchor = [0.0_f64, 0.0_f64, 0.0_f64];
+    let eye = [0.0_f64, 0.0_f64, 30.0_f64];
+    let mut cam = camera_uniforms(eye, anchor, w, h);
+    cam.background = Background3D::Solid(Color::rgba(0, 0, 0, 255));
+    cam.sun_dir = [0.0, 0.0, 1.0];
+    cam.sun_color = [1.0, 1.0, 1.0];
+    cam.ambient_color = [0.35, 0.35, 0.35];
+    cam.day_night_strength = 0.0;
+
+    // Front-facing quad (CCW from +Z: normal = +Z).
+    let front_quad = Arc::new(RetainedMeshAsset {
+        id: 8001,
+        revision: 1,
+        vertices: Arc::new(vec![
+            RteTileVertex::new([-8.0, -8.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            RteTileVertex::new([8.0, -8.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            RteTileVertex::new([8.0, 8.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            RteTileVertex::new([-8.0, 8.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ]),
+        indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+    // Back-facing quad (CW from +Z: culled when double_sided == false).
+    let back_quad = Arc::new(RetainedMeshAsset {
+        id: 8002,
+        revision: 1,
+        vertices: Arc::clone(&front_quad.vertices),
+        indices: Arc::new(vec![0, 2, 1, 0, 3, 2]),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+
+    let mk_tex = |id: u64, rgba: [u8; 4]| {
+        Arc::new(RetainedTileTexture {
+            id,
+            revision: 1,
+            width: 2,
+            height: 2,
+            rgba8: Arc::new(rgba.repeat(4)),
+        })
+    };
+
+    let center = (((h / 2) * w + (w / 2)) * 4) as usize;
+    let retained = RetainedScene3D::new(cam);
+    let scene = Scene3D::new().with_retained_handle(retained.clone());
+
+    // 1. Backface culling: double_sided = true renders back_quad; double_sided = false culls it.
+    let back_double = RetainedGeoInstance {
+        mesh_id: 8002,
+        anchor_ecef: anchor,
+        base_color: [0.8, 0.8, 0.8, 1.0],
+        double_sided: true,
+        ..Default::default()
+    };
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad), Arc::clone(&back_quad)]),
+        Arc::new(vec![back_double.clone()]),
+    );
+    let px_ds = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert!(
+        px_ds[center + 2] > 40,
+        "double_sided=true must draw back-facing quad, got {:?}",
+        &px_ds[center..center + 4]
+    );
+
+    let back_culled = back_double.with_double_sided(false);
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad), Arc::clone(&back_quad)]),
+        Arc::new(vec![back_culled]),
+    );
+    let px_culled = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert_eq!(
+        &px_culled[center..center + 3],
+        &[0, 0, 0],
+        "double_sided=false must cull CW back-facing quad"
+    );
+
+    // 2. AO texture darkens ambient lighting, emissive texture adds bright glow, and
+    //    normal/metallic-roughness/clearcoat/wireframe/shadow flags all bind & draw cleanly.
+    let base_lit = RetainedGeoInstance {
+        mesh_id: 8001,
+        anchor_ecef: anchor,
+        base_color: [0.6, 0.6, 0.6, 1.0],
+        roughness: 0.5,
+        metalness: 0.1,
+        ..Default::default()
+    };
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad)]),
+        Arc::new(vec![base_lit.clone()]),
+    );
+    let px_base = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+
+    let ao_dark = base_lit
+        .clone()
+        .with_ao_texture(mk_tex(9101, [10, 10, 10, 255]));
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad)]),
+        Arc::new(vec![ao_dark]),
+    );
+    let px_ao = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert!(
+        px_ao[center + 2] < px_base[center + 2],
+        "dark ao_texture must darken shaded surface (base_r={}, ao_r={})",
+        px_base[center + 2],
+        px_ao[center + 2]
+    );
+
+    let full_pbr = base_lit
+        .clone()
+        .with_normal_texture(mk_tex(9102, [128, 128, 255, 255]))
+        .with_metallic_roughness_texture(mk_tex(9103, [0, 80, 220, 255]))
+        .with_ao_texture(mk_tex(9104, [255, 255, 255, 255]))
+        .with_emissive_texture(mk_tex(9105, [255, 30, 180, 255]))
+        .with_clearcoat(0.85)
+        .with_cast_shadows(false)
+        .with_receive_shadows(false);
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad)]),
+        Arc::new(vec![full_pbr.clone()]),
+    );
+    let px_emissive = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert!(
+        px_emissive[center + 2] > 200 && px_emissive[center] > 140,
+        "emissive_texture must brighten magenta channels at center, got {:?}",
+        &px_emissive[center..center + 4]
+    );
+
+    // 3. Wireframe flag must render cleanly whether or not adapter supports POLYGON_MODE_LINE.
+    let wire = full_pbr.with_wireframe(true);
+    retained.update_geo_objects(
+        Arc::new(vec![Arc::clone(&front_quad)]),
+        Arc::new(vec![wire]),
+    );
+    let px_wire = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert_eq!(px_wire.len(), (w * h * 4) as usize);
+}
+
 
 
 

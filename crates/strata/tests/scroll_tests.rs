@@ -229,7 +229,9 @@ fn test_smooth_scroll_critically_damped_convergence() {
         let tick_t = start_t + std::time::Duration::from_millis(step * 20);
         let updated = runtime.poll_smooth_scroll_at(tick_t);
         let cur_y = runtime.active_scrollbars[0].scroll_y;
-        assert!(updated || cur_y >= 119.5);
+        // Device-pixel quantization advances by whole pixels during active glide and may skip
+        // a sub-pixel tail tick once within ~2 px of the 120 px target before settling cleanly.
+        assert!(updated || cur_y >= 117.0);
         assert!(
             cur_y >= prev_y,
             "Scroll offset must be monotonically non-decreasing: cur={cur_y}, prev={prev_y}"
@@ -1196,13 +1198,17 @@ fn test_smooth_scroll_frame_zero_immediate_step_and_stable_id_across_sibling_ins
     let mut rt = AppRuntime::new(build(false, true), 600.0, 400.0, 1.0);
     let t0 = std::time::Instant::now();
 
-    // 1. Frame-0 immediate displacement: the very first wheel impulse must scroll immediately
-    //    (non-zero scroll_y right away, without waiting ~16ms for AnimationTick).
+    // 1. Dispatching a discrete wheel notch queues the smooth spring cleanly without an uneven
+    //    off-VSync 22% teleport; the very first VSync tick then applies a smooth proportional step.
     assert!(rt.dispatch_smooth_scroll(200.0, 200.0, 0.0, 100.0));
-    let frame0_y = rt.scroll_offset_by_id("stable-scroller").1;
+    assert_eq!(
+        rt.scroll_offset_by_id("stable-scroller").1,
+        0.0,
+        "Discrete wheel dispatch must not apply an uneven off-VSync frame-0 teleport"
+    );
     assert!(
-        frame0_y > 10.0 && frame0_y < 100.0,
-        "Frame 0 must apply an immediate initial displacement step instead of 0px lag, got {frame0_y}"
+        rt.has_pending_scroll_frame(),
+        "Newly dispatched scroll must mark a pending first VSync frame"
     );
     let initial_path = rt.active_scrollbars[0].path.clone();
 
@@ -1230,8 +1236,8 @@ fn test_smooth_scroll_frame_zero_immediate_step_and_stable_id_across_sibling_ins
     assert!(rt.poll_smooth_scroll_at(t0 + std::time::Duration::from_millis(24)));
     let after_shift_y = rt.scroll_offset_by_id("stable-scroller").1;
     assert!(
-        after_shift_y > frame0_y + 5.0,
-        "Smooth scroll must continue advancing after sibling insertion shifts path (frame0={frame0_y}, after={after_shift_y})"
+        after_shift_y > 10.0 && after_shift_y < 100.0,
+        "Smooth scroll must advance smoothly after sibling insertion shifts path, got {after_shift_y}"
     );
     assert_eq!(
         rt.active_smooth_scroll
@@ -1264,6 +1270,271 @@ fn test_smooth_scroll_frame_zero_immediate_step_and_stable_id_across_sibling_ins
         "Tracker must be pruned cleanly when its scroll container unmounts"
     );
 }
+
+#[test]
+fn test_vsync_aligned_scroll_eliminates_frame0_jump_phase_collision_hitch_and_hard_snap() {
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div class="w-[600px] h-[400px]">
+                <div id="smooth-list" class="flex flex-col w-[320px] h-[400px] overflow-y-auto">
+                    <div class="h-[4000px] w-full shrink-0" />
+                </div>
+            </div>
+        },
+        600.0,
+        400.0,
+        1.0,
+    );
+
+    let frame_144hz = std::time::Duration::from_micros(6_944);
+    let t_scroll = std::time::Instant::now();
+
+    // 1. Wheel notch arrives 1 ms before an already-armed 144 Hz VBlank AnimationTick.
+    let (_, queued) = rt.dispatch_scroll_input(100.0, 200.0, 0.0, 64.0, false, true, frame_144hz);
+    assert!(queued);
+    assert_eq!(
+        rt.scroll_offset_by_id("smooth-list").1,
+        0.0,
+        "No off-VSync 22% teleport on PlatformEvent::Scroll"
+    );
+    if let Some(ref mut tr) = rt.active_smooth_scroll {
+        tr.start_time = t_scroll;
+        tr.last_event_time = t_scroll;
+    }
+
+    // First VBlank arrives 1 ms later: phase alignment must produce a clean ~2-4 px full-frame step
+    // (neither a 14.1 px teleport nor a 0.5 px micro-step) snapped to integer device pixels.
+    let t_vblank1 = t_scroll + std::time::Duration::from_millis(1);
+    assert!(rt.poll_smooth_scroll_at(t_vblank1));
+    let y1 = rt.scroll_offset_by_id("smooth-list").1;
+    assert_eq!(y1.fract(), 0.0, "Visual scroll offset must snap to exact device pixels");
+    assert!(
+        (2.0..=5.0).contains(&y1),
+        "First 144 Hz VBlank step should be smooth ~2-4 px, got {y1}"
+    );
+
+    // Second and third VBlanks: uniform progression with zero step-size jitter.
+    let t_vblank2 = t_vblank1 + frame_144hz;
+    assert!(rt.poll_smooth_scroll_at(t_vblank2));
+    let y2 = rt.scroll_offset_by_id("smooth-list").1;
+    let step2 = y2 - y1;
+    assert_eq!(y2.fract(), 0.0);
+    assert!(
+        (2.0..=5.0).contains(&step2),
+        "Second 144 Hz VBlank step should match smooth velocity cadence, got {step2}"
+    );
+
+    let t_vblank3 = t_vblank2 + frame_144hz;
+    assert!(rt.poll_smooth_scroll_at(t_vblank3));
+    let y3 = rt.scroll_offset_by_id("smooth-list").1;
+    let step3 = y3 - y2;
+    assert!((2.0..=5.0).contains(&step3));
+
+    // 2. Consecutive Notch 2 arrives mid-frame: zero immediate teleport, smooth continuation on next VBlank.
+    if let Some(ref mut tr) = rt.active_smooth_scroll {
+        tr.last_event_time = std::time::Instant::now() - std::time::Duration::from_millis(250);
+    }
+    let (_, queued2) = rt.dispatch_scroll_input(100.0, 200.0, 0.0, 64.0, false, true, frame_144hz);
+    assert!(queued2);
+    assert_eq!(
+        rt.scroll_offset_by_id("smooth-list").1,
+        y3,
+        "Notch 2 must not teleport off-VSync before the next AnimationTick"
+    );
+
+    // 3. Large flick (1200 px) must NOT hard-snap at t >= 0.40 s; it must still glide smoothly past 400 ms.
+    let mut big_rt = AppRuntime::new(
+        rsx! {
+            <div class="w-[600px] h-[400px]">
+                <div id="big-list" class="flex flex-col w-[320px] h-[400px] overflow-y-auto">
+                    <div class="h-[4000px] w-full shrink-0" />
+                </div>
+            </div>
+        },
+        600.0,
+        400.0,
+        1.0,
+    );
+    let tb0 = std::time::Instant::now();
+    big_rt.dispatch_smooth_scroll(100.0, 200.0, 0.0, 1200.0);
+    if let Some(ref mut tr) = big_rt.active_smooth_scroll {
+        tr.start_time = tb0;
+        tr.last_event_time = tb0;
+    }
+    assert!(big_rt.poll_smooth_scroll_at(tb0 + std::time::Duration::from_millis(405)));
+    let y_405 = big_rt.scroll_offset_by_id("big-list").1;
+    assert!(
+        big_rt.active_smooth_scroll.is_some() && y_405 < 1200.0,
+        "Large 1200 px flick must glide smoothly past 400 ms instead of hard-snapping at t >= 0.40s (y_405={y_405})"
+    );
+    // Converges physically within 650 ms.
+    big_rt.poll_smooth_scroll_at(tb0 + std::time::Duration::from_millis(650));
+    assert_eq!(big_rt.scroll_offset_by_id("big-list").1, 1200.0);
+    assert!(big_rt.active_smooth_scroll.is_none());
+}
+
+#[test]
+fn test_continuous_and_hires_scroll_tracks_1_to_1_on_vsync_without_spring_lag() {
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div class="w-[600px] h-[400px]">
+                <div id="hires-list" class="flex flex-col w-[320px] h-[400px] overflow-y-auto">
+                    <div class="h-[2400px] w-full shrink-0" />
+                </div>
+            </div>
+        },
+        600.0,
+        400.0,
+        1.0,
+    );
+    let frame_144hz = std::time::Duration::from_micros(6_944);
+
+    // Coalesce two high-res mouse / touchpad packets within a single VSync interval (5.33 + 5.33 = 10.66 px).
+    let (_, q1) = rt.dispatch_scroll_input(100.0, 200.0, 0.0, 5.33, true, true, frame_144hz);
+    let (_, q2) = rt.dispatch_scroll_input(100.0, 200.0, 0.0, 5.33, true, true, frame_144hz);
+    assert!(q1 && q2);
+    assert!(
+        rt.active_smooth_scroll.is_none(),
+        "Continuous/high-res scroll must bypass the discrete wheel spring completely"
+    );
+    assert!(rt.has_pending_scroll_frame());
+    assert_eq!(rt.scroll_offset_by_id("hires-list").1, 0.0);
+
+    // Flush on VBlank: rounds 10.66 -> 11 px and carries -0.34 px sub-pixel remainder.
+    let t1 = std::time::Instant::now() + frame_144hz;
+    assert!(rt.poll_smooth_scroll_at(t1));
+    assert_eq!(rt.scroll_offset_by_id("hires-list").1, 11.0);
+    assert!(!rt.has_pending_scroll_frame());
+    assert!(rt.active_smooth_scroll.is_none());
+
+    // Subsequent sub-pixel packets (10 * 0.4 px = 4.0 px) must accumulate 1:1 with zero drift.
+    for i in 1..=10 {
+        rt.dispatch_scroll_input(100.0, 200.0, 0.0, 0.4, true, true, frame_144hz);
+        rt.poll_smooth_scroll_at(t1 + frame_144hz * i);
+    }
+    // Total input = 10.66 + 4.0 = 14.66 -> rounds to 15.0 px!
+    assert_eq!(
+        rt.scroll_offset_by_id("hires-list").1,
+        15.0,
+        "Sub-pixel remainder must preserve exact 1:1 tracking over slow continuous scrolling"
+    );
+}
+
+#[test]
+fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
+    use strata::render::compositor::DrawCommand;
+    use strata_render::scene3d::{Canvas3D, RetainedCameraUniforms, RetainedScene3D};
+
+    let retained = RetainedScene3D::new(RetainedCameraUniforms::default());
+    let mut rows = Vec::with_capacity(40);
+    for i in 0..40 {
+        rows.push(NodeBlueprint::element(
+            Tag::Div,
+            vec!["h-[28px]".into(), "w-full".into(), "shrink-0".into(), "px-2".into()],
+            vec![],
+            vec![NodeBlueprint::text(format!("Telemetry Entry #{i:02}"))],
+        ));
+    }
+    let canvas_bp = Canvas3D::builder()
+        .id("vp-3d")
+        .class("w-full h-full")
+        .responsive(true)
+        .retained(retained)
+        .build()
+        .root;
+
+    let view = View::new(NodeBlueprint::element(
+        Tag::Div,
+        vec!["w-full".into(), "h-full".into(), "relative".into(), "bg-slate-950".into()],
+        vec![],
+        vec![
+            NodeBlueprint::element(
+                Tag::Div,
+                vec!["w-full".into(), "h-full".into(), "flex".into()],
+                vec![],
+                vec![
+                    NodeBlueprint::element(
+                        Tag::Div,
+                        vec![
+                            "w-[300px]".into(),
+                            "h-full".into(),
+                            "flex".into(),
+                            "flex-col".into(),
+                            "overflow-y-auto".into(),
+                            "bg-slate-900".into(),
+                        ],
+                        vec![Attribute::Property {
+                            key: "id".into(),
+                            value: "sidebar-scroll".into(),
+                        }],
+                        rows,
+                    ),
+                    NodeBlueprint::element(
+                        Tag::Div,
+                        vec!["flex-1".into(), "h-full".into()],
+                        vec![],
+                        vec![canvas_bp],
+                    ),
+                ],
+            ),
+            NodeBlueprint::element(
+                Tag::Div,
+                vec!["fixed".into(), "bottom-4".into(), "right-4".into(), "z-20".into()],
+                vec![],
+                vec![NodeBlueprint::text("HUD OK")],
+            ),
+        ],
+    ));
+
+    let mut rt = AppRuntime::new(view, 1280.0, 720.0, 1.0);
+    assert_eq!(rt.scroll_display_list_patches, 0);
+    let initial_gen = rt.display_list_generation();
+
+    // Perform a continuous 1:1 scroll step of +12 px inside `#sidebar-scroll`.
+    let frame_144hz = std::time::Duration::from_micros(6_944);
+    let (_, queued) = rt.dispatch_scroll_input(100.0, 200.0, 0.0, 12.0, true, true, frame_144hz);
+    assert!(queued);
+    assert!(rt.poll_smooth_scroll_at(std::time::Instant::now() + frame_144hz));
+
+    assert_eq!(
+        rt.scroll_display_list_patches, 1,
+        "Scroll tick must splice ONLY the scrolled container's display-list slot without a full recompile"
+    );
+    assert!(!rt.is_paint_dirty(), "In-place scroll splice must keep paint_dirty == false");
+    assert_eq!(rt.display_list_generation(), initial_gen + 1);
+
+    // Must emit a pixel-exact ScrollBlitHint for Cairo surface row-shifting.
+    let hint = rt
+        .take_pending_scroll_blit()
+        .expect("Eligible integer vertical scroll must emit a ScrollBlitHint");
+    assert_eq!(hint.dx_px, 0);
+    assert_eq!(hint.dy_px, -12);
+    assert!(hint.opaque_background);
+    assert!(hint.old_thumb_bounds.is_some());
+    assert!(hint.new_thumb_bounds.is_some());
+    assert!(
+        hint.new_thumb_bounds.unwrap().y > hint.old_thumb_bounds.unwrap().y,
+        "Scrolling down must move scrollbar thumb down"
+    );
+
+    // Patched DisplayList (preserving DrawViewport3D + fixed HUD + updated rows & thumb) must
+    // match a fresh full compile_display_list() identically!
+    assert!(
+        rt.display_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawViewport3D { .. })),
+        "Patched display list must preserve sibling DrawViewport3D"
+    );
+    let patched_snapshot = format!("{:?}", rt.display_list.commands);
+    rt.compile_display_list();
+    let full_snapshot = format!("{:?}", rt.display_list.commands);
+    assert_eq!(
+        patched_snapshot, full_snapshot,
+        "Scroll-patched display list must match a fresh full compile_display_list() exactly"
+    );
+}
+
 
 
 

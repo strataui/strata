@@ -1828,13 +1828,14 @@ def publish_workspace(
 # Exact multi-repo topological publish order across the entire Strata ecosystem:
 #   Tier 0: mica (standalone JS engine — zero Strata deps)
 #   Tier 1: strata (core framework + consolidated crates/io/* universal I/O stack)
-#   Tier 2: components, editor, earth, kit, mcp
+#   Tier 2: components, editor, terminal, earth, kit, mcp
 #   Tier 3: onyx, cli, vscode-lsp
 DEFAULT_REPOS: tuple[tuple[str, str, str | None], ...] = (
     ("mica", "mica", None),
     ("strata", "strata", None),
     ("components", "components", None),
     ("editor", "editor", None),
+    ("terminal", "terminal", None),
     ("earth", "earth", "strata-earth"),
     ("kit", "kit", None),
     ("mcp", "mcp", None),

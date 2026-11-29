@@ -169,9 +169,11 @@ pub use gtk_window::{
     gtk_focus_window, gtk_get_clipboard_text, gtk_gpu_2d_enabled, gtk_gpu_surface_is_active,
     gtk_is_closing, gtk_is_maximized, gtk_last_gpu_telemetry, gtk_last_tile_cache_stats,
     gtk_minimize, gtk_present_active_gpu_surface_now, gtk_present_active_gpu_surface_now_timed,
-    gtk_primary_refresh_interval, gtk_reset_ime, gtk_set_clipboard_text, gtk_set_cursor,
+    gtk_prev_tick_vsync_presented, gtk_primary_refresh_interval, gtk_reset_ime,
+    gtk_set_clipboard_text, gtk_set_cursor,
     gtk_set_gpu_2d_enabled, gtk_set_ime_cursor_location, gtk_set_ime_surrounding_text,
-    gtk_take_scroll_pointer_pos, gtk_toggle_maximize, gtk_warp_cursor,
+    gtk_set_pending_scroll_blit, gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos,
+    gtk_toggle_maximize, gtk_warp_cursor,
     init_pango_text_measurement, launch_gtk_window, launch_gtk_window_with_config,
     launch_gtk_window_with_scheduler, pango_font_metrics, pango_measure_styled_text,
     pango_measure_styled_text_family, pango_measure_text, pango_measure_text_family,
@@ -287,6 +289,12 @@ pub fn gtk_is_maximized() -> bool {
 pub fn gtk_take_scroll_pointer_pos() -> Option<(f32, f32)> {
     None
 }
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_take_scroll_is_continuous() -> bool {
+    false
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_pending_scroll_blit(_hint: Option<strata_render::compositor::ScrollBlitHint>) {}
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_set_gpu_2d_enabled(_enabled: bool) {}
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]

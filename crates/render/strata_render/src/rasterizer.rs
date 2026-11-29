@@ -698,11 +698,22 @@ impl FrameBuffer {
         }
     }
 
-    /// Renders an image with bilinear scaling and alpha blending.
+    /// Renders an image with bilinear scaling and alpha blending (`object-fit: fill`).
     pub fn draw_image(
         &mut self,
         bounds: Rect,
         image: &strata_layout::ImageResource,
+        clip: Option<Rect>,
+    ) {
+        self.draw_image_with_fit(bounds, image, strata_style::types::ObjectFit::Fill, clip);
+    }
+
+    /// Renders an image with bilinear scaling, alpha blending, and CSS `object-fit` sizing.
+    pub fn draw_image_with_fit(
+        &mut self,
+        bounds: Rect,
+        image: &strata_layout::ImageResource,
+        object_fit: strata_style::types::ObjectFit,
         clip: Option<Rect>,
     ) {
         if bounds.width <= 0.0 || bounds.height <= 0.0 || image.width == 0 || image.height == 0 {
@@ -717,17 +728,42 @@ impl FrameBuffer {
             return;
         }
 
-        let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(bounds, clip);
+        let dest = crate::compositor::compute_object_fit_rect(
+            bounds,
+            image.width,
+            image.height,
+            object_fit,
+        );
+        if dest.width <= 0.0 || dest.height <= 0.0 {
+            return;
+        }
+
+        // Always clip to the container `bounds` (intersected with any ancestor `clip`),
+        // and iterate only over pixels covered by `dest`.
+        let container_clip = match clip {
+            Some(c) => {
+                let x0 = c.x.max(bounds.x);
+                let y0 = c.y.max(bounds.y);
+                let x1 = (c.x + c.width).min(bounds.x + bounds.width);
+                let y1 = (c.y + c.height).min(bounds.y + bounds.height);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                Rect::new(x0, y0, x1 - x0, y1 - y0)
+            }
+            None => bounds,
+        };
+        let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(dest, Some(container_clip));
 
         for y in min_y..max_y {
-            let v = ((y as f32 + 0.5 - bounds.y) / bounds.height * src_h as f32 - 0.5)
+            let v = ((y as f32 + 0.5 - dest.y) / dest.height * src_h as f32 - 0.5)
                 .clamp(0.0, (src_h - 1) as f32);
             let y_low = v.floor() as usize;
             let y_high = (y_low + 1).min(src_h - 1);
             let fy = v - v.floor();
 
             for x in min_x..max_x {
-                let u = ((x as f32 + 0.5 - bounds.x) / bounds.width * src_w as f32 - 0.5)
+                let u = ((x as f32 + 0.5 - dest.x) / dest.width * src_w as f32 - 0.5)
                     .clamp(0.0, (src_w - 1) as f32);
                 let x_low = u.floor() as usize;
                 let x_high = (x_low + 1).min(src_w - 1);
@@ -1568,8 +1604,17 @@ impl FrameBuffer {
                         Some(effective_clip),
                     );
                 }
-                DrawCommand::DrawImage { bounds, image } => {
-                    target.draw_image(transform_rect_fn(*bounds), image, Some(effective_clip));
+                DrawCommand::DrawImage {
+                    bounds,
+                    image,
+                    object_fit,
+                } => {
+                    target.draw_image_with_fit(
+                        transform_rect_fn(*bounds),
+                        image,
+                        *object_fit,
+                        Some(effective_clip),
+                    );
                 }
                 DrawCommand::DrawSvgPath {
                     bounds,

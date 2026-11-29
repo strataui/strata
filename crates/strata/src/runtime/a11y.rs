@@ -32,8 +32,19 @@ impl AppRuntime {
 
         let update = self.a11y_bridge.update(new_tree.clone());
         self.a11y_tree = Some(new_tree);
+        self.a11y_tree_dirty = false;
         self.a11y_updates_count += 1;
         update
+    }
+
+    /// Defers full-tree accessibility rebuilding during high-frequency isolated boundary ticks
+    /// when no assistive technology action handler is attached, flushing immediately if one is.
+    pub(crate) fn update_accessibility_tree_for_isolated_boundaries(&mut self) {
+        if self.a11y_bridge.has_action_handler() {
+            self.update_accessibility_tree();
+        } else {
+            self.a11y_tree_dirty = true;
+        }
     }
 
     /// Returns a full accessibility tree update snapshot containing all current nodes.
@@ -51,6 +62,9 @@ impl AppRuntime {
         target_node: strata_a11y::A11yNodeId,
         action: strata_a11y::A11yAction,
     ) -> bool {
+        if self.a11y_tree_dirty {
+            self.update_accessibility_tree();
+        }
         if let Some(ref tree) = self.a11y_tree {
             if let Some(node) = tree.get_node(target_node) {
                 match &action {

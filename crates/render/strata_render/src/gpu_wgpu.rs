@@ -2,14 +2,15 @@
 //! single-draw-call programmable vertex pulling for planetary/terrain tile pyramids.
 
 use crate::scene3d::{
-    Background3D, Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, RetainedCameraUniforms,
-    RetainedDynamicMesh, RetainedEnvironmentAssets, RetainedOceanSurface,
+    Background3D, Camera3D, Geometry3D, Light3D, Material3D, RetainedCameraUniforms,
+    RetainedEnvironmentAssets, RetainedGeoInstance, RetainedMeshAsset, RetainedOceanSurface,
     RetainedParticleBillboard, RetainedParticleLayer, RetainedParticleSprite, RetainedStar,
     RetainedTerrainFrame, RetainedTileMesh, RetainedTileTexture, RteTileVertex, Scene3D, TileKeyId,
 };
 use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+pub use wgpu::TextureFormat;
 
 #[inline]
 fn gpu_perf_logging_enabled() -> bool {
@@ -193,20 +194,78 @@ fn norm3_f64(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Computes a texel-snapped RTE orthographic directional shadow matrix (`light_view_proj_rte`)
-/// framing visible mountains and 3D objects around the camera. Returns `(matrix, shadow_radius_m, active)`.
+/// Light-space orthographic shadow frustum and basis used for CPU shadow-frustum culling.
+#[derive(Clone, Copy)]
+struct ShadowLightFrustum {
+    light_vp_rte: [[f32; 4]; 4],
+    shadow_radius_m: f32,
+    depth_half_m: f64,
+    active: bool,
+    l_right: [f64; 3],
+    l_up: [f64; 3],
+    sun: [f64; 3],
+    world_center_l: [f64; 3],
+}
+
+impl ShadowLightFrustum {
+    fn inactive() -> Self {
+        Self {
+            light_vp_rte: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            shadow_radius_m: 0.0,
+            depth_half_m: 0.0,
+            active: false,
+            l_right: [1.0, 0.0, 0.0],
+            l_up: [0.0, 1.0, 0.0],
+            sun: [0.0, 0.0, 1.0],
+            world_center_l: [0.0; 3],
+        }
+    }
+
+    /// Returns `true` iff a terrain tile centered at `center_ecef` with bounding sphere
+    /// radius `tile_radius_m` overlaps this orthographic shadow frustum AND is small enough
+    /// relative to `shadow_radius_m` not to trigger GPU hardware guard-band clipping stalls.
+    #[inline]
+    fn tile_intersects_shadow_frustum(&self, center_ecef: [f64; 3], tile_radius_m: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        let r = if tile_radius_m.is_finite() && tile_radius_m > 0.0 {
+            tile_radius_m as f64
+        } else {
+            0.0
+        };
+        let radius = self.shadow_radius_m as f64;
+        // Skip giant coarse horizon / back-of-globe tiles (100–10,000 km) whose triangles
+        // project to ±5,000–±25,000 shadow NDC and trigger severe GPU guard-band clipping stalls.
+        if r > radius * 12.0 {
+            return false;
+        }
+        let lx = dot3_f64(center_ecef, self.l_right) - self.world_center_l[0];
+        if lx.abs() > radius + r {
+            return false;
+        }
+        let ly = dot3_f64(center_ecef, self.l_up) - self.world_center_l[1];
+        if ly.abs() > radius + r {
+            return false;
+        }
+        let lz = dot3_f64(center_ecef, self.sun) - self.world_center_l[2];
+        lz.abs() <= self.depth_half_m + r
+    }
+}
+
+/// Computes a texel-snapped RTE orthographic directional shadow frustum (`ShadowLightFrustum`)
+/// framing visible mountains and 3D objects around the camera.
 fn compute_shadow_light_vp_rte(
     cam: &RetainedCameraUniforms,
     shadow_map_size: u32,
-) -> ([[f32; 4]; 4], f32, bool) {
-    let ident = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
+) -> ShadowLightFrustum {
     if cam.terrain_25d_shadows <= 0.001 || cam.local_25d_blend <= 0.02 {
-        return (ident, 0.0, false);
+        return ShadowLightFrustum::inactive();
     }
 
     let sun = norm3_f64(
@@ -227,7 +286,7 @@ fn compute_shadow_light_vp_rte(
 
     let sun_elev = dot3_f64(sun, eye_up);
     if sun_elev <= 0.025 {
-        return (ident, 0.0, false);
+        return ShadowLightFrustum::inactive();
     }
 
     // Clamp grazing light angle slightly when constructing the shadow ortho box so distant peaks still fit cleanly.
@@ -332,7 +391,16 @@ fn compute_shadow_light_vp_rte(
             1.0,
         ],
     ];
-    (mat, radius as f32, true)
+    ShadowLightFrustum {
+        light_vp_rte: mat,
+        shadow_radius_m: radius as f32,
+        depth_half_m: depth_half,
+        active: true,
+        l_right,
+        l_up,
+        sun,
+        world_center_l: [cx_l, cy_l, cz_l],
+    }
 }
 
 impl GpuCameraUniforms {
@@ -457,7 +525,7 @@ impl GpuCameraUniforms {
     }
 }
 
-const OCEAN_WORLD_NOISE_PERIOD_M: f64 = 32_768.0;
+const OCEAN_WORLD_NOISE_PERIOD_M: f64 = 65_536.0;
 const OCEAN_OCTAVE_ANGS: [f64; 8] = [0.04, -0.26, 0.42, -0.58, 0.77, -0.86, 0.21, -0.41];
 const OCEAN_OCTAVE_WLS: [f64; 8] = [151.0, 97.0, 61.0, 38.0, 23.5, 13.7, 7.9, 4.3];
 const OCEAN_OCTAVE_PHASES: [f64; 8] = [0.37, 2.18, 4.91, 1.09, 3.64, 5.47, 2.71, 0.83];
@@ -1309,9 +1377,11 @@ fn vnoise2(x: vec2<f32>) -> f32 {
     return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
 }
 
-// Wraps global Mercator noise offset seamlessly into [0, 32768) m for bit-exact pan/zoom stability.
+const OCEAN_NOISE_PERIOD_M: f32 = 65536.0;
+
+// Wraps global Mercator noise offset seamlessly into [0, 65536) m for bit-exact pan/zoom stability.
 fn ocean_noise_wrap(p_m: vec2<f32>) -> vec2<f32> {
-    return fract(p_m * (1.0 / 32768.0)) * 32768.0;
+    return fract(p_m * (1.0 / OCEAN_NOISE_PERIOD_M)) * OCEAN_NOISE_PERIOD_M;
 }
 
 // Maps local ENU metres near `ocean.origin` to invariant global Mercator delta metres
@@ -1329,38 +1399,51 @@ fn ocean_merc_from_en(pos_en: vec2<f32>, blend_25d: f32) -> vec2<f32> {
     return vec2<f32>(pos_en.x / cos_eff_e, pos_en.y / cos_eff_n);
 }
 
-// C2 quintic periodic 2D Perlin gradient noise rotated by integer Pythagorean matrix `rot = (rx, ry)`
-// where `32768.0 * inv_cell == period` (exact integer wrapping across the 32768 m world tile boundary).
-// `seed` decorrelates independent octaves after modulo wrapping without breaking periodicity.
-// Returns vec3(value in [0,1], grad_x, grad_y) with normalized dimensionless gradient.
-fn wrap_period2(i_raw: vec2<f32>, period: f32) -> vec2<f32> {
-    let w = i_raw - floor(i_raw * (1.0 / period)) * period;
-    let w_pos = select(w, w + vec2<f32>(period), w < vec2<f32>(0.0));
-    return select(w_pos, w_pos - vec2<f32>(period), w_pos >= vec2<f32>(period));
+// Full-entropy 24-bit integer hash in [0, 1) avoiding f32 precision striping at large torus periods.
+fn hash21_u32(p: vec2<u32>, seed: u32) -> f32 {
+    var h = p.x * 374761393u + p.y * 668265263u + seed * 1442695041u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
+// Wraps a rotated integer lattice vertex `i` modulo the exact world torus `R * (period_q Z^2)`
+// by projecting back via `R^T` and wrapping mod `period_q * (rx^2 + ry^2)`.
+// Preserves the full 65,536 m repeat period without the `1 / |rot|` period shrinkage.
+fn hash_rot_torus(i: vec2<i32>, ri: vec2<i32>, period_u: i32, seed: u32) -> f32 {
+    let u = vec2<i32>(ri.x * i.x + ri.y * i.y, -ri.y * i.x + ri.x * i.y);
+    let um = ((u % period_u) + vec2<i32>(period_u)) % period_u;
+    return hash21_u32(vec2<u32>(um), seed);
+}
+
+// C2 quintic periodic 2D Perlin gradient noise rotated by integer Pythagorean pair `rot = (rx, ry)`
+// where `OCEAN_NOISE_PERIOD_M * inv_cell` is an integer, giving seamless 65,536 m periodicity
+// with physical cell size `1.0 / (inv_cell * length(rot))` metres.
+// Returns vec3(value in [0,1], grad_x, grad_y) with normalized dimensionless gradient.
 fn pgrad2_periodic_rot(
     p_mod: vec2<f32>,
     inv_cell: f32,
-    period: f32,
     rot: vec2<f32>,
-    seed: vec2<f32>,
+    seed: u32,
 ) -> vec3<f32> {
     let q = p_mod * inv_cell;
     let x = vec2<f32>(rot.x * q.x - rot.y * q.y, rot.y * q.x + rot.x * q.y);
-    let i0_raw = floor(x);
+    let i0_f = floor(x);
+    let i0 = vec2<i32>(i0_f);
     let f = fract(x);
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     let one_minus_f = 1.0 - f;
     let du = 30.0 * f * f * one_minus_f * one_minus_f;
 
-    let a = wrap_period2(i0_raw, period);
-    let b = wrap_period2(a + vec2<f32>(1.0), period);
+    let ri = vec2<i32>(i32(round(rot.x)), i32(round(rot.y)));
+    let c_sq = max(ri.x * ri.x + ri.y * ri.y, 1);
+    let period_q = max(i32(round(OCEAN_NOISE_PERIOD_M * inv_cell)), 1);
+    let period_u = period_q * c_sq;
 
-    let ang00 = 6.2831853 * hash21(vec2<f32>(a.x, a.y) + seed);
-    let ang10 = 6.2831853 * hash21(vec2<f32>(b.x, a.y) + seed);
-    let ang01 = 6.2831853 * hash21(vec2<f32>(a.x, b.y) + seed);
-    let ang11 = 6.2831853 * hash21(vec2<f32>(b.x, b.y) + seed);
+    let ang00 = 6.2831853 * hash_rot_torus(i0, ri, period_u, seed);
+    let ang10 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(1, 0), ri, period_u, seed);
+    let ang01 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(0, 1), ri, period_u, seed);
+    let ang11 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(1, 1), ri, period_u, seed);
 
     let g00 = vec2<f32>(cos(ang00), sin(ang00));
     let g10 = vec2<f32>(cos(ang10), sin(ang10));
@@ -1404,11 +1487,17 @@ fn eval_ocean_vertex_train(
     let dir0 = normalize(wind_dir);
     let perp0 = vec2<f32>(-dir0.y, dir0.x);
 
+    let drift_slick = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.18));
     let drift_m = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.42));
-    let n_warp1 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, 64.0, vec2<f32>(3.0, 4.0), vec2<f32>(11.3, 27.9)).x;
-    let n_warp2 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, 64.0, vec2<f32>(8.0, 15.0), vec2<f32>(53.1, 19.7)).x;
-    let warp_vec = vec2<f32>(n_warp1 - 0.5, n_warp2 - 0.5);
-    let group_macro = 0.52 + 0.88 * (0.62 * n_warp1 + 0.38 * n_warp2);
+    let n_slick = pgrad2_periodic_rot(drift_slick, 1.0 / 8192.0, vec2<f32>(8.0, 15.0), 101u).x;
+    let n_warp1 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 11u).x;
+    let n_warp2 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, vec2<f32>(8.0, 15.0), 53u).x;
+    let warp_vec = vec2<f32>(
+        (n_warp1 - 0.5) + (n_slick - 0.5) * 0.65,
+        (n_warp2 - 0.5) - (n_slick - 0.5) * 0.45,
+    );
+    let packet_macro = smoothstep(0.16, 0.86, 0.52 * n_warp1 + 0.28 * n_warp2 + 0.20 * n_slick);
+    let group_macro = 0.24 + 1.34 * packet_macro;
 
     // Physical Beaufort saturation curve: calm light air -> smooth ~1.38 asymptote at strong wind.
     let beaufort = clamp(1.38 * (1.0 - exp(-max(wind_speed, 0.3) / 10.5)), 0.10, 1.38);
@@ -1428,9 +1517,10 @@ fn eval_ocean_vertex_train(
             let sa = sin(angs[i]);
             let d = dir0 * ca + perp0 * sa;
             let k = 6.2831853 / wl;
-            let p_eff = d_merc + warp_vec * min(wl * 0.48, 52.0);
+            let p_eff = d_merc + warp_vec * min(wl * 0.72, 78.0);
             let ph = base_ph[i] + dot(d, p_eff) * k;
-            let env_shift = mix(group_macro, 0.52 + 0.88 * n_warp2, select(0.18, 0.55, (i & 1u) == 1u));
+            let env_alt = 0.24 + 1.34 * smoothstep(0.18, 0.84, select(n_warp1, n_warp2, (i & 1u) == 1u));
+            let env_shift = mix(group_macro, env_alt, select(0.25, 0.62, (i & 1u) == 1u));
             let steep = amps[i] * beaufort * sea_exposure * aa_vs * env_shift;
             let amp_m = (steep / k) * 0.56;
             let q_m = amp_m * 0.48;
@@ -1626,11 +1716,12 @@ fn eval_sky_reflection(
     return mix(classic, phys, real_sky_w);
 }
 
-// Evaluates 8 directional anti-aliased short-crested Gerstner swells plus 6 octaves of
-// Pythagorean-rotated C2 periodic Perlin gradient-noise wavelets & capillary slopes.
+// Evaluates 8 directional Nyquist band-limited short-crested Gerstner swells plus a 3-octave
+// macro 500 m – 4.5 km wind-slick roughness cascade and 6 octaves of rotated-torus C2 periodic
+// Perlin gradient wavelets & capillary slopes (true 65,536 m non-repeating period).
 // Uses world-fixed Mercator deltas (`d_merc`) and pre-reduced CPU f64 base phases (`phases0/1`) so
 // ocean waves never jump or alter pattern across camera pan, zoom, or 3D<->2.5D morph transitions.
-// Returns vec4(slope_east, slope_north, crest_steepness, subpixel_aa_roughness).
+// Returns vec4(slope_east, slope_north, crest_steepness, subpixel_aa_and_slick_roughness).
 fn eval_ocean_train(
     d_merc: vec2<f32>,
     p_noise_base: vec2<f32>,
@@ -1646,22 +1737,37 @@ fn eval_ocean_train(
     let dir0 = normalize(wind_dir);
     let perp0 = vec2<f32>(-dir0.y, dir0.x);
 
-    // Multi-scale advected Perlin gradient noise drives smooth wave packets ("sets"), domain warp, and gusts.
+    // Macro 500 m – 4.5 km wind-slick / cat's-paw cascade for 1–15 km oblique views (65.54 km period).
+    let drift_slick_slow = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.14));
+    let drift_slick_mid = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.18) + perp0 * (t * 0.06));
+    let gm_4km = pgrad2_periodic_rot(drift_slick_slow, 1.0 / 16384.0, vec2<f32>(3.0, 4.0), 211u);
+    let gm_1km = pgrad2_periodic_rot(drift_slick_mid, 1.0 / 16384.0, vec2<f32>(5.0, 12.0), 223u);
+    let gm_500m = pgrad2_periodic_rot(drift_slick_mid, 1.0 / 8192.0, vec2<f32>(8.0, 15.0), 101u);
+    let slick_raw = clamp(0.42 * gm_4km.x + 0.34 * gm_1km.x + 0.24 * gm_500m.x, 0.0, 1.0);
+    let slick_shaped = smoothstep(0.18, 0.82, slick_raw);
+    let slick_energy = mix(0.74, 1.26, slick_shaped);
+
+    // Multi-scale advected Perlin gradient noise drives deep wave packets ("sets"), domain warp, and gusts.
     let drift_macro = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.42));
     let drift_cross = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.65) + perp0 * (t * 0.22));
-    let gw1 = pgrad2_periodic_rot(drift_macro, 1.0 / 512.0, 64.0, vec2<f32>(3.0, 4.0), vec2<f32>(11.3, 27.9));
-    let gw2 = pgrad2_periodic_rot(drift_cross, 1.0 / 512.0, 64.0, vec2<f32>(8.0, 15.0), vec2<f32>(53.1, 19.7));
+    let gw1 = pgrad2_periodic_rot(drift_macro, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 11u);
+    let gw2 = pgrad2_periodic_rot(drift_cross, 1.0 / 512.0, vec2<f32>(8.0, 15.0), 53u);
     let n_warp1 = gw1.x;
     let n_warp2 = gw2.x;
-    let warp_vec = vec2<f32>(n_warp1 - 0.5, n_warp2 - 0.5);
-    let group_macro = 0.48 + 0.96 * (0.60 * n_warp1 + 0.40 * n_warp2);
+    let warp_vec = vec2<f32>(
+        (n_warp1 - 0.5) + (gm_500m.x - 0.5) * 0.65,
+        (n_warp2 - 0.5) - (gm_500m.x - 0.5) * 0.45,
+    );
+    let packet_macro = smoothstep(0.16, 0.86, 0.52 * n_warp1 + 0.28 * n_warp2 + 0.20 * gm_500m.x);
+    let group_macro = (0.24 + 1.34 * packet_macro) * slick_energy;
 
     let drift_mid = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.85) - perp0 * (t * 0.18));
-    let gc = pgrad2_periodic_rot(drift_mid, 1.0 / 256.0, 128.0, vec2<f32>(5.0, 12.0), vec2<f32>(103.5, 41.2));
+    let gc = pgrad2_periodic_rot(drift_mid, 1.0 / 256.0, vec2<f32>(5.0, 12.0), 103u);
     let drift_b = ocean_noise_wrap(p_noise_base - dir0 * (t * 1.15) + perp0 * (t * 0.31) + vec2<f32>(317.0, 911.0));
-    let gd = pgrad2_periodic_rot(drift_b, 1.0 / 128.0, 256.0, vec2<f32>(15.0, 8.0), vec2<f32>(19.7, 131.3));
-    let n_gust = 0.58 * gc.x + 0.42 * n_warp2;
-    let group_chop = 0.42 + 1.12 * (0.55 * gc.x + 0.45 * gd.x);
+    let gd = pgrad2_periodic_rot(drift_b, 1.0 / 128.0, vec2<f32>(15.0, 8.0), 19u);
+    let n_gust = 0.44 * gc.x + 0.32 * n_warp2 + 0.24 * slick_shaped;
+    let packet_chop = smoothstep(0.14, 0.86, 0.55 * gc.x + 0.45 * gd.x);
+    let group_chop = (0.20 + 1.42 * packet_chop) * slick_energy;
 
     // Physical Beaufort asymptote: calm light ripples at 2 m/s, rolling swells at 7-12 m/s,
     // smoothly saturating toward 1.38 in gale winds instead of scaling linearly to extremes.
@@ -1679,37 +1785,55 @@ fn eval_ocean_train(
 
     var slope = vec2<f32>(0.0);
     var crest_acc = 0.0;
+    var aa_rough = 0.0;
     let warp_mid = vec2<f32>(gc.x - 0.5, gd.x - 0.5);
 
     for (var i: u32 = 0u; i < 8u; i = i + 1u) {
         let wl = max((wls[i] * len_wind) / max(wave_scale, 0.15), 1.4);
         let aa_w = 1.0 - smoothstep(wl * 0.22, wl * 0.58, px_m);
         if (aa_w > 0.008) {
+            // Exact half-wavelength Nyquist band-limit for the 2nd harmonic (`cos(ph) * sharp`).
+            let aa_h2 = 1.0 - smoothstep(wl * 0.11, wl * 0.29, px_m);
             let ca = cos(angs[i]);
             let sa = sin(angs[i]);
             let d = dir0 * ca + perp0 * sa;
             let k = 6.2831853 / wl;
-            let w_m = select(min(wl * 0.28, 7.5), min(wl * 0.48, 52.0), i < 4u);
-            let p_eff = d_merc + warp_vec * w_m + warp_mid * min(wl * 0.22, 11.0);
+            let w_m = select(min(wl * 0.42, 11.5), min(wl * 0.72, 78.0), i < 4u);
+            let p_eff = d_merc + warp_vec * w_m + warp_mid * min(wl * 0.30, 15.0);
             let ph = base_ph[i] + dot(d, p_eff) * k;
             let s = sin(ph);
             let c = cos(ph);
             let sharp = 0.5 + 0.5 * s;
-            let env_alt = 0.45 + 1.05 * select(gd.x, n_warp2, (i & 1u) == 1u);
+            let sharp_bl = mix(0.5, sharp, aa_h2);
+            let env_src = select(
+                select(n_warp1, n_warp2, (i & 1u) == 1u),
+                select(gd.x, gc.x, (i & 1u) == 1u),
+                i >= 4u,
+            );
+            let env_alt = (0.22 + 1.38 * smoothstep(0.16, 0.84, env_src)) * slick_energy;
             let env_base = select(group_chop, group_macro, i < 4u);
-            let env = mix(env_base, env_alt, 0.35);
+            let env = mix(env_base, env_alt, select(0.28, 0.58, (i & 1u) == 1u));
             let steep = amps[i] * beaufort * sea_exposure * aa_w * env;
-            let d_wave = c * (0.72 + 0.56 * sharp);
+            let d_wave = c * (0.72 + 0.56 * sharp_bl);
             slope += d * (d_wave * steep);
-            crest_acc += pow(sharp, 2.4) * steep * 4.2;
+            crest_acc += pow(sharp_bl, 2.4) * steep * 4.2 * (0.35 + 0.65 * aa_h2);
+            aa_rough += (1.0 - aa_h2) * aa_w * amps[i] * 0.45;
         }
     }
 
-    // 6 isotropic periodic Perlin gradient wavelets (~102m down to ~0.94m) provide rich organic
-    // ocean texture with zero square-cell artifacts and preserve distant roughness via AA deficit.
+    // 6 isotropic rotated-torus Perlin gradient wavelets (~102m down to ~0.94m) plus gentle
+    // AA-guarded 500 m – 1.3 km macro swell slopes for organic 1–15 km oblique sea texture.
     var noise_slope = vec2<f32>(0.0);
-    var aa_rough = 0.0;
-    let noise_strength = beaufort * sea_exposure * (0.62 + 0.72 * n_gust);
+    let noise_strength = beaufort * sea_exposure * (0.55 + 0.82 * n_gust) * slick_energy;
+
+    let aa_m1 = 1.0 - smoothstep(320.0, 1100.0, px_m);
+    if (aa_m1 > 0.008) {
+        noise_slope += gm_1km.yz * (0.0055 * beaufort * sea_exposure * slick_energy * aa_m1);
+    }
+    let aa_m5 = 1.0 - smoothstep(120.0, 440.0, px_m);
+    if (aa_m5 > 0.008) {
+        noise_slope += gm_500m.yz * (0.0095 * beaufort * sea_exposure * slick_energy * aa_m5);
+    }
 
     let cell_a = (512.0 / 5.0) / max(wave_scale, 0.25);
     let aa_a = 1.0 - smoothstep(cell_a * 0.25, cell_a * 0.85, px_m);
@@ -1739,7 +1863,7 @@ fn eval_ocean_train(
     let cell_e = (32.0 / 13.0) / max(wave_scale, 0.25);
     let aa_e = 1.0 - smoothstep(cell_e * 0.25, cell_e * 0.85, px_m);
     if (aa_e > 0.008) {
-        let ge = pgrad2_periodic_rot(drift_mid, 1.0 / 32.0, 1024.0, vec2<f32>(12.0, 5.0), vec2<f32>(61.9, 97.1)).yz;
+        let ge = pgrad2_periodic_rot(drift_mid, 1.0 / 32.0, vec2<f32>(12.0, 5.0), 61u).yz;
         noise_slope += ge * (0.017 * noise_strength * aa_e);
     }
     aa_rough += (1.0 - aa_e) * 0.042;
@@ -1747,14 +1871,20 @@ fn eval_ocean_train(
     let cell_f = (16.0 / 17.0) / max(wave_scale, 0.25);
     let aa_f = 1.0 - smoothstep(cell_f * 0.25, cell_f * 0.85, px_m);
     if (aa_f > 0.008) {
-        let gf = pgrad2_periodic_rot(drift_b, 1.0 / 16.0, 2048.0, vec2<f32>(8.0, 15.0), vec2<f32>(149.1, 33.7)).yz;
+        let gf = pgrad2_periodic_rot(drift_b, 1.0 / 16.0, vec2<f32>(8.0, 15.0), 149u).yz;
         noise_slope += gf * (0.013 * noise_strength * aa_f);
     }
     aa_rough += (1.0 - aa_f) * 0.036;
 
+    // Modulate distant/oblique micro-roughness by 500 m – 4.5 km wind-slick lanes & gust bands.
+    let macro_vis = smoothstep(0.5, 3.0, px_m) * (1.0 - smoothstep(220.0, 1100.0, px_m));
+    let slick_rough_delta = (slick_shaped - 0.48) * (0.042 + 0.088 * macro_vis);
+    let rough_out = aa_rough * clamp(sea_exposure * beaufort, 0.15, 1.2)
+                  + slick_rough_delta * clamp(sea_exposure * (0.45 + 0.55 * beaufort), 0.15, 1.2);
+
     slope += noise_slope;
     crest_acc += clamp(length(noise_slope) * 1.45, 0.0, 0.36);
-    return vec4<f32>(slope.x, slope.y, crest_acc, aa_rough * clamp(sea_exposure * beaufort, 0.15, 1.2));
+    return vec4<f32>(slope.x, slope.y, crest_acc, rough_out);
 }
 
 fn hash31(p: vec3<f32>) -> f32 {
@@ -1991,8 +2121,8 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
             // Smooth noise-warped open-ocean fetch: calm in sheltered coves (~0.34x), gradually building
             // seaward to full capped open-sea swells (~1.0x) without shoreline-parallel contour bands.
             let d_m_raw = shore_dist_norm * ocean.coastal_params.x;
-            let n_cw1 = pgrad2_periodic_rot(p_noise_base, 1.0 / 512.0, 64.0, vec2<f32>(3.0, 4.0), vec2<f32>(71.3, 13.9)).x;
-            let n_cw2 = pgrad2_periodic_rot(p_noise_base, 1.0 / 256.0, 128.0, vec2<f32>(5.0, 12.0), vec2<f32>(29.1, 87.7)).x;
+            let n_cw1 = pgrad2_periodic_rot(p_noise_base, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 71u).x;
+            let n_cw2 = pgrad2_periodic_rot(p_noise_base, 1.0 / 256.0, vec2<f32>(5.0, 12.0), 29u).x;
             let warp_fetch = (n_cw1 - 0.5) * 110.0 + (n_cw2 - 0.5) * 42.0;
             let d_fetch = max(d_m_raw + warp_fetch, 0.0);
             let open_fetch = 1.0 - smoothstep(0.02, 0.54, clamp(env_mask.r + (n_cw1 - 0.5) * 0.18, 0.0, 1.0));
@@ -2057,7 +2187,7 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
 
                 // Along-shore broken wave-packet envelope breaks continuous rings into organic surf arcs.
                 let p_along = ocean_noise_wrap(p_noise_base - prop_to_shore * (eff_t * 1.4));
-                let n_along = pgrad2_periodic_rot(p_along, 1.0 / 256.0, 128.0, vec2<f32>(15.0, 8.0), vec2<f32>(83.1, 47.3)).x;
+                let n_along = pgrad2_periodic_rot(p_along, 1.0 / 256.0, vec2<f32>(15.0, 8.0), 83u).x;
                 let crest_patch = smoothstep(0.24, 0.76, n_along);
                 let set_group = (0.55 + 0.45 * sin(0.22 * k_surf * d_eff + 0.18 * omega_surf * eff_t + n_cw1 * 3.1))
                               * (0.45 + 0.90 * crest_patch);
@@ -2072,9 +2202,8 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
                 let n_foam = pgrad2_periodic_rot(
                     ocean_noise_wrap(p_noise_base + prop_to_shore * (eff_t * 1.1)),
                     1.0 / 32.0,
-                    1024.0,
                     vec2<f32>(12.0, 5.0),
-                    vec2<f32>(119.3, 61.7),
+                    119u,
                 ).x;
                 let foam_noise = 0.42 + 0.58 * n_foam;
                 let wake_trail = pow(0.5 + 0.5 * sin(phase_var - 0.70), 2.8) * breaker_zone * set_group * 0.24 * surf_aa;
@@ -2098,9 +2227,8 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
                     let n_lace = pgrad2_periodic_rot(
                         ocean_noise_wrap(p_noise_base - shore_dir * (eff_t * 0.75)),
                         1.0 / 16.0,
-                        2048.0,
                         vec2<f32>(8.0, 15.0),
-                        vec2<f32>(137.5, 91.1),
+                        137u,
                     ).x;
                     let lace = smoothstep(0.26, 0.74, n_lace);
                     let foam_amt = (swash_sheet * 0.44 * lace + swash_lip * 0.84) * surf_aa * use_sdf;
@@ -2160,10 +2288,10 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
                     * (0.35 + 0.65 * shoal_boost) * shadow_factor * (1.0 - weather_dark * 0.72);
             let sss_col = vec3<f32>(0.04, 0.32, 0.36) * sss * 0.38;
 
-            // Crisp GGX-like solar specular glitter path widened softly by distant AA roughness + silver moon glitter.
+            // Crisp GGX-like solar specular glitter path modulated by AA + 500 m – 4.5 km wind-slick roughness.
             let half_s = normalize(sun_dir + view_dir);
             let ndoth_s = max(dot(n_water, half_s), 0.0);
-            let rough = clamp(mix(0.06, 0.20, clamp(eff_wind_speed / 22.0, 0.0, 1.0)) + wave_res.w, 0.05, 0.34);
+            let rough = clamp(mix(0.065, 0.21, clamp(eff_wind_speed / 22.0, 0.0, 1.0)) + wave_res.w, 0.032, 0.36);
             let spec_exp = mix(420.0, 32.0, min(rough * 2.9, 1.0));
             let sun_vis_w = smoothstep(-0.03, 0.12, sun_elev) * (1.0 - clamp(weather_dark * 0.85 + cloud_cov * 0.45, 0.0, 0.96));
             let sun_spec_col = mix(vec3<f32>(1.0, 0.56, 0.22), vec3<f32>(1.0, 0.97, 0.90), smoothstep(0.0, 0.28, sun_elev));
@@ -2187,9 +2315,8 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
             let chop_noise = pgrad2_periodic_rot(
                 ocean_noise_wrap(p_noise_base - ocean.train_a.xy * (eff_t * 1.1)),
                 1.0 / 32.0,
-                1024.0,
                 vec2<f32>(5.0, 12.0),
-                vec2<f32>(173.1, 23.9),
+                173u,
             ).x;
             let whitecap = smoothstep(0.62, 1.12, wave_res.z * wave_strength * (0.72 + 0.56 * chop_noise))
                          * wind_foam_thresh * 0.52 * water_mask;
@@ -2818,6 +2945,10 @@ struct GpuGeoInstance {
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
 @group(2) @binding(0) var geo_albedo_tex: texture_2d<f32>;
 @group(2) @binding(1) var geo_albedo_sampler: sampler;
+@group(2) @binding(2) var geo_normal_tex: texture_2d<f32>;
+@group(2) @binding(3) var geo_mr_tex: texture_2d<f32>;
+@group(2) @binding(4) var geo_ao_tex: texture_2d<f32>;
+@group(2) @binding(5) var geo_emissive_tex: texture_2d<f32>;
 
 struct GeoVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -2827,6 +2958,7 @@ struct GeoVsOut {
     @location(3) emissive: vec4<f32>,
     @location(4) material_params: vec4<f32>,
     @location(5) uv: vec2<f32>,
+    @location(6) extra_params: vec4<f32>,
 }
 
 @vertex
@@ -2862,6 +2994,7 @@ fn vs_geo_object(
     out.emissive = inst.emissive;
     out.material_params = vec4<f32>(inst.col0.w, inst.col1.w, inst.col2.w, norm_v.w);
     out.uv = vec2<f32>(pos_u.w, norm_v.w);
+    out.extra_params = vec4<f32>(inst.anchor_high.w, inst.anchor_low.w, 0.0, 0.0);
     return out;
 }
 
@@ -2887,27 +3020,65 @@ fn sample_geo_shadow(world_rel: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, sha
 
 @fragment
 fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
+    // Evaluate all implicit-derivative operations in uniform control flow before any branch.
     let tex = textureSample(geo_albedo_tex, geo_albedo_sampler, in.uv);
+    let normal_sample = textureSample(geo_normal_tex, geo_albedo_sampler, in.uv);
+    let mr_sample = textureSample(geo_mr_tex, geo_albedo_sampler, in.uv);
+    let ao_sample = textureSample(geo_ao_tex, geo_albedo_sampler, in.uv);
+    let emissive_sample = textureSample(geo_emissive_tex, geo_albedo_sampler, in.uv);
+    let dp1 = dpdx(in.world_rel);
+    let dp2 = dpdy(in.world_rel);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+
+    let flags = u32(max(in.extra_params.y, 0.0) + 0.5);
+    let receive_shadows = (flags & 1u) != 0u;
+    let has_normal_map = (flags & 2u) != 0u;
+    let has_mr_map = (flags & 4u) != 0u;
+    let has_ao_map = (flags & 8u) != 0u;
+    let has_emissive_map = (flags & 16u) != 0u;
+
     let tinted = in.base_color * tex;
     let accent_t = clamp(in.material_params.w * in.emissive.w, 0.0, 1.0);
     let albedo = mix(tinted.rgb, vec3<f32>(0.97, 0.99, 1.0), accent_t);
+    let emissive_term = select(in.emissive.rgb, in.emissive.rgb * emissive_sample.rgb, has_emissive_map);
 
     if (in.material_params.z >= 0.5) {
-        return vec4<f32>(clamp(albedo + in.emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), tinted.a);
+        return vec4<f32>(clamp(albedo + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0)), tinted.a);
     }
 
     let len_sq = dot(in.normal, in.normal);
-    let n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len_sq > 1e-10);
+    var n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len_sq > 1e-10);
+    if (has_normal_map) {
+        let dp2perp = cross(dp2, n);
+        let dp1perp = cross(n, dp1);
+        let raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
+        let raw_b = dp2perp * duv1.y + dp1perp * duv2.y;
+        let inv_max = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
+        if (inv_max > 1e-10) {
+            let inv_s = inverseSqrt(inv_max);
+            let t_vec = raw_t * inv_s;
+            let b_vec = raw_b * inv_s;
+            let map_n = normal_sample.xyz * 2.0 - vec3<f32>(1.0);
+            n = normalize(t_vec * map_n.x + b_vec * map_n.y + n * max(map_n.z, 0.01));
+        }
+    }
+
     let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-in.world_rel), dot(in.world_rel, in.world_rel) > 1e-8);
     let sun_dir = normalize(cam.sun_dir.xyz);
 
-    let roughness = clamp(in.material_params.x, 0.05, 1.0);
-    let metalness = clamp(in.material_params.y, 0.0, 1.0);
+    var roughness = clamp(in.material_params.x, 0.05, 1.0);
+    var metalness = clamp(in.material_params.y, 0.0, 1.0);
+    if (has_mr_map) {
+        roughness = clamp(roughness * mr_sample.g, 0.05, 1.0);
+        metalness = clamp(metalness * mr_sample.b, 0.0, 1.0);
+    }
+    let ao = select(1.0, clamp(ao_sample.r, 0.0, 1.0), has_ao_map);
 
     let dn = max(clamp(cam.env_params.x, 0.0, 1.0), clamp(cam.atmo_25d_params.z * cam.env_params.z, 0.0, 1.0));
     let shadow_w = clamp(cam.atmo_25d_params.w, 0.0, 1.0);
     var shadow_f = 1.0;
-    if (shadow_w > 0.001) {
+    if (receive_shadows && shadow_w > 0.001) {
         shadow_f = mix(1.0, sample_geo_shadow(in.world_rel, n, sun_dir, max(cam.weather_opt_params.w, 10.0)), shadow_w * (1.0 - cam.weather_opt_params.x * 0.55));
     }
 
@@ -2915,8 +3086,8 @@ fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
     let ndotv = max(dot(n, view_dir), 0.0);
     let hemi = 0.5 + 0.5 * dot(n, view_dir);
 
-    let studio_lit = vec3<f32>(0.42 + 0.24 * hemi) + vec3<f32>(0.52) * max(ndotl_sun, ndotv * 0.65);
-    let day_lit = cam.ambient_color.rgb * (0.75 + 0.45 * hemi) + cam.sun_color.rgb * ndotl_sun * (1.0 - cam.weather_opt_params.x * 0.55);
+    let studio_lit = vec3<f32>(0.42 + 0.24 * hemi) * ao + vec3<f32>(0.52) * max(ndotl_sun, ndotv * 0.65);
+    let day_lit = cam.ambient_color.rgb * (0.75 + 0.45 * hemi) * ao + cam.sun_color.rgb * ndotl_sun * (1.0 - cam.weather_opt_params.x * 0.55);
     let diffuse_light = mix(studio_lit, day_lit, dn);
 
     let half_vec = select(view_dir, normalize(sun_dir + view_dir), dot(sun_dir + view_dir, sun_dir + view_dir) > 1e-6);
@@ -2926,8 +3097,12 @@ fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
     let f0 = mix(vec3<f32>(0.04), albedo, metalness);
     let spec = f0 * pow(ndoth, shininess) * spec_strength * max(ndotl_sun, 1.0 - dn);
 
+    let clearcoat = clamp(in.extra_params.x, 0.0, 1.0);
+    let cc_fresnel = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
+    let cc_spec = vec3<f32>(1.0) * pow(ndoth, 180.0) * clearcoat * (0.35 + 0.65 * cc_fresnel) * max(ndotl_sun, 1.0 - dn);
+
     let diffuse_albedo = albedo * (1.0 - metalness * 0.65);
-    let color = clamp(diffuse_albedo * diffuse_light + spec + in.emissive.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let color = clamp(diffuse_albedo * diffuse_light + spec + cc_spec + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(color, tinted.a);
 }
 "#;
@@ -3315,6 +3490,7 @@ struct SlabEntry {
     len: u32,
     grid_res: u32,
     has_skirts: bool,
+    bounding_radius: f32,
     last_used_frame: u64,
 }
 
@@ -3698,6 +3874,18 @@ impl GpuTileSlabAllocator {
                 byte_offset,
                 bytemuck::cast_slice(&mesh.vertices),
             );
+            let bounding_radius = if mesh.bounding_radius.is_finite() && mesh.bounding_radius > 0.0
+            {
+                mesh.bounding_radius
+            } else {
+                mesh.vertices
+                    .iter()
+                    .map(|v| {
+                        v.pos_u[0] * v.pos_u[0] + v.pos_u[1] * v.pos_u[1] + v.pos_u[2] * v.pos_u[2]
+                    })
+                    .fold(0.0f32, f32::max)
+                    .sqrt()
+            };
             self.index.resident.insert(
                 mesh.key,
                 SlabEntry {
@@ -3706,6 +3894,7 @@ impl GpuTileSlabAllocator {
                     len: needed,
                     grid_res: mesh.grid_res,
                     has_skirts: mesh.has_skirts,
+                    bounding_radius,
                     last_used_frame: frame_idx,
                 },
             );
@@ -3714,10 +3903,15 @@ impl GpuTileSlabAllocator {
         (bind_group_dirty, deferred_any)
     }
 
-    fn resident_slot(&self, key: TileKeyId, revision: u64) -> Option<(u32, u32, bool)> {
+    fn resident_slot(&self, key: TileKeyId, revision: u64) -> Option<(u32, u32, bool, f32)> {
         let entry = self.index.resident.get(&key)?;
         let _ = revision;
-        Some((entry.offset, entry.grid_res, entry.has_skirts))
+        Some((
+            entry.offset,
+            entry.grid_res,
+            entry.has_skirts,
+            entry.bounding_radius,
+        ))
     }
 }
 
@@ -3972,13 +4166,25 @@ struct CachedGeoGpuMesh {
     last_used_seq: u64,
 }
 
+/// Composite 5-slot PBR texture cache key: `(albedo, normal, metallic_roughness, ao, emissive)`.
+type GeoMaterialTexKey = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct GeoBatchKey {
+    mesh_id: u64,
+    tex_key: GeoMaterialTexKey,
+    double_sided: bool,
+    wireframe: bool,
+    cast_shadows: bool,
+}
+
 struct CachedGeoTexture {
     revision: u64,
     width: u32,
     height: u32,
     has_alpha: bool,
     _texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    view: wgpu::TextureView,
     last_used_seq: u64,
 }
 
@@ -5077,17 +5283,28 @@ pub struct Wgpu3DRenderer {
     dynamic_bind_group: wgpu::BindGroup,
     dynamic_meshes: HashMap<u64, CachedDynamicGpuMesh>,
     geo_object_pipeline: wgpu::RenderPipeline,
+    geo_object_cull_pipeline: wgpu::RenderPipeline,
     geo_object_transparent_pipeline: wgpu::RenderPipeline,
+    geo_object_transparent_cull_pipeline: wgpu::RenderPipeline,
+    geo_object_wireframe_pipeline: Option<wgpu::RenderPipeline>,
+    geo_object_cull_wireframe_pipeline: Option<wgpu::RenderPipeline>,
+    geo_object_transparent_wireframe_pipeline: Option<wgpu::RenderPipeline>,
+    geo_object_transparent_cull_wireframe_pipeline: Option<wgpu::RenderPipeline>,
     geo_shadow_pipeline: wgpu::RenderPipeline,
     geo_object_bind_group_layout: wgpu::BindGroupLayout,
     geo_object_bind_group: wgpu::BindGroup,
     geo_tex_bgl: wgpu::BindGroupLayout,
     geo_sampler: wgpu::Sampler,
+    _geo_default_white_tex: wgpu::Texture,
+    geo_default_white_view: wgpu::TextureView,
+    _geo_default_normal_tex: wgpu::Texture,
+    geo_default_normal_view: wgpu::TextureView,
     geo_default_tex_bg: wgpu::BindGroup,
     geo_instance_buffer: wgpu::Buffer,
     geo_instance_capacity: usize,
     geo_meshes: HashMap<u64, CachedGeoGpuMesh>,
     geo_textures: HashMap<u64, CachedGeoTexture>,
+    geo_material_bgs: HashMap<GeoMaterialTexKey, (u64, wgpu::BindGroup)>,
     particle_pipeline: wgpu::RenderPipeline,
     particle_common_bgl: wgpu::BindGroupLayout,
     particle_tex_bgl: wgpu::BindGroupLayout,
@@ -5109,7 +5326,7 @@ pub struct Wgpu3DRenderer {
     frame_index: u64,
     last_geometry_rev: u64,
     last_terrain_frame: Option<Arc<RetainedTerrainFrame>>,
-    cached_fallback_frames: HashMap<(usize, u32, u32), (u64, Arc<RetainedTerrainFrame>)>,
+    cached_fallback_frames: HashMap<(usize, u32, u32, u64), (u64, Arc<RetainedTerrainFrame>)>,
     is_software_adapter: bool,
 }
 
@@ -5218,44 +5435,44 @@ pub fn request_working_adapter_and_device(
     for adapter in candidates {
         let info = adapter.get_info();
         let required_limits = preferred_wgpu_limits(&adapter);
-        let optional_ts = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let first_try = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some(label),
-                required_features: optional_ts,
-                required_limits: required_limits.clone(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ));
-        match first_try {
-            Ok((device, queue)) => return Ok((adapter, device, queue)),
-            Err(_) if !optional_ts.is_empty() => {
-                // Gracefully fall back if driver advertises TIMESTAMP_QUERY but rejects device creation.
-                match pollster::block_on(adapter.request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some(label),
-                        required_features: wgpu::Features::empty(),
-                        required_limits,
-                        memory_hints: wgpu::MemoryHints::Performance,
-                    },
-                    None,
-                )) {
-                    Ok((device, queue)) => return Ok((adapter, device, queue)),
-                    Err(e) => {
-                        errors.push(format!(
-                            "{} ({:?}/{:?}): {e}",
-                            info.name, info.backend, info.device_type
-                        ));
-                    }
+        let avail = adapter.features();
+        let optional_both = avail & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::POLYGON_MODE_LINE);
+        let optional_line = avail & wgpu::Features::POLYGON_MODE_LINE;
+        let optional_ts = avail & wgpu::Features::TIMESTAMP_QUERY;
+        let mut feature_attempts = Vec::with_capacity(4);
+        if !optional_both.is_empty() {
+            feature_attempts.push(optional_both);
+        }
+        if !optional_line.is_empty() && !feature_attempts.contains(&optional_line) {
+            feature_attempts.push(optional_line);
+        }
+        if !optional_ts.is_empty() && !feature_attempts.contains(&optional_ts) {
+            feature_attempts.push(optional_ts);
+        }
+        feature_attempts.push(wgpu::Features::empty());
+
+        let mut last_err = None;
+        for req_features in feature_attempts {
+            match pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some(label),
+                    required_features: req_features,
+                    required_limits: required_limits.clone(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            )) {
+                Ok((device, queue)) => return Ok((adapter, device, queue)),
+                Err(e) => {
+                    last_err = Some(e);
                 }
             }
-            Err(e) => {
-                errors.push(format!(
-                    "{} ({:?}/{:?}): {e}",
-                    info.name, info.backend, info.device_type
-                ));
-            }
+        }
+        if let Some(e) = last_err {
+            errors.push(format!(
+                "{} ({:?}/{:?}): {e}",
+                info.name, info.backend, info.device_type
+            ));
         }
     }
 
@@ -5272,6 +5489,12 @@ impl Wgpu3DRenderer {
         let mut renderer = Self::from_device(Arc::new(device), Arc::new(queue), color_format);
         renderer.is_software_adapter = is_software;
         Ok(renderer)
+    }
+
+    /// Creates a headless `Wgpu3DRenderer` configured for `wgpu::TextureFormat::Rgba8Unorm`,
+    /// avoiding a direct `wgpu` dependency in downstream crates.
+    pub fn new_headless_rgba8() -> Result<Self, String> {
+        Self::new_headless(wgpu::TextureFormat::Rgba8Unorm)
     }
 
     /// Returns `true` when this renderer was initialized on a CPU software rasterizer (WARP / Lavapipe).
@@ -6048,7 +6271,7 @@ impl Wgpu3DRenderer {
                 fragment: None,
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
+                    cull_mode: Some(wgpu::Face::Back),
                     front_face: wgpu::FrontFace::Ccw,
                     ..Default::default()
                 },
@@ -6242,25 +6465,30 @@ impl Wgpu3DRenderer {
                 },
             ],
         });
+        let geo_tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let geo_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("strata_3d_geo_tex_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                geo_tex_entry(0),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                geo_tex_entry(2),
+                geo_tex_entry(3),
+                geo_tex_entry(4),
+                geo_tex_entry(5),
             ],
         });
         let geo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -6271,40 +6499,47 @@ impl Wgpu3DRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let default_geo_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("strata_3d_geo_default_1x1_white"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &default_geo_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let default_geo_view = default_geo_tex.create_view(&Default::default());
+        let make_1x1_geo_tex = |label: &str, rgba: [u8; 4]| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+        let (default_geo_tex, default_geo_view) =
+            make_1x1_geo_tex("strata_3d_geo_default_1x1_white", [255, 255, 255, 255]);
+        let (default_normal_tex, default_normal_view) =
+            make_1x1_geo_tex("strata_3d_geo_default_1x1_normal", [128, 128, 255, 255]);
         let geo_default_tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("strata_3d_geo_default_tex_bg"),
             layout: &geo_tex_bgl,
@@ -6317,6 +6552,22 @@ impl Wgpu3DRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&geo_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&default_normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
             ],
         });
         let geo_object_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -6324,7 +6575,11 @@ impl Wgpu3DRenderer {
             bind_group_layouts: &[&geo_object_bind_group_layout, &shadow_ocean_bgl, &geo_tex_bgl],
             push_constant_ranges: &[],
         });
-        let make_geo_pipeline = |label: &str, depth_write_enabled: bool, blend: Option<wgpu::BlendState>| {
+        let make_geo_pipeline = |label: &str,
+                                 depth_write_enabled: bool,
+                                 blend: Option<wgpu::BlendState>,
+                                 cull_mode: Option<wgpu::Face>,
+                                 polygon_mode: wgpu::PolygonMode| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&geo_object_layout),
@@ -6366,8 +6621,9 @@ impl Wgpu3DRenderer {
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
+                    cull_mode,
                     front_face: wgpu::FrontFace::Ccw,
+                    polygon_mode,
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -6382,13 +6638,73 @@ impl Wgpu3DRenderer {
                 cache: None,
             })
         };
-        let geo_object_pipeline =
-            make_geo_pipeline("strata_3d_geo_object_pipeline", true, None);
+        let geo_object_pipeline = make_geo_pipeline(
+            "strata_3d_geo_object_pipeline",
+            true,
+            None,
+            None,
+            wgpu::PolygonMode::Fill,
+        );
+        let geo_object_cull_pipeline = make_geo_pipeline(
+            "strata_3d_geo_object_cull_pipeline",
+            true,
+            None,
+            Some(wgpu::Face::Back),
+            wgpu::PolygonMode::Fill,
+        );
         let geo_object_transparent_pipeline = make_geo_pipeline(
             "strata_3d_geo_object_transparent_pipeline",
             false,
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+            wgpu::PolygonMode::Fill,
         );
+        let geo_object_transparent_cull_pipeline = make_geo_pipeline(
+            "strata_3d_geo_object_transparent_cull_pipeline",
+            false,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(wgpu::Face::Back),
+            wgpu::PolygonMode::Fill,
+        );
+        let supports_wireframe = device
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE);
+        let geo_object_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo_pipeline(
+                "strata_3d_geo_object_wireframe_pipeline",
+                true,
+                None,
+                None,
+                wgpu::PolygonMode::Line,
+            )
+        });
+        let geo_object_cull_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo_pipeline(
+                "strata_3d_geo_object_cull_wireframe_pipeline",
+                true,
+                None,
+                Some(wgpu::Face::Back),
+                wgpu::PolygonMode::Line,
+            )
+        });
+        let geo_object_transparent_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo_pipeline(
+                "strata_3d_geo_object_transparent_wireframe_pipeline",
+                false,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                None,
+                wgpu::PolygonMode::Line,
+            )
+        });
+        let geo_object_transparent_cull_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo_pipeline(
+                "strata_3d_geo_object_transparent_cull_wireframe_pipeline",
+                false,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                Some(wgpu::Face::Back),
+                wgpu::PolygonMode::Line,
+            )
+        });
         let geo_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("strata_3d_geo_shadow_wgsl"),
             source: wgpu::ShaderSource::Wgsl(GEO_SHADOW_WGSL.into()),
@@ -6805,17 +7121,28 @@ impl Wgpu3DRenderer {
             dynamic_bind_group,
             dynamic_meshes: HashMap::new(),
             geo_object_pipeline,
+            geo_object_cull_pipeline,
             geo_object_transparent_pipeline,
+            geo_object_transparent_cull_pipeline,
+            geo_object_wireframe_pipeline,
+            geo_object_cull_wireframe_pipeline,
+            geo_object_transparent_wireframe_pipeline,
+            geo_object_transparent_cull_wireframe_pipeline,
             geo_shadow_pipeline,
             geo_object_bind_group_layout,
             geo_object_bind_group,
             geo_tex_bgl,
             geo_sampler,
+            _geo_default_white_tex: default_geo_tex,
+            geo_default_white_view: default_geo_view,
+            _geo_default_normal_tex: default_normal_tex,
+            geo_default_normal_view: default_normal_view,
             geo_default_tex_bg,
             geo_instance_buffer,
             geo_instance_capacity,
             geo_meshes: HashMap::new(),
             geo_textures: HashMap::new(),
+            geo_material_bgs: HashMap::new(),
             particle_pipeline,
             particle_common_bgl,
             particle_tex_bgl,
@@ -6957,7 +7284,7 @@ impl Wgpu3DRenderer {
             let bytes = &tex.rgba8[..byte_len];
             let has_alpha = bytes.chunks_exact(4).any(|px| px[3] < 255);
             let gpu_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("strata_3d_geo_albedo_tex"),
+                label: Some("strata_3d_geo_pbr_tex"),
                 size: wgpu::Extent3d {
                     width: tex.width,
                     height: tex.height,
@@ -6990,20 +7317,6 @@ impl Wgpu3DRenderer {
                 },
             );
             let view = gpu_tex.create_view(&Default::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("strata_3d_geo_albedo_bg"),
-                layout: &self.geo_tex_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.geo_sampler),
-                    },
-                ],
-            });
             self.geo_textures.insert(
                 tex.id,
                 CachedGeoTexture {
@@ -7012,13 +7325,130 @@ impl Wgpu3DRenderer {
                     height: tex.height,
                     has_alpha,
                     _texture: gpu_tex,
-                    bind_group,
+                    view,
                     last_used_seq: seq,
                 },
             );
+            // Invalidate any composite material bind groups referencing the updated texture ID.
+            let updated_id = Some(tex.id);
+            self.geo_material_bgs.retain(|k, _| {
+                k.0 != updated_id
+                    && k.1 != updated_id
+                    && k.2 != updated_id
+                    && k.3 != updated_id
+                    && k.4 != updated_id
+            });
             return Some((tex.id, has_alpha));
         }
         None
+    }
+
+    fn ensure_geo_material_bg(&mut self, key: GeoMaterialTexKey, seq: u64) {
+        if key == (None, None, None, None, None) {
+            return;
+        }
+        if let Some((last_seq, _)) = self.geo_material_bgs.get_mut(&key) {
+            *last_seq = seq;
+            return;
+        }
+        let albedo_view = key
+            .0
+            .and_then(|id| self.geo_textures.get(&id))
+            .map(|t| &t.view)
+            .unwrap_or(&self.geo_default_white_view);
+        let normal_view = key
+            .1
+            .and_then(|id| self.geo_textures.get(&id))
+            .map(|t| &t.view)
+            .unwrap_or(&self.geo_default_normal_view);
+        let mr_view = key
+            .2
+            .and_then(|id| self.geo_textures.get(&id))
+            .map(|t| &t.view)
+            .unwrap_or(&self.geo_default_white_view);
+        let ao_view = key
+            .3
+            .and_then(|id| self.geo_textures.get(&id))
+            .map(|t| &t.view)
+            .unwrap_or(&self.geo_default_white_view);
+        let emissive_view = key
+            .4
+            .and_then(|id| self.geo_textures.get(&id))
+            .map(|t| &t.view)
+            .unwrap_or(&self.geo_default_white_view);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("strata_3d_geo_material_bg"),
+            layout: &self.geo_tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.geo_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(mr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(ao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(emissive_view),
+                },
+            ],
+        });
+        self.geo_material_bgs.insert(key, (seq, bg));
+    }
+
+    #[inline]
+    fn geo_material_bg(&self, key: &GeoMaterialTexKey) -> &wgpu::BindGroup {
+        if *key == (None, None, None, None, None) {
+            return &self.geo_default_tex_bg;
+        }
+        self.geo_material_bgs
+            .get(key)
+            .map(|(_, bg)| bg)
+            .unwrap_or(&self.geo_default_tex_bg)
+    }
+
+    #[inline]
+    fn select_geo_pipeline(
+        &self,
+        transparent: bool,
+        double_sided: bool,
+        wireframe: bool,
+    ) -> &wgpu::RenderPipeline {
+        match (transparent, double_sided, wireframe) {
+            (false, true, true) => self
+                .geo_object_wireframe_pipeline
+                .as_ref()
+                .unwrap_or(&self.geo_object_pipeline),
+            (false, false, true) => self
+                .geo_object_cull_wireframe_pipeline
+                .as_ref()
+                .unwrap_or(&self.geo_object_cull_pipeline),
+            (true, true, true) => self
+                .geo_object_transparent_wireframe_pipeline
+                .as_ref()
+                .unwrap_or(&self.geo_object_transparent_pipeline),
+            (true, false, true) => self
+                .geo_object_transparent_cull_wireframe_pipeline
+                .as_ref()
+                .unwrap_or(&self.geo_object_transparent_cull_pipeline),
+            (false, true, false) => &self.geo_object_pipeline,
+            (false, false, false) => &self.geo_object_cull_pipeline,
+            (true, true, false) => &self.geo_object_transparent_pipeline,
+            (true, false, false) => &self.geo_object_transparent_cull_pipeline,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7755,7 +8185,12 @@ impl Wgpu3DRenderer {
         } else if let Some(terrain) = scene.retained_terrain() {
             (terrain.camera, Some(Arc::clone(terrain)))
         } else {
-            let scene_key = (scene as *const Scene3D as usize, vp_w_u32, vp_h_u32);
+            let scene_key = (
+                scene as *const Scene3D as usize,
+                vp_w_u32,
+                vp_h_u32,
+                scene.cache_fingerprint(),
+            );
             let frame = if let Some((seq, existing)) = self.cached_fallback_frames.get_mut(&scene_key)
             {
                 *seq = frame_idx;
@@ -7782,14 +8217,14 @@ impl Wgpu3DRenderer {
             .map(|v| v[3])
             .unwrap_or_else(|| target_height.max(1) as f32)
             .max(1.0);
-        let (light_vp_rte, shadow_radius_m, shadows_active) =
-            compute_shadow_light_vp_rte(&cam, cam.shadow_map_size);
+        let shadow_frustum = compute_shadow_light_vp_rte(&cam, cam.shadow_map_size);
+        let shadows_active = shadow_frustum.active;
         let gpu_cam = GpuCameraUniforms::from_retained(
             &cam,
             vp_w,
             vp_h,
-            light_vp_rte,
-            shadow_radius_m,
+            shadow_frustum.light_vp_rte,
+            shadow_frustum.shadow_radius_m,
             shadows_active,
         );
         self.queue
@@ -7799,9 +8234,10 @@ impl Wgpu3DRenderer {
         let mut draw_count = 0usize;
         let mut all_terrain_opaque = true;
         let mut terrain_batches: Vec<((u32, bool), std::ops::Range<u32>)> = Vec::new();
+        let mut shadow_terrain_batches: Vec<((u32, bool), std::ops::Range<u32>)> = Vec::new();
         let mut dynamic_draws: Vec<(u64, [f64; 3], [f32; 4], bool)> = Vec::new();
-        let mut geo_opaque_batches: Vec<(u64, Option<u64>, std::ops::Range<u32>)> = Vec::new();
-        let mut geo_transparent_batches: Vec<(u64, Option<u64>, std::ops::Range<u32>)> = Vec::new();
+        let mut geo_opaque_batches: Vec<(GeoBatchKey, std::ops::Range<u32>)> = Vec::new();
+        let mut geo_transparent_batches: Vec<(GeoBatchKey, std::ops::Range<u32>)> = Vec::new();
         let mut staged_geo_instances: Vec<GpuGeoInstance> = Vec::new();
 
         if let Some(frame) = terrain_frame_opt.as_ref() {
@@ -7847,10 +8283,10 @@ impl Wgpu3DRenderer {
             }
 
             let tp3 = std::time::Instant::now();
-            let mut tagged_instances: Vec<((u32, bool), GpuTileInstance)> =
+            let mut tagged_instances: Vec<((u32, bool), bool, GpuTileInstance)> =
                 Vec::with_capacity(frame.instances.len());
             for inst in &frame.instances {
-                let Some((base_v, grid_res, has_skirts)) =
+                let Some((base_v, grid_res, has_skirts, bounding_radius)) =
                     self.slab.resident_slot(inst.key, inst.mesh_revision)
                 else {
                     continue;
@@ -7870,8 +8306,12 @@ impl Wgpu3DRenderer {
                 if eff_tint[3] < 0.999 {
                     all_terrain_opaque = false;
                 }
+                let in_shadow = shadows_active
+                    && shadow_frustum
+                        .tile_intersects_shadow_frustum(inst.center_ecef, bounding_radius);
                 tagged_instances.push((
                     (grid_res, has_skirts),
+                    in_shadow,
                     GpuTileInstance {
                         center_high: [cx_hi, cy_hi, cz_hi, 0.0],
                         center_low: [cx_lo, cy_lo, cz_lo, 0.0],
@@ -7882,7 +8322,9 @@ impl Wgpu3DRenderer {
                     },
                 ));
             }
-            tagged_instances.sort_by_key(|(topo, _)| *topo);
+            // Group by topology, placing shadow-frustum tiles contiguously first within each group
+            // so main pass draws full topology ranges and shadow pass draws only culled subranges.
+            tagged_instances.sort_by_key(|(topo, in_shadow, _)| (*topo, !*in_shadow));
             let max_storage_bytes = (self.device.limits().max_storage_buffer_binding_size as u64)
                 .min(self.device.limits().max_buffer_size);
             let max_instances = ((max_storage_bytes
@@ -7894,9 +8336,20 @@ impl Wgpu3DRenderer {
             }
             let mut instances_gpu: Vec<GpuTileInstance> =
                 Vec::with_capacity(tagged_instances.len());
-            for (topo, gpu_inst) in tagged_instances {
+            for (topo, in_shadow, gpu_inst) in tagged_instances {
                 let idx = instances_gpu.len() as u32;
                 instances_gpu.push(gpu_inst);
+                if in_shadow {
+                    if let Some((last_topo, range)) = shadow_terrain_batches.last_mut() {
+                        if *last_topo == topo && range.end == idx {
+                            range.end = idx + 1;
+                        } else {
+                            shadow_terrain_batches.push((topo, idx..(idx + 1)));
+                        }
+                    } else {
+                        shadow_terrain_batches.push((topo, idx..(idx + 1)));
+                    }
+                }
                 if let Some((last_topo, range)) = terrain_batches.last_mut() {
                     if *last_topo == topo && range.end == idx {
                         range.end = idx + 1;
@@ -8080,16 +8533,36 @@ impl Wgpu3DRenderer {
             }
 
             if !frame.geo_instances.is_empty() {
-                let mut opaque_items: Vec<(u64, Option<u64>, GpuGeoInstance)> =
+                let mut opaque_items: Vec<(GeoBatchKey, GpuGeoInstance)> =
                     Vec::with_capacity(frame.geo_instances.len());
-                let mut transparent_items: Vec<(f64, u64, Option<u64>, GpuGeoInstance)> =
-                    Vec::new();
+                let mut transparent_items: Vec<(f64, GeoBatchKey, GpuGeoInstance)> = Vec::new();
 
                 for inst in frame.geo_instances.iter() {
                     let inst_tex_info = inst
                         .albedo_texture
                         .as_deref()
                         .and_then(|tex| self.ensure_geo_texture(tex, frame_idx));
+                    let normal_tid = inst
+                        .normal_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let mr_tid = inst
+                        .metallic_roughness_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let ao_tid = inst
+                        .ao_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let emissive_tid = inst
+                        .emissive_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+
                     let Some((mesh_has_alpha, mesh_tex_id)) =
                         self.geo_meshes.get_mut(&inst.mesh_id).map(|m| {
                             m.last_used_seq = frame_idx;
@@ -8098,28 +8571,60 @@ impl Wgpu3DRenderer {
                     else {
                         continue;
                     };
-                    let (eff_tex_id, tex_has_alpha) = if let Some((tid, t_alpha)) = inst_tex_info {
-                        (Some(tid), t_alpha)
-                    } else if let Some(tid) = mesh_tex_id {
-                        let t_alpha = self
-                            .geo_textures
-                            .get_mut(&tid)
-                            .map(|t| {
-                                t.last_used_seq = frame_idx;
-                                t.has_alpha
-                            })
-                            .unwrap_or(false);
-                        (Some(tid), t_alpha)
+                    let (eff_albedo_tid, tex_has_alpha) =
+                        if let Some((tid, t_alpha)) = inst_tex_info {
+                            (Some(tid), t_alpha)
+                        } else if let Some(tid) = mesh_tex_id {
+                            let t_alpha = self
+                                .geo_textures
+                                .get_mut(&tid)
+                                .map(|t| {
+                                    t.last_used_seq = frame_idx;
+                                    t.has_alpha
+                                })
+                                .unwrap_or(false);
+                            (Some(tid), t_alpha)
+                        } else {
+                            (None, false)
+                        };
+
+                    let tex_key: GeoMaterialTexKey =
+                        (eff_albedo_tid, normal_tid, mr_tid, ao_tid, emissive_tid);
+                    self.ensure_geo_material_bg(tex_key, frame_idx);
+
+                    let mut flags: u32 = 0;
+                    if inst.receive_shadows {
+                        flags |= 1;
+                    }
+                    if normal_tid.is_some() {
+                        flags |= 2;
+                    }
+                    if mr_tid.is_some() {
+                        flags |= 4;
+                    }
+                    if ao_tid.is_some() {
+                        flags |= 8;
+                    }
+                    if emissive_tid.is_some() {
+                        flags |= 16;
+                    }
+
+                    let eff_emissive = if emissive_tid.is_some()
+                        && inst.emissive_rgb[0] == 0.0
+                        && inst.emissive_rgb[1] == 0.0
+                        && inst.emissive_rgb[2] == 0.0
+                    {
+                        [1.0, 1.0, 1.0]
                     } else {
-                        (None, false)
+                        inst.emissive_rgb
                     };
 
                     let (ax_hi, ax_lo) = split_f64_to_f32(inst.anchor_ecef[0]);
                     let (ay_hi, ay_lo) = split_f64_to_f32(inst.anchor_ecef[1]);
                     let (az_hi, az_lo) = split_f64_to_f32(inst.anchor_ecef[2]);
                     let gpu_inst = GpuGeoInstance {
-                        anchor_high: [ax_hi, ay_hi, az_hi, 0.0],
-                        anchor_low: [ax_lo, ay_lo, az_lo, 0.0],
+                        anchor_high: [ax_hi, ay_hi, az_hi, inst.clearcoat.clamp(0.0, 1.0)],
+                        anchor_low: [ax_lo, ay_lo, az_lo, flags as f32],
                         col0: [
                             inst.model_cols[0][0],
                             inst.model_cols[0][1],
@@ -8140,54 +8645,60 @@ impl Wgpu3DRenderer {
                         ],
                         base_color: inst.base_color,
                         emissive: [
-                            inst.emissive_rgb[0],
-                            inst.emissive_rgb[1],
-                            inst.emissive_rgb[2],
+                            eff_emissive[0],
+                            eff_emissive[1],
+                            eff_emissive[2],
                             inst.accent_mix,
                         ],
+                    };
+                    let batch_key = GeoBatchKey {
+                        mesh_id: inst.mesh_id,
+                        tex_key,
+                        double_sided: inst.double_sided,
+                        wireframe: inst.wireframe,
+                        cast_shadows: inst.cast_shadows,
                     };
                     let is_transparent =
                         inst.base_color[3] < 0.999 || mesh_has_alpha || tex_has_alpha;
                     if !is_transparent {
-                        opaque_items.push((inst.mesh_id, eff_tex_id, gpu_inst));
+                        opaque_items.push((batch_key, gpu_inst));
                     } else {
                         let dx = inst.anchor_ecef[0] - cam.eye_ecef[0];
                         let dy = inst.anchor_ecef[1] - cam.eye_ecef[1];
                         let dz = inst.anchor_ecef[2] - cam.eye_ecef[2];
                         let dist_sq = dx * dx + dy * dy + dz * dz;
-                        transparent_items.push((dist_sq, inst.mesh_id, eff_tex_id, gpu_inst));
+                        transparent_items.push((dist_sq, batch_key, gpu_inst));
                     }
                 }
 
-                opaque_items.sort_by_key(|(mesh_id, tex_id, _)| (*mesh_id, *tex_id));
+                opaque_items.sort_by_key(|(key, _)| *key);
                 // Sort transparent instances back-to-front (largest distance from camera eye first).
                 transparent_items.sort_by(|a, b| b.0.total_cmp(&a.0));
                 staged_geo_instances.reserve(opaque_items.len() + transparent_items.len());
 
-                let push_batches =
-                    |items: Vec<(u64, Option<u64>, GpuGeoInstance)>,
-                     staged: &mut Vec<GpuGeoInstance>,
-                     batches: &mut Vec<(u64, Option<u64>, std::ops::Range<u32>)>| {
-                        for (mesh_id, tex_id, gpu_inst) in items {
-                            let idx = staged.len() as u32;
-                            staged.push(gpu_inst);
-                            if let Some((last_id, last_tex, range)) = batches.last_mut() {
-                                if *last_id == mesh_id && *last_tex == tex_id && range.end == idx {
-                                    range.end = idx + 1;
-                                    continue;
-                                }
+                let push_batches = |items: Vec<(GeoBatchKey, GpuGeoInstance)>,
+                                    staged: &mut Vec<GpuGeoInstance>,
+                                    batches: &mut Vec<(GeoBatchKey, std::ops::Range<u32>)>| {
+                    for (key, gpu_inst) in items {
+                        let idx = staged.len() as u32;
+                        staged.push(gpu_inst);
+                        if let Some((last_key, range)) = batches.last_mut() {
+                            if *last_key == key && range.end == idx {
+                                range.end = idx + 1;
+                                continue;
                             }
-                            batches.push((mesh_id, tex_id, idx..(idx + 1)));
                         }
-                    };
+                        batches.push((key, idx..(idx + 1)));
+                    }
+                };
                 push_batches(
                     opaque_items,
                     &mut staged_geo_instances,
                     &mut geo_opaque_batches,
                 );
-                let sorted_transparent: Vec<(u64, Option<u64>, GpuGeoInstance)> = transparent_items
+                let sorted_transparent: Vec<(GeoBatchKey, GpuGeoInstance)> = transparent_items
                     .into_iter()
-                    .map(|(_, mid, tid, gi)| (mid, tid, gi))
+                    .map(|(_, key, gi)| (key, gi))
                     .collect();
                 push_batches(
                     sorted_transparent,
@@ -8196,13 +8707,15 @@ impl Wgpu3DRenderer {
                 );
             }
 
-            // Evict deleted/unreferenced geo meshes, geo textures, dynamic meshes, and fallback scenes
-            // after a 32-frame grace window (prevents VRAM leaks while allowing multi-viewport sharing).
+            // Evict deleted/unreferenced geo meshes, geo textures, material bind groups, dynamic
+            // meshes, and fallback scenes after a 32-frame grace window.
             const GEO_CACHE_EVICT_FRAMES: u64 = 32;
             self.geo_meshes
                 .retain(|_, m| frame_idx.saturating_sub(m.last_used_seq) <= GEO_CACHE_EVICT_FRAMES);
             self.geo_textures
                 .retain(|_, t| frame_idx.saturating_sub(t.last_used_seq) <= GEO_CACHE_EVICT_FRAMES);
+            self.geo_material_bgs
+                .retain(|_, (seq, _)| frame_idx.saturating_sub(*seq) <= GEO_CACHE_EVICT_FRAMES);
             self.dynamic_meshes
                 .retain(|_, m| frame_idx.saturating_sub(m.last_used_seq) <= GEO_CACHE_EVICT_FRAMES);
             self.cached_fallback_frames
@@ -8514,6 +9027,18 @@ impl Wgpu3DRenderer {
                 }
             })
             .collect();
+        let shadow_topology_batches: Vec<(wgpu::Buffer, u32, std::ops::Range<u32>)> =
+            shadow_terrain_batches
+                .into_iter()
+                .filter_map(|((g, s), range)| {
+                    let (buf, cnt) = self.ensure_topology(g, s);
+                    if cnt > 0 && !range.is_empty() {
+                        Some((buf, cnt, range))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
         let depth_view = self.ensure_depth_view(target_width.max(1), target_height.max(1));
 
         let clear_op = if !clear_color_target {
@@ -8546,7 +9071,8 @@ impl Wgpu3DRenderer {
 
         // Opt-in directional shadow map pass for 2.5D mountains & opaque 3D objects (0.00 ms when off).
         let mut wrote_shadow_ts = false;
-        if shadows_active && (draw_count > 0 || !geo_opaque_batches.is_empty()) {
+        let has_geo_shadow_casters = geo_opaque_batches.iter().any(|(k, _)| k.cast_shadows);
+        if shadows_active && (draw_count > 0 || has_geo_shadow_casters) {
             if let Some((_, _, ref shadow_view)) = self.shadow_target {
                 let shadow_ts = ts_slot.and_then(|slot_idx| {
                     self.timestamp_profiler.as_ref().map(|p| {
@@ -8572,19 +9098,22 @@ impl Wgpu3DRenderer {
                     timestamp_writes: shadow_ts,
                     occlusion_query_set: None,
                 });
-                if !topology_batches.is_empty() {
+                if !shadow_topology_batches.is_empty() {
                     spass.set_pipeline(&self.terrain_shadow_pipeline);
                     spass.set_bind_group(0, &self.terrain_bind_group, &[]);
-                    for (idx_buf, idx_count, range) in &topology_batches {
+                    for (idx_buf, idx_count, range) in &shadow_topology_batches {
                         spass.set_index_buffer(idx_buf.slice(..), wgpu::IndexFormat::Uint32);
                         spass.draw_indexed(0..*idx_count, 0, range.clone());
                     }
                 }
-                if !geo_opaque_batches.is_empty() {
+                if has_geo_shadow_casters {
                     spass.set_pipeline(&self.geo_shadow_pipeline);
                     spass.set_bind_group(0, &self.geo_object_bind_group, &[]);
-                    for (mesh_id, _, range) in &geo_opaque_batches {
-                        let Some(gpu_mesh) = self.geo_meshes.get(mesh_id) else {
+                    for (key, range) in &geo_opaque_batches {
+                        if !key.cast_shadows {
+                            continue;
+                        }
+                        let Some(gpu_mesh) = self.geo_meshes.get(&key.mesh_id) else {
                             continue;
                         };
                         spass.set_vertex_buffer(0, gpu_mesh.vbuf.slice(..));
@@ -8713,18 +9242,18 @@ impl Wgpu3DRenderer {
             }
 
             if !geo_opaque_batches.is_empty() {
-                pass.set_pipeline(&self.geo_object_pipeline);
                 pass.set_bind_group(0, &self.geo_object_bind_group, &[]);
                 pass.set_bind_group(1, &self.shadow_ocean_bind_group, &[]);
-                for (mesh_id, tex_id_opt, range) in &geo_opaque_batches {
-                    let Some(gpu_mesh) = self.geo_meshes.get(mesh_id) else {
+                for (key, range) in &geo_opaque_batches {
+                    let Some(gpu_mesh) = self.geo_meshes.get(&key.mesh_id) else {
                         continue;
                     };
-                    let tex_bg = tex_id_opt
-                        .and_then(|tid| self.geo_textures.get(&tid))
-                        .map(|t| &t.bind_group)
-                        .unwrap_or(&self.geo_default_tex_bg);
-                    pass.set_bind_group(2, tex_bg, &[]);
+                    pass.set_pipeline(self.select_geo_pipeline(
+                        false,
+                        key.double_sided,
+                        key.wireframe,
+                    ));
+                    pass.set_bind_group(2, self.geo_material_bg(&key.tex_key), &[]);
                     pass.set_vertex_buffer(0, gpu_mesh.vbuf.slice(..));
                     pass.set_index_buffer(gpu_mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gpu_mesh.index_count, 0, range.clone());
@@ -8766,18 +9295,18 @@ impl Wgpu3DRenderer {
             }
 
             if !geo_transparent_batches.is_empty() {
-                pass.set_pipeline(&self.geo_object_transparent_pipeline);
                 pass.set_bind_group(0, &self.geo_object_bind_group, &[]);
                 pass.set_bind_group(1, &self.shadow_ocean_bind_group, &[]);
-                for (mesh_id, tex_id_opt, range) in &geo_transparent_batches {
-                    let Some(gpu_mesh) = self.geo_meshes.get(mesh_id) else {
+                for (key, range) in &geo_transparent_batches {
+                    let Some(gpu_mesh) = self.geo_meshes.get(&key.mesh_id) else {
                         continue;
                     };
-                    let tex_bg = tex_id_opt
-                        .and_then(|tid| self.geo_textures.get(&tid))
-                        .map(|t| &t.bind_group)
-                        .unwrap_or(&self.geo_default_tex_bg);
-                    pass.set_bind_group(2, tex_bg, &[]);
+                    pass.set_pipeline(self.select_geo_pipeline(
+                        true,
+                        key.double_sided,
+                        key.wireframe,
+                    ));
+                    pass.set_bind_group(2, self.geo_material_bg(&key.tex_key), &[]);
                     pass.set_vertex_buffer(0, gpu_mesh.vbuf.slice(..));
                     pass.set_index_buffer(gpu_mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gpu_mesh.index_count, 0, range.clone());
@@ -9075,39 +9604,309 @@ impl Wgpu3DRenderer {
     }
 }
 
-/// Converts a regular [`Scene3D`] (primitives/custom meshes) into a [`RetainedTerrainFrame`]
-/// so standard 3D scenes also accelerate seamlessly through [`Wgpu3DRenderer`].
+/// Builds the column-major 3x3 linear matrix `R_yzx(rotation) * diag(scale)` matching
+/// [`crate::math3d::Mat4::from_trs`] (`YZX` Euler order).
+pub(crate) fn transform3d_model_cols(rotation: [f32; 3], scale: [f32; 3]) -> [[f32; 3]; 3] {
+    let mat = crate::math3d::Mat4::from_trs(
+        crate::math3d::Vec3::new(0.0, 0.0, 0.0),
+        crate::math3d::Vec3::new(rotation[0], rotation[1], rotation[2]),
+        crate::math3d::Vec3::new(scale[0], scale[1], scale[2]),
+    );
+    [
+        [mat.m[0], mat.m[1], mat.m[2]],
+        [mat.m[4], mat.m[5], mat.m[6]],
+        [mat.m[8], mat.m[9], mat.m[10]],
+    ]
+}
+
+fn hash_mesh_geometry(geom: &Geometry3D, uv_tf: crate::texture3d::UvTransform) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_f = |m: &mut dyn FnMut(u64), f: f32| m(if f == 0.0 { 0 } else { f.to_bits() as u64 });
+    mix_f(&mut mix, uv_tf.scale[0]);
+    mix_f(&mut mix, uv_tf.scale[1]);
+    mix_f(&mut mix, uv_tf.offset[0]);
+    mix_f(&mut mix, uv_tf.offset[1]);
+    match geom {
+        Geometry3D::Box {
+            width,
+            height,
+            depth,
+        } => {
+            mix(1);
+            mix_f(&mut mix, *width);
+            mix_f(&mut mix, *height);
+            mix_f(&mut mix, *depth);
+        }
+        Geometry3D::Sphere {
+            radius,
+            width_segments,
+            height_segments,
+        } => {
+            mix(2);
+            mix_f(&mut mix, *radius);
+            mix(*width_segments as u64);
+            mix(*height_segments as u64);
+        }
+        Geometry3D::Plane { width, height } => {
+            mix(3);
+            mix_f(&mut mix, *width);
+            mix_f(&mut mix, *height);
+        }
+        Geometry3D::Cylinder {
+            radius_top,
+            radius_bottom,
+            height,
+            radial_segments,
+        } => {
+            mix(4);
+            mix_f(&mut mix, *radius_top);
+            mix_f(&mut mix, *radius_bottom);
+            mix_f(&mut mix, *height);
+            mix(*radial_segments as u64);
+        }
+        Geometry3D::Custom { vertices, indices }
+        | Geometry3D::CustomTextured { vertices, indices } => {
+            mix(5);
+            mix(vertices.len() as u64);
+            mix(indices.len() as u64);
+            for &v in vertices.iter().take(16) {
+                mix_f(&mut mix, v);
+            }
+            for &v in vertices.iter().rev().take(8) {
+                mix_f(&mut mix, v);
+            }
+            for &i in indices.iter().take(16) {
+                mix(i as u64);
+            }
+        }
+    }
+    h.max(1)
+}
+
+fn scene_texture_to_retained(
+    scene: &Scene3D,
+    tex_id: crate::texture3d::TextureId,
+) -> Option<Arc<RetainedTileTexture>> {
+    let store = scene.textures_deref()?;
+    let tex = store.get(tex_id)?;
+    let w = tex.data.desc.width;
+    let h = tex.data.desc.height;
+    if w == 0 || h == 0 || tex.data.pixels.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let store_gen = store.generation().max(1);
+    let unique_id = 0xE000_0000_0000_0000u64 | (tex_id.0 as u64);
+    Some(Arc::new(RetainedTileTexture {
+        id: unique_id,
+        revision: store_gen,
+        width: w,
+        height: h,
+        rgba8: Arc::new(tex.data.pixels.to_vec()),
+    }))
+}
+
+/// Converts a regular declarative [`Scene3D`] (primitives/custom meshes with PBR `Material3D`
+/// and full `Transform3D` TRS rotations) into a [`RetainedTerrainFrame`] rendered through the
+/// PBR instanced `GEO_OBJECT_WGSL` pipeline in [`Wgpu3DRenderer`].
 pub fn fallback_frame_from_scene3d(
     scene: &Scene3D,
     viewport_w: f32,
     viewport_h: f32,
 ) -> RetainedTerrainFrame {
     let camera = retained_camera_from_scene3d(scene, viewport_w, viewport_h);
-    let mut dynamic_meshes = Vec::new();
-    for (idx, mesh) in scene.meshes.iter().enumerate() {
-        if let Some((verts, inds, color, unlit)) = mesh3d_to_rte(mesh) {
-            dynamic_meshes.push(RetainedDynamicMesh {
-                id: idx as u64 + 1,
-                revision: 1,
-                anchor_ecef: [
-                    mesh.transform.position[0] as f64,
-                    mesh.transform.position[1] as f64,
-                    mesh.transform.position[2] as f64,
-                ],
-                vertices: Arc::new(verts),
-                indices: Arc::new(inds),
-                color,
-                unlit,
-            });
+    let scene_fp = scene.cache_fingerprint().max(1);
+    let mut geo_mesh_assets: Vec<Arc<RetainedMeshAsset>> = Vec::with_capacity(scene.meshes.len());
+    let mut geo_instances: Vec<RetainedGeoInstance> = Vec::with_capacity(scene.meshes.len());
+    let mut next_asset_slot: u64 = 1;
+
+    for mesh in &scene.meshes {
+        let anchor_ecef = [
+            mesh.transform.position[0] as f64,
+            mesh.transform.position[1] as f64,
+            mesh.transform.position[2] as f64,
+        ];
+        let model_cols = transform3d_model_cols(mesh.transform.rotation, mesh.transform.scale);
+
+        if let Material3D::TexturedBatch(tb) = &mesh.material {
+            let Some((base_verts, base_inds)) =
+                mesh3d_geometry_to_rte(&mesh.geometry, crate::texture3d::UvTransform::IDENTITY)
+            else {
+                continue;
+            };
+            let verts_arc = Arc::new(base_verts);
+            for draw in &tb.draws {
+                let start = draw.index_start as usize;
+                let end = start.saturating_add(draw.index_count as usize).min(base_inds.len());
+                if start >= end {
+                    continue;
+                }
+                let asset_id = 0xD000_0000_0000_0000u64 | next_asset_slot;
+                next_asset_slot += 1;
+                let slice_inds: Vec<u32> = base_inds[start..end].to_vec();
+                let mut draw_verts = (*verts_arc).clone();
+                if draw.material.uv_transform != crate::texture3d::UvTransform::IDENTITY {
+                    for v in &mut draw_verts {
+                        let (u, vv) = draw.material.uv_transform.apply((v.pos_u[3], v.norm_v[3]));
+                        v.pos_u[3] = u;
+                        v.norm_v[3] = vv;
+                    }
+                }
+                let rev = hash_mesh_geometry(&mesh.geometry, draw.material.uv_transform)
+                    ^ ((start as u64) << 17)
+                    ^ (end as u64);
+                geo_mesh_assets.push(Arc::new(RetainedMeshAsset {
+                    id: asset_id,
+                    revision: rev.max(1),
+                    vertices: Arc::new(draw_verts),
+                    indices: Arc::new(slice_inds),
+                    vertex_colors: None,
+                    albedo_texture: None,
+                }));
+                let tm = &draw.material;
+                geo_instances.push(RetainedGeoInstance {
+                    mesh_id: asset_id,
+                    anchor_ecef,
+                    model_cols,
+                    base_color: [
+                        tm.tint.r(),
+                        tm.tint.g(),
+                        tm.tint.b(),
+                        tm.tint.a() * tm.opacity,
+                    ],
+                    emissive_rgb: [0.0; 3],
+                    roughness: 0.55,
+                    metalness: 0.0,
+                    unlit: !tm.lit,
+                    accent_mix: 0.0,
+                    albedo_texture: scene_texture_to_retained(scene, tm.texture),
+                    ..Default::default()
+                });
+            }
+            continue;
         }
+
+        let uv_tf = match &mesh.material {
+            Material3D::Textured(tm) => tm.uv_transform,
+            _ => crate::texture3d::UvTransform::IDENTITY,
+        };
+        let Some((verts, inds)) = mesh3d_geometry_to_rte(&mesh.geometry, uv_tf) else {
+            continue;
+        };
+        let asset_id = 0xD000_0000_0000_0000u64 | next_asset_slot;
+        next_asset_slot += 1;
+        let rev = hash_mesh_geometry(&mesh.geometry, uv_tf);
+        geo_mesh_assets.push(Arc::new(RetainedMeshAsset {
+            id: asset_id,
+            revision: rev,
+            vertices: Arc::new(verts),
+            indices: Arc::new(inds),
+            vertex_colors: None,
+            albedo_texture: None,
+        }));
+
+        let (base_color, roughness, metalness, emissive_rgb, clearcoat, unlit, albedo_texture) =
+            match &mesh.material {
+                Material3D::Standard {
+                    color,
+                    roughness,
+                    metalness,
+                    emissive,
+                } => (
+                    [color.r(), color.g(), color.b(), color.a()],
+                    *roughness,
+                    *metalness,
+                    emissive
+                        .map(|e| [e.r(), e.g(), e.b()])
+                        .unwrap_or([0.0, 0.0, 0.0]),
+                    0.0,
+                    false,
+                    None,
+                ),
+                Material3D::Physical {
+                    color,
+                    roughness,
+                    metalness,
+                    clearcoat,
+                    transmission,
+                } => (
+                    [
+                        color.r(),
+                        color.g(),
+                        color.b(),
+                        color.a() * (1.0 - transmission.clamp(0.0, 0.95)),
+                    ],
+                    *roughness,
+                    *metalness,
+                    [0.0, 0.0, 0.0],
+                    clearcoat.clamp(0.0, 1.0),
+                    false,
+                    None,
+                ),
+                Material3D::Basic { color } => (
+                    [color.r(), color.g(), color.b(), color.a()],
+                    0.5,
+                    0.0,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    true,
+                    None,
+                ),
+                Material3D::Textured(tm) => (
+                    [
+                        tm.tint.r(),
+                        tm.tint.g(),
+                        tm.tint.b(),
+                        tm.tint.a() * tm.opacity,
+                    ],
+                    0.55,
+                    0.0,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    !tm.lit,
+                    scene_texture_to_retained(scene, tm.texture),
+                ),
+                Material3D::TexturedBatch(_) => unreachable!(),
+                Material3D::Shader { .. } => (
+                    [0.8, 0.8, 0.8, 1.0],
+                    0.45,
+                    0.1,
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                    false,
+                    None,
+                ),
+            };
+
+        geo_instances.push(RetainedGeoInstance {
+            mesh_id: asset_id,
+            anchor_ecef,
+            model_cols,
+            base_color,
+            emissive_rgb,
+            roughness,
+            metalness,
+            unlit,
+            accent_mix: 0.0,
+            albedo_texture,
+            clearcoat,
+            ..Default::default()
+        });
     }
+
     RetainedTerrainFrame {
         camera,
-        geometry_revision: 1,
+        geometry_revision: scene_fp,
+        geo_revision: scene_fp,
         meshes: Vec::new(),
         instances: Vec::new(),
         textures: Vec::new(),
-        dynamic_meshes,
+        dynamic_meshes: Vec::new(),
+        geo_mesh_assets: Arc::new(geo_mesh_assets),
+        geo_instances: Arc::new(geo_instances),
         ..Default::default()
     }
 }
@@ -9118,7 +9917,7 @@ fn retained_camera_from_scene3d(
     height: f32,
 ) -> RetainedCameraUniforms {
     let aspect = (width.max(1.0) / height.max(1.0)).max(0.01);
-    let (eye, target, proj) = match scene.camera {
+    let (eye, target, proj, near_clip, far_clip) = match scene.camera {
         Camera3D::Perspective {
             fov_horizontal_deg,
             near,
@@ -9129,11 +9928,9 @@ fn retained_camera_from_scene3d(
             let hfov_rad = fov_horizontal_deg.to_radians().max(0.05);
             let half_w = (hfov_rad * 0.5).tan();
             let vfov_rad = 2.0 * (half_w / aspect).atan();
-            (
-                position,
-                target,
-                perspective_rh_zo(vfov_rad, aspect, near.max(0.01), far.max(near + 1.0)),
-            )
+            let n = near.max(0.01);
+            let f = far.max(n + 1.0);
+            (position, target, perspective_rh_zo(vfov_rad, aspect, n, f), n, f)
         }
         Camera3D::Orthographic {
             left,
@@ -9148,6 +9945,8 @@ fn retained_camera_from_scene3d(
             position,
             target,
             ortho_rh_zo(left, right, bottom, top, near, far),
+            near,
+            far,
         ),
     };
 
@@ -9158,9 +9957,12 @@ fn retained_camera_from_scene3d(
     let mut sun_dir = [0.577_350_26f32, 0.577_350_26, 0.577_350_26];
     let mut sun_color = [1.0f32, 0.98, 0.95];
     let mut ambient_color = [0.22f32, 0.24, 0.28];
+    let mut has_directional = false;
+    let mut has_explicit_lights = false;
     for light in &scene.lights {
         match light {
             Light3D::Ambient { color, intensity } => {
+                has_explicit_lights = true;
                 ambient_color = [
                     color.r() * intensity,
                     color.g() * intensity,
@@ -9173,6 +9975,8 @@ fn retained_camera_from_scene3d(
                 intensity,
                 ..
             } => {
+                has_explicit_lights = true;
+                has_directional = true;
                 let len = (position[0] * position[0]
                     + position[1] * position[1]
                     + position[2] * position[2])
@@ -9185,7 +9989,31 @@ fn retained_camera_from_scene3d(
                     color.b() * intensity,
                 ];
             }
-            Light3D::Point { .. } => {}
+            Light3D::Point {
+                position,
+                color,
+                intensity,
+                distance,
+            } => {
+                has_explicit_lights = true;
+                if !has_directional {
+                    let dx = position[0] - target[0];
+                    let dy = position[1] - target[1];
+                    let dz = position[2] - target[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                    let atten = if *distance > 0.0 {
+                        (1.0 - (dist / *distance).min(1.0)).powi(2)
+                    } else {
+                        1.0
+                    };
+                    sun_dir = [dx / dist, dy / dist, dz / dist];
+                    sun_color = [
+                        color.r() * intensity * atten,
+                        color.g() * intensity * atten,
+                        color.b() * intensity * atten,
+                    ];
+                }
+            }
         }
     }
 
@@ -9197,9 +10025,10 @@ fn retained_camera_from_scene3d(
         sun_dir,
         sun_color,
         ambient_color,
+        day_night_strength: if has_explicit_lights { 1.0 } else { 0.0 },
         background: scene.background(),
-        near: 0.1,
-        far: 100_000_000.0,
+        near: near_clip,
+        far: far_clip,
         ..Default::default()
     }
 }
@@ -9277,57 +10106,37 @@ fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     out
 }
 
-fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4], bool)> {
-    let (color, unlit) = match &mesh.material {
-        Material3D::Standard { color, .. } | Material3D::Physical { color, .. } => {
-            ([color.r(), color.g(), color.b(), color.a()], false)
-        }
-        Material3D::Basic { color } => ([color.r(), color.g(), color.b(), color.a()], true),
-        Material3D::Textured(tm) => (
-            [
-                tm.tint.r(),
-                tm.tint.g(),
-                tm.tint.b(),
-                tm.tint.a() * tm.opacity,
-            ],
-            !tm.lit,
-        ),
-        Material3D::TexturedBatch(tb) => {
-            let tint = tb
-                .draws
-                .first()
-                .map(|d| d.material.tint)
-                .unwrap_or(strata_style::Color::WHITE);
-            ([tint.r(), tint.g(), tint.b(), tint.a()], false)
-        }
-        Material3D::Shader { .. } => ([0.8, 0.8, 0.8, 1.0], false),
+fn mesh3d_geometry_to_rte(
+    geometry: &Geometry3D,
+    uv_tf: crate::texture3d::UvTransform,
+) -> Option<(Vec<RteTileVertex>, Vec<u32>)> {
+    let map_uv = |u: f32, v: f32| -> [f32; 2] {
+        let (mu, mv) = uv_tf.apply((u, v));
+        [mu, mv]
     };
 
-    let scale = mesh.transform.scale;
-    let map_pos = |x: f32, y: f32, z: f32| [x * scale[0], y * scale[1], z * scale[2]];
-
-    match &mesh.geometry {
+    match geometry {
         Geometry3D::Custom { vertices, indices } => {
             let mut out_v = Vec::with_capacity(vertices.len() / 6);
             for chunk in vertices.chunks_exact(6) {
                 out_v.push(RteTileVertex::new(
-                    map_pos(chunk[0], chunk[1], chunk[2]),
+                    [chunk[0], chunk[1], chunk[2]],
                     [chunk[3], chunk[4], chunk[5]],
-                    [0.0, 0.0],
+                    map_uv(0.0, 0.0),
                 ));
             }
-            Some((out_v, indices.clone(), color, unlit))
+            Some((out_v, indices.clone()))
         }
         Geometry3D::CustomTextured { vertices, indices } => {
             let mut out_v = Vec::with_capacity(vertices.len() / 8);
             for chunk in vertices.chunks_exact(8) {
                 out_v.push(RteTileVertex::new(
-                    map_pos(chunk[0], chunk[1], chunk[2]),
+                    [chunk[0], chunk[1], chunk[2]],
                     [chunk[3], chunk[4], chunk[5]],
-                    [chunk[6], chunk[7]],
+                    map_uv(chunk[6], chunk[7]),
                 ));
             }
-            Some((out_v, indices.clone(), color, unlit))
+            Some((out_v, indices.clone()))
         }
         Geometry3D::Box {
             width,
@@ -9359,40 +10168,24 @@ fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4
             let mut inds = Vec::with_capacity(36);
             for (f_idx, (c, n)) in faces.into_iter().enumerate() {
                 let b = (f_idx * 4) as u32;
-                verts.push(RteTileVertex::new(
-                    map_pos(corners[c[0]][0], corners[c[0]][1], corners[c[0]][2]),
-                    n,
-                    [0.0, 0.0],
-                ));
-                verts.push(RteTileVertex::new(
-                    map_pos(corners[c[1]][0], corners[c[1]][1], corners[c[1]][2]),
-                    n,
-                    [1.0, 0.0],
-                ));
-                verts.push(RteTileVertex::new(
-                    map_pos(corners[c[2]][0], corners[c[2]][1], corners[c[2]][2]),
-                    n,
-                    [1.0, 1.0],
-                ));
-                verts.push(RteTileVertex::new(
-                    map_pos(corners[c[3]][0], corners[c[3]][1], corners[c[3]][2]),
-                    n,
-                    [0.0, 1.0],
-                ));
+                verts.push(RteTileVertex::new(corners[c[0]], n, map_uv(0.0, 0.0)));
+                verts.push(RteTileVertex::new(corners[c[1]], n, map_uv(1.0, 0.0)));
+                verts.push(RteTileVertex::new(corners[c[2]], n, map_uv(1.0, 1.0)));
+                verts.push(RteTileVertex::new(corners[c[3]], n, map_uv(0.0, 1.0)));
                 inds.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
             }
-            Some((verts, inds, color, unlit))
+            Some((verts, inds))
         }
         Geometry3D::Plane { width, height } => {
             let hw = width * 0.5;
             let hh = height * 0.5;
             let verts = vec![
-                RteTileVertex::new(map_pos(-hw, 0.0, -hh), [0.0, 1.0, 0.0], [0.0, 0.0]),
-                RteTileVertex::new(map_pos(hw, 0.0, -hh), [0.0, 1.0, 0.0], [1.0, 0.0]),
-                RteTileVertex::new(map_pos(hw, 0.0, hh), [0.0, 1.0, 0.0], [1.0, 1.0]),
-                RteTileVertex::new(map_pos(-hw, 0.0, hh), [0.0, 1.0, 0.0], [0.0, 1.0]),
+                RteTileVertex::new([-hw, 0.0, -hh], [0.0, 1.0, 0.0], map_uv(0.0, 0.0)),
+                RteTileVertex::new([hw, 0.0, -hh], [0.0, 1.0, 0.0], map_uv(1.0, 0.0)),
+                RteTileVertex::new([hw, 0.0, hh], [0.0, 1.0, 0.0], map_uv(1.0, 1.0)),
+                RteTileVertex::new([-hw, 0.0, hh], [0.0, 1.0, 0.0], map_uv(0.0, 1.0)),
             ];
-            Some((verts, vec![0, 1, 2, 0, 2, 3], color, unlit))
+            Some((verts, vec![0, 1, 2, 0, 2, 3]))
         }
         Geometry3D::Sphere {
             radius,
@@ -9413,9 +10206,9 @@ fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4
                     let ny = phi.cos();
                     let nz = phi.sin() * theta.sin();
                     verts.push(RteTileVertex::new(
-                        map_pos(nx * radius, ny * radius, nz * radius),
+                        [nx * radius, ny * radius, nz * radius],
                         [nx, ny, nz],
-                        [u, v],
+                        map_uv(u, v),
                     ));
                 }
             }
@@ -9428,7 +10221,7 @@ fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4
                     inds.extend_from_slice(&[a, c, d, a, d, b]);
                 }
             }
-            Some((verts, inds, color, unlit))
+            Some((verts, inds))
         }
         Geometry3D::Cylinder {
             radius_top,
@@ -9445,14 +10238,14 @@ fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4
                 let a = u * std::f32::consts::TAU;
                 let (sa, ca) = a.sin_cos();
                 verts.push(RteTileVertex::new(
-                    map_pos(ca * radius_top, hh, sa * radius_top),
+                    [ca * radius_top, hh, sa * radius_top],
                     [ca, 0.0, sa],
-                    [u, 0.0],
+                    map_uv(u, 0.0),
                 ));
                 verts.push(RteTileVertex::new(
-                    map_pos(ca * radius_bottom, -hh, sa * radius_bottom),
+                    [ca * radius_bottom, -hh, sa * radius_bottom],
                     [ca, 0.0, sa],
-                    [u, 1.0],
+                    map_uv(u, 1.0),
                 ));
             }
             for i in 0..segs {
@@ -9462,7 +10255,7 @@ fn mesh3d_to_rte(mesh: &Mesh3D) -> Option<(Vec<RteTileVertex>, Vec<u32>, [f32; 4
                 let b1 = t0 + 3;
                 inds.extend_from_slice(&[t0, b0, b1, t0, b1, t1]);
             }
-            Some((verts, inds, color, unlit))
+            Some((verts, inds))
         }
     }
 }
@@ -9493,6 +10286,7 @@ mod slab_tests {
                 len,
                 grid_res: 16,
                 has_skirts: true,
+                bounding_radius: 100.0,
                 last_used_frame: frame,
             },
         );
@@ -9610,6 +10404,99 @@ mod slab_tests {
         // Requesting another 1_000_000 vertices on the same frame exceeds max_v:
         // must return Exhausted cleanly instead of overflowing the storage binding limit.
         assert_eq!(idx.plan_alloc(1_000_000, 10), SlabAllocPlan::Exhausted);
+    }
+
+    #[test]
+    fn shadow_frustum_culls_distant_and_giant_coarse_tiles_at_low_altitude() {
+        let mut cam = RetainedCameraUniforms::default();
+        // Low-altitude planetary camera (alt ~ 100 m above WGS84 equator -> shadow_radius_m = 380 m).
+        cam.eye_ecef = [6_378_237.0, 0.0, 0.0];
+        cam.sun_dir = [0.6, 0.6, 0.529_150_26];
+        cam.local_25d_blend = 1.0;
+        cam.terrain_25d_shadows = 1.0;
+        cam.shadow_map_size = 2048;
+
+        let frustum = compute_shadow_light_vp_rte(&cam, cam.shadow_map_size);
+        assert!(frustum.active);
+        assert!(
+            (frustum.shadow_radius_m - 380.0).abs() < 1.0,
+            "expected 380m low-alt shadow radius, got {}",
+            frustum.shadow_radius_m
+        );
+
+        // 1. Fine terrain tile directly under camera (r = 500 m) MUST pass shadow culling.
+        assert!(
+            frustum.tile_intersects_shadow_frustum([6_378_137.0, 50.0, 0.0], 500.0),
+            "nearby fine terrain tile must remain in shadow pass"
+        );
+
+        // 2. Distant fine tile 25 km away MUST be culled.
+        assert!(
+            !frustum.tile_intersects_shadow_frustum([6_378_137.0, 25_000.0, 0.0], 500.0),
+            "distant fine tile outside shadow_radius_m must be culled"
+        );
+
+        // 3. Giant coarse horizon / back-of-globe tiles (r = 100 km and 6,378 km) MUST be culled
+        //    even when their bounding spheres overlap the camera (preventing ±5,000..±25,000 NDC stalls).
+        assert!(
+            !frustum.tile_intersects_shadow_frustum([6_378_137.0, 0.0, 0.0], 100_000.0),
+            "100 km coarse tile must be culled from 380 m shadow frustum"
+        );
+        assert!(
+            !frustum.tile_intersects_shadow_frustum([0.0, 0.0, 0.0], 6_378_137.0),
+            "globe-spanning root tile must be culled from 380 m shadow frustum"
+        );
+        // 4. Antipodal tile on far side of globe MUST be culled.
+        assert!(
+            !frustum.tile_intersects_shadow_frustum([-6_378_137.0, 0.0, 0.0], 500.0),
+            "antipodal tile must be culled"
+        );
+    }
+
+    #[test]
+    fn rotated_torus_ocean_noise_period_is_full_65536m_without_short_repeat() {
+        // Mirror the exact WGSL `hash_rot_torus` lattice-wrapping algebra to verify:
+        // 1. Shifting by the full 65,536 m wrap boundary is bit-exact invariant (zero seams).
+        // 2. Shifting by the old shrunk periods (65536/5, 65536/13, 65536/17 or 32768/c) does NOT repeat.
+        let wrap_u = |ix: i32, iy: i32, rx: i32, ry: i32, period_q: i32| -> (i32, i32) {
+            let c_sq = rx * rx + ry * ry;
+            let period_u = period_q * c_sq;
+            let ux = rx * ix + ry * iy;
+            let uy = -ry * ix + rx * iy;
+            (ux.rem_euclid(period_u), uy.rem_euclid(period_u))
+        };
+
+        for (inv_denom, rx, ry) in [(512, 3, 4), (512, 8, 15), (256, 5, 12), (16, 8, 15)] {
+            let period_q = 65_536 / inv_denom;
+            let base = wrap_u(7, 13, rx, ry, period_q);
+            // Full 65,536 m shift along +X maps `i -> i + (rx * period_q, ry * period_q)`:
+            assert_eq!(
+                wrap_u(7 + rx * period_q, 13 + ry * period_q, rx, ry, period_q),
+                base,
+                "65,536 m +X wrap must be exact for rot=({rx},{ry})"
+            );
+            // Full 65,536 m shift along +Y maps `i -> i + (-ry * period_q, rx * period_q)`:
+            assert_eq!(
+                wrap_u(7 - ry * period_q, 13 + rx * period_q, rx, ry, period_q),
+                base,
+                "65,536 m +Y wrap must be exact for rot=({rx},{ry})"
+            );
+            // Old shrunk repeat period (`i -> i + (period_q, 0)`): must NOT collide!
+            assert_ne!(
+                wrap_u(7 + period_q, 13, rx, ry, period_q),
+                base,
+                "old shrunk 1/|rot| period must not repeat for rot=({rx},{ry})"
+            );
+            // Half-world (32,768 m) shift along +X: must NOT collide!
+            if period_q >= 2 {
+                let half_q = period_q / 2;
+                assert_ne!(
+                    wrap_u(7 + rx * half_q, 13 + ry * half_q, rx, ry, period_q),
+                    base,
+                    "32,768 m half-period must not repeat for rot=({rx},{ry})"
+                );
+            }
+        }
     }
 }
 

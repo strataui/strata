@@ -1291,3 +1291,90 @@ fn test_strata_dom_current_cursor_override_takes_precedence_in_resolved_cursor_a
     strata_dom::reset_component_hooks();
     strata_dom::clear_cursor_override();
 }
+
+#[test]
+fn test_wheel_event_honors_active_pointer_capture_over_sibling_panel() {
+    let canvas_wheels: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+    let sidebar_wheels: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let cw = Rc::clone(&canvas_wheels);
+    let sw = Rc::clone(&sidebar_wheels);
+
+    let root = strata_dom::NodeBlueprint::Element {
+        tag: strata_dom::Tag::Div,
+        classes: vec!["flex".into(), "flex-row".into(), "w-[600px]".into(), "h-[400px]".into()].into(),
+        attributes: Vec::new(),
+        children: vec![
+            strata_dom::NodeBlueprint::Element {
+                tag: strata_dom::Tag::Custom("Canvas3D"),
+                classes: vec!["w-[300px]".into(), "h-[400px]".into()].into(),
+                attributes: vec![
+                    strata_dom::Attribute::event_listener(
+                        strata_dom::EventType::MouseDown,
+                        |ev: Event| {
+                            ev.set_pointer_capture(ev.pointer_id);
+                        },
+                    ),
+                    strata_dom::Attribute::event_listener(
+                        strata_dom::EventType::Wheel,
+                        move |ev: Event| {
+                            cw.borrow_mut().push(ev.delta_y);
+                        },
+                    ),
+                ],
+                children: Vec::new(),
+            },
+            strata_dom::NodeBlueprint::Element {
+                tag: strata_dom::Tag::Div,
+                classes: vec![
+                    "w-[300px]".into(),
+                    "h-[400px]".into(),
+                    "overflow-y-auto".into(),
+                ]
+                .into(),
+                attributes: vec![strata_dom::Attribute::event_listener(
+                    strata_dom::EventType::Wheel,
+                    move |ev: Event| {
+                        sw.borrow_mut().push(ev.delta_y);
+                    },
+                )],
+                children: vec![strata_dom::NodeBlueprint::Element {
+                    tag: strata_dom::Tag::Div,
+                    classes: vec!["w-full".into(), "h-[1200px]".into()].into(),
+                    attributes: Vec::new(),
+                    children: Vec::new(),
+                }],
+            },
+        ],
+    };
+
+    let mut runtime = AppRuntime::new(strata_dom::View { root }, 600.0, 400.0, 1.0);
+    runtime.tick_frame();
+
+    // 1. Press on Canvas3D (100, 100) to capture pointer, then drag over sidebar (450, 100).
+    assert!(runtime.dispatch_pointer_down(100.0, 100.0));
+    assert!(runtime.pointer_capture_target.is_some());
+    runtime.dispatch_pointer_move(450.0, 100.0);
+
+    // 2. Wheel over sidebar coordinates while Canvas3D holds pointer capture -> MUST route to Canvas3D!
+    assert!(runtime.dispatch_scroll(450.0, 100.0, 0.0, -64.0));
+    let (handled, scrolled) = runtime.dispatch_scroll_input(
+        450.0,
+        100.0,
+        0.0,
+        64.0,
+        false,
+        false,
+        std::time::Duration::from_millis(16),
+    );
+    assert!(handled);
+    assert!(!scrolled, "captured Canvas3D must not leak wheel into sibling scrollbar");
+    assert_eq!(*canvas_wheels.borrow(), vec![-64.0, 64.0]);
+    assert!(sidebar_wheels.borrow().is_empty());
+
+    // 3. Release pointer capture -> wheel over sidebar now routes normally to sidebar.
+    runtime.dispatch_pointer_up(450.0, 100.0);
+    assert!(runtime.pointer_capture_target.is_none());
+    assert!(runtime.dispatch_scroll(450.0, 100.0, 0.0, 64.0));
+    assert_eq!(*sidebar_wheels.borrow(), vec![64.0]);
+}

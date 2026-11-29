@@ -1385,3 +1385,57 @@ fn test_component_children_view_and_node_blueprint_support() {
         panic!("Expected Element");
     }
 }
+
+#[test]
+fn test_component_macro_preserves_source_spans_in_body_and_defaults() {
+    let attr_anchor_line = line!();
+
+    #[component]
+    fn SpanProbe(
+        #[prop(default = line!())] default_line: u32,
+    ) -> View {
+        let first_body_line = line!();
+        let second_body_line = line!();
+        let summary = format!("{default_line}:{first_body_line}:{second_body_line}");
+        rsx! {
+            <div data-lines={summary} />
+        }
+    }
+
+    let view = rsx! { <SpanProbe /> };
+    let recorded = match &view.root {
+        NodeBlueprint::Element { attributes, .. } => attributes
+            .iter()
+            .find_map(|attr| match attr {
+                strata_dom::Attribute::Property { key, value } if key == "data-lines" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .expect("data-lines attribute should be present"),
+        _ => panic!("Expected Element"),
+    };
+    let parts: Vec<u32> = recorded
+        .split(':')
+        .map(|s| s.parse::<u32>().expect("numeric line"))
+        .collect();
+    assert_eq!(parts.len(), 3);
+    let (default_line, first_body_line, second_body_line) = (parts[0], parts[1], parts[2]);
+
+    // If `#[component]` stringified and reparsed tokens via `parse::<TokenStream>()`,
+    // all three `line!()` calls would collapse onto the `#[component]` attribute line.
+    assert!(
+        default_line > attr_anchor_line + 2,
+        "default expr line ({default_line}) should preserve its own span past #[component] ({attr_anchor_line})"
+    );
+    assert!(
+        first_body_line > default_line,
+        "first body line ({first_body_line}) must be strictly after param default ({default_line})"
+    );
+    assert_eq!(
+        second_body_line,
+        first_body_line + 1,
+        "consecutive lines in #[component] body must retain exact per-line spans"
+    );
+}
+

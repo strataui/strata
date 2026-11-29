@@ -127,6 +127,7 @@ pub enum DrawCommand {
     DrawImage {
         bounds: Rect,
         image: strata_layout::ImageResource,
+        object_fit: strata_style::types::ObjectFit,
     },
     PushClip {
         bounds: Rect,
@@ -137,6 +138,41 @@ pub enum DrawCommand {
         matrix: strata_primitives::geom::Matrix4x4,
     },
     PopTransform,
+}
+
+/// Computes the destination rectangle for rendering an image with natural pixel
+/// dimensions `(natural_w, natural_h)` inside `container` using CSS `object-fit`.
+///
+/// For `Cover` or oversized `None`, the returned rectangle may extend beyond
+/// `container`, so renderers must clip drawing to `container`.
+#[inline]
+pub fn compute_object_fit_rect(
+    container: Rect,
+    natural_w: u32,
+    natural_h: u32,
+    fit: strata_style::types::ObjectFit,
+) -> Rect {
+    if container.width <= 0.0 || container.height <= 0.0 || natural_w == 0 || natural_h == 0 {
+        return container;
+    }
+    let nw = natural_w as f32;
+    let nh = natural_h as f32;
+    let scale = match fit {
+        strata_style::types::ObjectFit::Fill => return container,
+        strata_style::types::ObjectFit::Contain => {
+            (container.width / nw).min(container.height / nh)
+        }
+        strata_style::types::ObjectFit::Cover => (container.width / nw).max(container.height / nh),
+        strata_style::types::ObjectFit::None => 1.0,
+        strata_style::types::ObjectFit::ScaleDown => {
+            1.0_f32.min((container.width / nw).min(container.height / nh))
+        }
+    };
+    let dw = nw * scale;
+    let dh = nh * scale;
+    let dx = container.x + (container.width - dw) * 0.5;
+    let dy = container.y + (container.height - dh) * 0.5;
+    Rect::new(dx, dy, dw, dh)
 }
 
 impl DrawCommand {
@@ -669,9 +705,123 @@ impl Compositor {
         let mut list = DisplayList::new();
         let cull_rect = Self::cull_rect_for_viewport(viewport);
         Self::paint_stacking_context_inner(
-            root, &mut list, cull_rect, cull_rect, &[], true, scrollbars, 0,
+            root, &mut list, cull_rect, cull_rect, &[], true, scrollbars, 0, None,
         );
         list
+    }
+
+    /// Compiles the document stacking contexts and records exact command ranges for each
+    /// non-top-layer isolated relayout stacking context (e.g., `position: fixed` HUD overlays)
+    /// so subsequent isolated boundary updates can splice ONLY the dirty overlay's draw commands.
+    pub fn build_document_display_list_with_scrollbars_and_slots(
+        root: &LayoutNode,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<IsolatedPaintSlot>) {
+        let (list, isolated, _scroll) =
+            Self::build_document_display_list_with_scrollbars_and_all_slots(
+                root, viewport, scrollbars,
+            );
+        (list, isolated)
+    }
+
+    /// Compiles the document stacking contexts and records exact command ranges for both
+    /// isolated relayout stacking contexts (`IsolatedPaintSlot`) and eligible scroll containers
+    /// (`ScrollPaintSlot`) so isolated HUD updates and scroll ticks can splice ONLY their dirty
+    /// subtrees without recompiling clean siblings.
+    pub fn build_document_display_list_with_scrollbars_and_all_slots(
+        root: &LayoutNode,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<ScrollPaintSlot>) {
+        let mut list = DisplayList::new();
+        let mut isolated = Vec::new();
+        let mut scroll = Vec::new();
+        let mut recorder = SlotRecorder {
+            isolated: &mut isolated,
+            scroll: &mut scroll,
+        };
+        let cull_rect = Self::cull_rect_for_viewport(viewport);
+        Self::paint_stacking_context_inner(
+            root,
+            &mut list,
+            cull_rect,
+            cull_rect,
+            &[],
+            true,
+            scrollbars,
+            0,
+            Some(&mut recorder),
+        );
+        (list, isolated, scroll)
+    }
+
+    /// Re-paints a single isolated stacking context node using the exact clip/cull/depth context
+    /// captured during the last full document compile.
+    pub fn paint_isolated_slot(
+        node: &LayoutNode,
+        slot: &IsolatedPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<IsolatedPaintSlot>) {
+        let mut list = DisplayList::new();
+        let mut child_slots = Vec::new();
+        let mut child_scroll = Vec::new();
+        let mut recorder = SlotRecorder {
+            isolated: &mut child_slots,
+            scroll: &mut child_scroll,
+        };
+        Self::paint_stacking_context_inner(
+            node,
+            &mut list,
+            slot.cull,
+            slot.root_cull,
+            &slot.inherited_steps,
+            false,
+            scrollbars,
+            slot.depth,
+            Some(&mut recorder),
+        );
+        (list, child_slots)
+    }
+
+    /// Re-paints a single scrollable container slot using the exact clip/cull/depth context
+    /// captured during the last full document compile.
+    pub fn paint_scroll_slot(
+        node: &LayoutNode,
+        slot: &ScrollPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<ScrollPaintSlot>) {
+        let mut list = DisplayList::new();
+        let mut isolated = Vec::new();
+        let mut scroll = Vec::new();
+        let mut recorder = SlotRecorder {
+            isolated: &mut isolated,
+            scroll: &mut scroll,
+        };
+        if slot.is_stacking_context {
+            Self::paint_stacking_context_inner(
+                node,
+                &mut list,
+                slot.cull,
+                slot.root_cull,
+                &slot.inherited_steps,
+                false,
+                scrollbars,
+                slot.depth,
+                Some(&mut recorder),
+            );
+        } else {
+            Self::paint_node_content_inner(
+                node,
+                &mut list,
+                slot.cull,
+                slot.skip_hoisted,
+                scrollbars,
+                slot.depth,
+                Some(&mut recorder),
+            );
+        }
+        (list, isolated, scroll)
     }
 
     /// Appends all Top-Layer `<Portal>` overlays to an existing DisplayList.
@@ -915,6 +1065,7 @@ impl Compositor {
             depth == 0,
             scrollbars,
             depth,
+            None,
         );
         if depth == 0 {
             Self::paint_top_layer_portals(node, list, cull, scrollbars);
@@ -960,6 +1111,7 @@ impl Compositor {
                 false,
                 scrollbars,
                 1,
+                None,
             );
         }
     }
@@ -1171,6 +1323,59 @@ impl Compositor {
         }
     }
 
+    fn subtree_has_hoisted_descendants(root: &LayoutNode) -> bool {
+        let mut stack: Vec<(&LayoutNode, Display)> = Vec::new();
+        for child in &root.children {
+            stack.push((child, root.style.display));
+        }
+        while let Some((cur, parent_display)) = stack.pop() {
+            if cur.style.display == Display::None
+                || cur.style.content_visibility == strata_style::types::ContentVisibility::Hidden
+            {
+                continue;
+            }
+            if cur.is_top_layer
+                || cur.scene_3d.is_some()
+                || cur.style.position != Position::Static
+                || cur.establishes_stacking_context_in(Some(parent_display), false)
+                || matches!(cur.style.overflow_y, Overflow::Auto | Overflow::Scroll)
+                || matches!(cur.style.overflow_x, Overflow::Auto | Overflow::Scroll)
+            {
+                return true;
+            }
+            for child in &cur.children {
+                stack.push((child, cur.style.display));
+            }
+        }
+        false
+    }
+
+    fn subtree_has_top_layer_or_escaping_fixed(root: &LayoutNode) -> bool {
+        let root_fixed_cb = root.style.establishes_fixed_containing_block();
+        let mut stack: Vec<(&LayoutNode, bool)> = Vec::new();
+        for child in &root.children {
+            stack.push((child, root_fixed_cb));
+        }
+        while let Some((cur, has_fixed_cb)) = stack.pop() {
+            if cur.style.display == Display::None
+                || cur.style.content_visibility == strata_style::types::ContentVisibility::Hidden
+            {
+                continue;
+            }
+            if cur.is_top_layer
+                || cur.scene_3d.is_some()
+                || (cur.style.position == Position::Fixed && !has_fixed_cb)
+            {
+                return true;
+            }
+            let next_fixed_cb = has_fixed_cb || cur.style.establishes_fixed_containing_block();
+            for child in &cur.children {
+                stack.push((child, next_fixed_cb));
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_stacking_context_inner(
         node: &LayoutNode,
@@ -1181,6 +1386,83 @@ impl Compositor {
         is_root: bool,
         scrollbars: &[ScrollbarOverlay],
         depth: usize,
+        mut slots: Option<&mut SlotRecorder<'_>>,
+    ) {
+        let record_isolated = !is_root
+            && node.entity_id.is_valid()
+            && node.is_isolated_relayout_root()
+            && !node.is_top_layer;
+        let record_scroll = !is_root
+            && node.entity_id.is_valid()
+            && !node.is_top_layer
+            && Self::has_scrollbar(node, scrollbars)
+            && !Self::subtree_has_top_layer_or_escaping_fixed(node);
+        let slot_start = if (record_isolated || record_scroll) && slots.is_some() {
+            Some(list.commands.len())
+        } else {
+            None
+        };
+        Self::paint_stacking_context_body(
+            node,
+            list,
+            cull,
+            root_cull,
+            inherited_steps,
+            is_root,
+            scrollbars,
+            depth,
+            slots.as_deref_mut(),
+        );
+        if let (Some(start), Some(recorder)) = (slot_start, slots) {
+            let end = list.commands.len();
+            if record_isolated {
+                recorder.isolated.push(IsolatedPaintSlot {
+                    entity_id: node.entity_id,
+                    start,
+                    end,
+                    cull,
+                    root_cull,
+                    inherited_steps: inherited_steps.to_vec(),
+                    depth,
+                });
+            }
+            if record_scroll {
+                let clip_bounds = if node.geometry.padding_box.width > 0.0
+                    && node.geometry.padding_box.height > 0.0
+                {
+                    node.geometry.padding_box
+                } else {
+                    node.geometry.border_box
+                };
+                recorder.scroll.push(ScrollPaintSlot {
+                    entity_id: node.entity_id,
+                    start,
+                    end,
+                    thumb_cmd_idx: None,
+                    clip_bounds,
+                    clip_radius: node.style.border_radius,
+                    is_stacking_context: true,
+                    cull,
+                    root_cull,
+                    inherited_steps: inherited_steps.to_vec(),
+                    skip_hoisted: false,
+                    depth,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_stacking_context_body(
+        node: &LayoutNode,
+        list: &mut DisplayList,
+        cull: Option<Rect>,
+        root_cull: Option<Rect>,
+        inherited_steps: &[ClipScrollStep],
+        is_root: bool,
+        scrollbars: &[ScrollbarOverlay],
+        depth: usize,
+        mut slots: Option<&mut SlotRecorder<'_>>,
     ) {
         if depth >= Self::MAX_COMPOSITOR_DEPTH {
             return;
@@ -1499,6 +1781,7 @@ impl Compositor {
                 false,
                 scrollbars,
                 depth + 1,
+                slots.as_deref_mut(),
             );
         }
 
@@ -1528,17 +1811,41 @@ impl Compositor {
 
         // Layer 3: In-flow, non-inline, non-positioned block descendants
         for child in in_flow_blocks {
-            Self::paint_node_content_inner(child, list, child_cull, true, scrollbars, depth + 1);
+            Self::paint_node_content_inner(
+                child,
+                list,
+                child_cull,
+                true,
+                scrollbars,
+                depth + 1,
+                slots.as_deref_mut(),
+            );
         }
 
         // Layer 4: Non-positioned floating descendants
         for child in floats {
-            Self::paint_node_content_inner(child, list, child_cull, true, scrollbars, depth + 1);
+            Self::paint_node_content_inner(
+                child,
+                list,
+                child_cull,
+                true,
+                scrollbars,
+                depth + 1,
+                slots.as_deref_mut(),
+            );
         }
 
         // Layer 5: In-flow inline-level descendants
         for child in in_flow_inlines {
-            Self::paint_node_content_inner(child, list, child_cull, true, scrollbars, depth + 1);
+            Self::paint_node_content_inner(
+                child,
+                list,
+                child_cull,
+                true,
+                scrollbars,
+                depth + 1,
+                slots.as_deref_mut(),
+            );
         }
 
         // Collapsed table boundaries paint once above cell content.
@@ -1570,6 +1877,7 @@ impl Compositor {
                         false,
                         scrollbars,
                         depth + 1,
+                        slots.as_deref_mut(),
                     );
                 }
                 HoistedKind::PositionedNode => {
@@ -1584,6 +1892,7 @@ impl Compositor {
                             true,
                             scrollbars,
                             depth + 1,
+                            slots.as_deref_mut(),
                         );
                         Self::pop_clip_scroll_steps(eff, list);
                     }
@@ -1593,7 +1902,27 @@ impl Compositor {
                     let entry_cull = Self::cull_with_steps(child_root_cull, eff);
                     if entry_cull.is_none_or(|c| c.width >= 0.0 && c.height >= 0.0) {
                         Self::push_clip_scroll_steps(eff, list);
+                        let before_len = list.commands.len();
                         Self::emit_node_scrollbar(entry.node, list, scrollbars);
+                        if list.commands.len() >= before_len + 3 && entry.node.entity_id.is_valid()
+                        {
+                            let thumb_idx = list.commands.len() - 2;
+                            if matches!(
+                                list.commands[thumb_idx],
+                                DrawCommand::DrawRoundedRect { .. }
+                            ) {
+                                if let Some(ref mut recorder) = slots {
+                                    if let Some(slot) = recorder
+                                        .scroll
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|s| s.entity_id == entry.node.entity_id)
+                                    {
+                                        slot.thumb_cmd_idx = Some(thumb_idx);
+                                    }
+                                }
+                            }
+                        }
                         Self::pop_clip_scroll_steps(eff, list);
                     }
                 }
@@ -1624,6 +1953,7 @@ impl Compositor {
                 false,
                 scrollbars,
                 depth + 1,
+                slots.as_deref_mut(),
             );
         }
 
@@ -1868,6 +2198,7 @@ impl Compositor {
             list.push(DrawCommand::DrawImage {
                 bounds: image_bounds,
                 image: image.clone(),
+                object_fit: node.style.object_fit,
             });
         }
 
@@ -2112,7 +2443,7 @@ impl Compositor {
         cull: Option<Rect>,
         depth: usize,
     ) {
-        Self::paint_node_content_inner(node, list, cull, false, &[], depth);
+        Self::paint_node_content_inner(node, list, cull, false, &[], depth, None);
     }
 
     fn paint_node_content_inner(
@@ -2122,6 +2453,7 @@ impl Compositor {
         skip_hoisted: bool,
         scrollbars: &[ScrollbarOverlay],
         depth: usize,
+        mut slots: Option<&mut SlotRecorder<'_>>,
     ) {
         if depth >= Self::MAX_COMPOSITOR_DEPTH {
             return;
@@ -2173,6 +2505,18 @@ impl Compositor {
                 }
             }
             None => true,
+        };
+
+        let record_scroll = is_visible
+            && slots.is_some()
+            && node.entity_id.is_valid()
+            && !node.is_top_layer
+            && Self::has_scrollbar(node, scrollbars)
+            && !Self::subtree_has_hoisted_descendants(node);
+        let scroll_start = if record_scroll {
+            Some(list.commands.len())
+        } else {
+            None
         };
 
         if is_visible {
@@ -2256,6 +2600,7 @@ impl Compositor {
                     skip_hoisted,
                     scrollbars,
                     depth + 1,
+                    slots.as_deref_mut(),
                 );
             }
         }
@@ -2274,11 +2619,105 @@ impl Compositor {
         if !skip_hoisted && is_visible {
             Self::emit_node_scrollbar(node, list, scrollbars);
         }
+
+        if let (Some(start), Some(recorder)) = (scroll_start, slots) {
+            let clip_bounds = if clips_overflow
+                && node.geometry.padding_box.width > 0.0
+                && node.geometry.padding_box.height > 0.0
+            {
+                node.geometry.padding_box
+            } else {
+                bounds
+            };
+            recorder.scroll.push(ScrollPaintSlot {
+                entity_id: node.entity_id,
+                start,
+                end: list.commands.len(),
+                thumb_cmd_idx: None,
+                clip_bounds,
+                clip_radius: border_radius,
+                is_stacking_context: false,
+                cull,
+                root_cull: cull,
+                inherited_steps: Vec::new(),
+                skip_hoisted,
+                depth,
+            });
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-struct ClipScrollStep {
+struct SlotRecorder<'a> {
+    isolated: &'a mut Vec<IsolatedPaintSlot>,
+    scroll: &'a mut Vec<ScrollPaintSlot>,
+}
+
+/// Command range and inherited paint context recorded for a single isolated stacking context
+/// (such as a `position: fixed` HUD overlay) during a full document display-list compile.
+#[derive(Debug, Clone)]
+pub struct IsolatedPaintSlot {
+    /// `EntityId` of the isolated stacking context root node.
+    pub entity_id: strata_primitives::EntityId,
+    /// Inclusive start index into `DisplayList::commands`.
+    pub start: usize,
+    /// Exclusive end index into `DisplayList::commands`.
+    pub end: usize,
+    pub(crate) cull: Option<Rect>,
+    pub(crate) root_cull: Option<Rect>,
+    pub(crate) inherited_steps: Vec<ClipScrollStep>,
+    pub(crate) depth: usize,
+}
+
+/// Command range and inherited paint context recorded for a scrollable container during a full
+/// document display-list compile so scroll ticks can splice ONLY that container's commands.
+#[derive(Debug, Clone)]
+pub struct ScrollPaintSlot {
+    /// `EntityId` of the scrollable container node.
+    pub entity_id: strata_primitives::EntityId,
+    /// Inclusive start index of the container's content slice in `DisplayList::commands`.
+    pub start: usize,
+    /// Exclusive end index of the container's content slice in `DisplayList::commands`.
+    pub end: usize,
+    /// Index of the container's scrollbar thumb `DrawRoundedRect` command when hoisted outside
+    /// `[start..end)` into Layer 6 (`HoistedKind::Scrollbar`).
+    pub thumb_cmd_idx: Option<usize>,
+    /// Clip rectangle of the container's scrollable interior (`padding_box`).
+    pub clip_bounds: Rect,
+    /// Border radius applied to the container's overflow clip.
+    pub clip_radius: BorderRadius,
+    /// True when the slot covers a full stacking context (`paint_stacking_context_inner`),
+    /// false when it covers a normal-flow `paint_node_content_inner` subtree.
+    pub is_stacking_context: bool,
+    pub(crate) cull: Option<Rect>,
+    pub(crate) root_cull: Option<Rect>,
+    pub(crate) inherited_steps: Vec<ClipScrollStep>,
+    pub skip_hoisted: bool,
+    pub(crate) depth: usize,
+}
+
+/// Pixel-exact scroll blit hint passed from the runtime to software/Cairo overlay presenters so
+/// vertical scrolls can shift intact interior pixels in-place and rasterize only the newly
+/// exposed edge strip and scrollbar thumb region.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollBlitHint {
+    /// Clipped interior rectangle of the scrolled container in overlay pixel coordinates.
+    pub clip_bounds: Rect,
+    /// Border radius of the scroll container's overflow clip.
+    pub clip_radius: BorderRadius,
+    /// Pixel shift applied to content along X (positive moves pixels right).
+    pub dx_px: i32,
+    /// Pixel shift applied to content along Y (negative moves pixels up when scrolling down).
+    pub dy_px: i32,
+    /// Previous scrollbar thumb rect before this scroll step, if any.
+    pub old_thumb_bounds: Option<Rect>,
+    /// Updated scrollbar thumb rect after this scroll step, if any.
+    pub new_thumb_bounds: Option<Rect>,
+    /// True when the container paints a solid opaque background fill covering `clip_bounds`.
+    pub opaque_background: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClipScrollStep {
     clip: Option<(Rect, BorderRadius)>,
     scroll_offset: (f32, f32),
     is_abs_cb: bool,

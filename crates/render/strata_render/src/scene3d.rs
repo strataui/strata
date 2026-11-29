@@ -534,6 +534,24 @@ pub struct RetainedGeoInstance {
     pub accent_mix: f32,
     /// Optional per-instance albedo RGBA8 texture overriding [`RetainedMeshAsset::albedo_texture`].
     pub albedo_texture: Option<std::sync::Arc<RetainedTileTexture>>,
+    /// Optional per-instance tangent-space normal map RGBA8 texture.
+    pub normal_texture: Option<std::sync::Arc<RetainedTileTexture>>,
+    /// Optional per-instance metallic-roughness RGBA8 texture (glTF 2.0: G = roughness, B = metalness).
+    pub metallic_roughness_texture: Option<std::sync::Arc<RetainedTileTexture>>,
+    /// Optional per-instance ambient occlusion RGBA8 texture (R channel).
+    pub ao_texture: Option<std::sync::Arc<RetainedTileTexture>>,
+    /// Optional per-instance emissive RGBA8 texture (RGB).
+    pub emissive_texture: Option<std::sync::Arc<RetainedTileTexture>>,
+    /// Clearcoat specular layer intensity in `[0.0, 1.0]`.
+    pub clearcoat: f32,
+    /// Renders in `PolygonMode::Line` wireframe mode when supported by the active adapter.
+    pub wireframe: bool,
+    /// When `true` (default), disables backface culling (`cull_mode: None`); when `false`, culls back faces.
+    pub double_sided: bool,
+    /// When `true` (default), casts directional shadows into the shadow map pass.
+    pub cast_shadows: bool,
+    /// When `true` (default), receives directional shadow darkening from the shadow map.
+    pub receive_shadows: bool,
 }
 
 impl Default for RetainedGeoInstance {
@@ -549,7 +567,66 @@ impl Default for RetainedGeoInstance {
             unlit: false,
             accent_mix: 0.0,
             albedo_texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            ao_texture: None,
+            emissive_texture: None,
+            clearcoat: 0.0,
+            wireframe: false,
+            double_sided: true,
+            cast_shadows: true,
+            receive_shadows: true,
         }
+    }
+}
+
+impl RetainedGeoInstance {
+    pub fn with_normal_texture(mut self, tex: std::sync::Arc<RetainedTileTexture>) -> Self {
+        self.normal_texture = Some(tex);
+        self
+    }
+
+    pub fn with_metallic_roughness_texture(
+        mut self,
+        tex: std::sync::Arc<RetainedTileTexture>,
+    ) -> Self {
+        self.metallic_roughness_texture = Some(tex);
+        self
+    }
+
+    pub fn with_ao_texture(mut self, tex: std::sync::Arc<RetainedTileTexture>) -> Self {
+        self.ao_texture = Some(tex);
+        self
+    }
+
+    pub fn with_emissive_texture(mut self, tex: std::sync::Arc<RetainedTileTexture>) -> Self {
+        self.emissive_texture = Some(tex);
+        self
+    }
+
+    pub fn with_clearcoat(mut self, clearcoat: f32) -> Self {
+        self.clearcoat = clearcoat.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn with_wireframe(mut self, wireframe: bool) -> Self {
+        self.wireframe = wireframe;
+        self
+    }
+
+    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+
+    pub fn with_cast_shadows(mut self, cast_shadows: bool) -> Self {
+        self.cast_shadows = cast_shadows;
+        self
+    }
+
+    pub fn with_receive_shadows(mut self, receive_shadows: bool) -> Self {
+        self.receive_shadows = receive_shadows;
+        self
     }
 }
 
@@ -933,6 +1010,10 @@ struct RetainedSceneState {
     camera: RetainedCameraUniforms,
     terrain: Option<std::sync::Arc<RetainedTerrainFrame>>,
     fallback_scene: Option<std::sync::Arc<Scene3D>>,
+    /// Weak cached wrapper `Arc<Scene3D>` handed out by `Canvas3DBuilder::build()` under
+    /// `.retained(handle)` so repeated view renders reuse the exact same `Arc` pointer (and
+    /// never leak via an `Arc` cycle once unmounted).
+    cached_canvas_scene: Option<std::sync::Weak<Scene3D>>,
 }
 
 #[derive(Debug)]
@@ -992,6 +1073,7 @@ impl RetainedScene3D {
                     camera,
                     terrain: None,
                     fallback_scene: None,
+                    cached_canvas_scene: None,
                 }),
             }),
         }
@@ -1656,6 +1738,7 @@ impl RetainedScene3D {
     pub fn set_fallback_scene(&self, scene: std::sync::Arc<Scene3D>) {
         if let Ok(mut guard) = self.inner.state.write() {
             guard.fallback_scene = Some(scene);
+            guard.cached_canvas_scene = None;
         }
         self.inner
             .overlay_generation
@@ -1710,6 +1793,49 @@ impl RetainedScene3D {
             .read()
             .ok()
             .and_then(|g| g.fallback_scene.clone())
+    }
+
+    /// Returns a cached `Arc<Scene3D>` wrapper bound to this retained handle, reusing the exact
+    /// same `Arc` pointer across consecutive `Canvas3DBuilder::build()` calls while live in the
+    /// blueprint/layout tree (avoiding per-render allocations and preserving `Arc::ptr_eq`
+    /// reconciliation stability without creating a strong reference cycle).
+    pub fn canvas_scene_arc(&self) -> std::sync::Arc<Scene3D> {
+        if let Ok(guard) = self.inner.state.read() {
+            if let Some(existing) = guard
+                .cached_canvas_scene
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                return existing;
+            }
+        }
+        if let Ok(mut guard) = self.inner.state.write() {
+            if let Some(existing) = guard
+                .cached_canvas_scene
+                .as_ref()
+                .and_then(|w| w.upgrade())
+            {
+                return existing;
+            }
+            let mut scene = guard
+                .fallback_scene
+                .as_ref()
+                .map(|s| (**s).clone())
+                .unwrap_or_default();
+            scene.set_retained_handle(Some(self.clone()));
+            let arc = std::sync::Arc::new(scene);
+            guard.cached_canvas_scene = Some(std::sync::Arc::downgrade(&arc));
+            return arc;
+        }
+        let mut scene = Scene3D::default();
+        scene.set_retained_handle(Some(self.clone()));
+        std::sync::Arc::new(scene)
+    }
+
+    /// Returns `true` if `self` and `other` point to the exact same retained 3D scene allocation.
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Stable process-unique pointer identity of this retained scene handle.
@@ -1992,6 +2118,87 @@ impl Scene3D {
                     }
                 }
             }
+            match &m.material {
+                Material3D::Standard {
+                    color,
+                    roughness,
+                    metalness,
+                    emissive,
+                } => {
+                    mix_u64(&mut h, 101);
+                    mix_color(&mut h, *color);
+                    mix_f32(&mut h, *roughness);
+                    mix_f32(&mut h, *metalness);
+                    if let Some(em) = emissive {
+                        mix_u64(&mut h, 1);
+                        mix_color(&mut h, *em);
+                    } else {
+                        mix_u64(&mut h, 0);
+                    }
+                }
+                Material3D::Physical {
+                    color,
+                    roughness,
+                    metalness,
+                    clearcoat,
+                    transmission,
+                } => {
+                    mix_u64(&mut h, 102);
+                    mix_color(&mut h, *color);
+                    mix_f32(&mut h, *roughness);
+                    mix_f32(&mut h, *metalness);
+                    mix_f32(&mut h, *clearcoat);
+                    mix_f32(&mut h, *transmission);
+                }
+                Material3D::Basic { color } => {
+                    mix_u64(&mut h, 103);
+                    mix_color(&mut h, *color);
+                }
+                Material3D::Textured(tm) => {
+                    mix_u64(&mut h, 104);
+                    mix_u64(&mut h, tm.texture.0 as u64);
+                    mix_color(&mut h, tm.tint);
+                    mix_f32(&mut h, tm.uv_transform.scale[0]);
+                    mix_f32(&mut h, tm.uv_transform.scale[1]);
+                    mix_f32(&mut h, tm.uv_transform.offset[0]);
+                    mix_f32(&mut h, tm.uv_transform.offset[1]);
+                    mix_u64(&mut h, u64::from(tm.lit));
+                    mix_f32(&mut h, tm.opacity);
+                }
+                Material3D::TexturedBatch(tb) => {
+                    mix_u64(&mut h, 105);
+                    mix_u64(&mut h, tb.draws.len() as u64);
+                    for d in &tb.draws {
+                        mix_u64(&mut h, d.index_start as u64);
+                        mix_u64(&mut h, d.index_count as u64);
+                        mix_u64(&mut h, d.material.texture.0 as u64);
+                        mix_color(&mut h, d.material.tint);
+                        mix_f32(&mut h, d.material.uv_transform.scale[0]);
+                        mix_f32(&mut h, d.material.uv_transform.scale[1]);
+                        mix_f32(&mut h, d.material.uv_transform.offset[0]);
+                        mix_f32(&mut h, d.material.uv_transform.offset[1]);
+                        mix_u64(&mut h, u64::from(d.material.lit));
+                        mix_f32(&mut h, d.material.opacity);
+                    }
+                }
+                Material3D::Shader { uniforms, .. } => {
+                    mix_u64(&mut h, 106);
+                    mix_u64(&mut h, uniforms.len() as u64);
+                    for (k, &v) in uniforms {
+                        for b in k.as_bytes() {
+                            mix_u64(&mut h, *b as u64);
+                        }
+                        mix_f32(&mut h, v);
+                    }
+                }
+            }
+        }
+        if let Some(ref store) = self.textures {
+            mix_u64(&mut h, 1);
+            mix_u64(&mut h, store.generation());
+            mix_u64(&mut h, store.len() as u64);
+        } else {
+            mix_u64(&mut h, 0);
         }
         mix_u64(&mut h, self.celestial.len() as u64);
         mix_u64(&mut h, self.cloud_shells.len() as u64);
@@ -2249,6 +2456,8 @@ pub fn attach_orbit_controls_listeners(
     attrs.push(Attribute::event_listener(
         EventType::PointerDown,
         move |ev: Event| {
+            ev.stop_propagation();
+            ev.set_pointer_capture(ev.pointer_id);
             let btn = ev.button.max(0) as u8;
             ctrl_down
                 .borrow_mut()
@@ -2280,6 +2489,7 @@ pub fn attach_orbit_controls_listeners(
                 active
             };
             if changed {
+                ev.stop_propagation();
                 let c = ctrl_move.borrow();
                 cb_move(&c);
             }
@@ -2289,8 +2499,14 @@ pub fn attach_orbit_controls_listeners(
     let ctrl_up = Rc::clone(&controls);
     attrs.push(Attribute::event_listener(
         EventType::PointerUp,
-        move |_ev: Event| {
+        move |ev: Event| {
+            let was_active =
+                ctrl_up.borrow().active_mode != crate::orbit_controls::OrbitInteractionMode::None;
             ctrl_up.borrow_mut().on_pointer_up();
+            if was_active {
+                ev.release_pointer_capture(ev.pointer_id);
+                ev.stop_propagation();
+            }
         },
     ));
 
@@ -2299,7 +2515,8 @@ pub fn attach_orbit_controls_listeners(
     attrs.push(Attribute::event_listener(
         EventType::Wheel,
         move |ev: Event| {
-            ev.default_prevented.set(true);
+            ev.prevent_default();
+            ev.stop_propagation();
             {
                 let mut c = ctrl_wheel.borrow_mut();
                 c.on_wheel(ev.delta_y as f32);
@@ -2596,14 +2813,7 @@ impl Canvas3DBuilder {
                     Some(scene)
                 }
                 (Some(scene), None) => Some(scene),
-                (None, Some(retained)) => {
-                    let mut scene = retained
-                        .fallback_scene()
-                        .map(|s| (*s).clone())
-                        .unwrap_or_default();
-                    scene.set_retained_handle(Some(retained));
-                    Some(std::sync::Arc::new(scene))
-                }
+                (None, Some(retained)) => Some(retained.canvas_scene_arc()),
                 (None, None) => None,
             };
             if let Some(cb) = self.on_camera_change {
