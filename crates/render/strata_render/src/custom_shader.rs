@@ -247,6 +247,35 @@ impl<'a> GpuRenderContext<'a> {
 /// Callback hook for direct raw GPU rendering.
 pub type GpuRenderCallback = Arc<dyn Fn(&mut GpuRenderContext) + Send + Sync>;
 
+/// Comparable, cloneable wrapper around [`GpuRenderCallback`] stored on `<GpuSurface>` nodes
+/// and emitted via [`crate::compositor::DrawCommand::DrawGpuSurface`].
+#[derive(Clone)]
+pub struct GpuSurfaceCallback(pub GpuRenderCallback);
+
+impl GpuSurfaceCallback {
+    pub fn new(callback: GpuRenderCallback) -> Self {
+        Self(callback)
+    }
+
+    pub fn invoke(&self, ctx: &mut GpuRenderContext<'_>) {
+        (self.0)(ctx);
+    }
+}
+
+impl PartialEq for GpuSurfaceCallback {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for GpuSurfaceCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GpuSurfaceCallback")
+            .field(&Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

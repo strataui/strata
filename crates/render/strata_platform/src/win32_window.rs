@@ -22,8 +22,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Internal mutable window state shared with the static window procedure.
 pub struct Win32WindowState {
+    pub window_id: crate::window_manager::WindowId,
     pub config: WindowConfig,
     pub scale_factor: f32,
     pub is_focused: bool,
@@ -59,6 +60,7 @@ fn get_registry() -> &'static Mutex<HashMap<isize, Arc<Mutex<Win32WindowState>>>
 /// Native Win32 window implementation.
 pub struct Win32Window {
     hwnd: HWND,
+    window_id: crate::window_manager::WindowId,
     title: String,
     state: Arc<Mutex<Win32WindowState>>,
 }
@@ -168,7 +170,9 @@ impl Win32Window {
             let scale_factor = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
 
             let title = config.title.clone();
+            let window_id = crate::native_controls::register_win32_window(hwnd as isize);
             let state = Arc::new(Mutex::new(Win32WindowState {
+                window_id,
                 config: config.clone(),
                 scale_factor,
                 is_focused: true,
@@ -190,7 +194,12 @@ impl Win32Window {
 
             ShowWindow(hwnd, SW_SHOW);
 
-            Ok(Self { hwnd, title, state })
+            Ok(Self {
+                hwnd,
+                window_id,
+                title,
+                state,
+            })
         }
     }
 
@@ -275,6 +284,7 @@ impl Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
+        crate::native_controls::unregister_native_window(self.window_id);
         get_registry().lock().unwrap().remove(&(self.hwnd as isize));
         unsafe {
             DestroyWindow(self.hwnd);
@@ -442,6 +452,10 @@ impl PlatformWindow for Win32Window {
             );
         }
     }
+
+    fn window_id(&self) -> Option<crate::window_manager::WindowId> {
+        Some(self.window_id)
+    }
 }
 
 impl crate::window::NativeSurfaceWindow for Win32Window {
@@ -453,6 +467,27 @@ impl crate::window::NativeSurfaceWindow for Win32Window {
     ) -> Result<(), crate::surface::PresentError> {
         self.present_bgra(pixels, width, height)
             .map_err(crate::surface::PresentError::Custom)
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    fn raw_wgpu_handles(
+        &self,
+    ) -> Option<(
+        raw_window_handle::RawWindowHandle,
+        raw_window_handle::RawDisplayHandle,
+    )> {
+        let hwnd = std::num::NonZeroIsize::new(self.hwnd as isize)?;
+        let mut handle = raw_window_handle::Win32WindowHandle::new(hwnd);
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) as isize };
+        if let Some(nz) = std::num::NonZeroIsize::new(hinstance) {
+            handle.hinstance = Some(nz);
+        }
+        Some((
+            raw_window_handle::RawWindowHandle::Win32(handle),
+            raw_window_handle::RawDisplayHandle::Windows(
+                raw_window_handle::WindowsDisplayHandle::new(),
+            ),
+        ))
     }
 }
 
@@ -596,8 +631,12 @@ unsafe extern "system" fn win32_wnd_proc(
             WM_SETFOCUS => {
                 let mut lock = state.lock().unwrap();
                 lock.is_focused = true;
+                let wid = lock.window_id;
                 lock.event_queue
                     .push_back(PlatformEvent::WindowFocused(true));
+                drop(lock);
+                crate::native_controls::set_active_native_window(wid);
+                crate::native_controls::set_native_modifiers(get_current_modifiers());
                 return 0;
             }
             WM_KILLFOCUS => {
@@ -605,6 +644,8 @@ unsafe extern "system" fn win32_wnd_proc(
                 lock.is_focused = false;
                 lock.event_queue
                     .push_back(PlatformEvent::WindowFocused(false));
+                drop(lock);
+                crate::native_controls::set_native_modifiers(Modifiers::default());
                 return 0;
             }
             WM_NCHITTEST => {
@@ -764,8 +805,9 @@ unsafe extern "system" fn win32_wnd_proc(
                 return 0;
             }
             WM_KEYDOWN => {
+                let modifiers = get_current_modifiers();
+                crate::native_controls::set_native_modifiers(modifiers);
                 if let Some(key) = map_virtual_key(wparam as u32) {
-                    let modifiers = get_current_modifiers();
                     state
                         .lock()
                         .unwrap()
@@ -775,8 +817,9 @@ unsafe extern "system" fn win32_wnd_proc(
                 return 0;
             }
             WM_KEYUP => {
+                let modifiers = get_current_modifiers();
+                crate::native_controls::set_native_modifiers(modifiers);
                 if let Some(key) = map_virtual_key(wparam as u32) {
-                    let modifiers = get_current_modifiers();
                     state
                         .lock()
                         .unwrap()
@@ -806,7 +849,11 @@ unsafe extern "system" fn win32_wnd_proc(
                 return 0;
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                // Only post WM_QUIT when no other live Win32 windows remain open so secondary
+                // windows can close independently without tearing down the primary event loop.
+                if get_registry().lock().unwrap().len() <= 1 {
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
             0x0233 => {
@@ -855,12 +902,17 @@ unsafe extern "system" fn win32_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+pub(crate) unsafe fn query_live_modifiers() -> Modifiers {
+    get_current_modifiers()
+}
+
 unsafe fn get_current_modifiers() -> Modifiers {
     Modifiers {
         shift: (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0,
         ctrl: (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0,
         alt: (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0,
-        meta: false,
+        meta: ((GetKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0)
+            || ((GetKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0),
     }
 }
 

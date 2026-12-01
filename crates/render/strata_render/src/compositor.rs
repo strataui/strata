@@ -104,6 +104,10 @@ pub enum DrawCommand {
         bounds: Rect,
         commands: Vec<crate::canvas2d::CanvasCommand>,
     },
+    DrawGpuSurface {
+        bounds: Rect,
+        callback: crate::custom_shader::GpuSurfaceCallback,
+    },
     DrawSvgPath {
         bounds: Rect,
         path_data: String,
@@ -289,6 +293,7 @@ impl DrawCommand {
             }
             Self::DrawViewport3D { bounds, .. } => Some(*bounds),
             Self::DrawCanvas2D { bounds, .. } => Some(*bounds),
+            Self::DrawGpuSurface { bounds, .. } => Some(*bounds),
             Self::DrawSvgPath { bounds, .. } => Some(*bounds),
             Self::DrawGpuPath { bounds, .. } => Some(*bounds),
             Self::DrawImage { bounds, .. } => Some(*bounds),
@@ -2177,10 +2182,19 @@ impl Compositor {
                     .0
                     .downcast_ref::<crate::canvas2d::Canvas2DPaintCallback>()
                 {
-                    let commands = paint_cb.paint(vp_bounds.width, vp_bounds.height);
+                    let commands =
+                        paint_cb.paint_with_style(vp_bounds.width, vp_bounds.height, &node.style);
                     list.push(DrawCommand::DrawCanvas2D {
                         bounds: vp_bounds,
                         commands,
+                    });
+                } else if let Some(gpu_cb) = handle
+                    .0
+                    .downcast_ref::<crate::custom_shader::GpuSurfaceCallback>()
+                {
+                    list.push(DrawCommand::DrawGpuSurface {
+                        bounds: vp_bounds,
+                        callback: gpu_cb.clone(),
                     });
                 }
             }

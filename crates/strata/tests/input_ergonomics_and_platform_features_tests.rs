@@ -536,3 +536,81 @@ fn test_focused_input_bubbles_keydown_and_honors_prevent_default_and_stop_propag
     assert!(!blurred.get());
     assert!(parent_keys.borrow().is_empty());
 }
+
+#[test]
+fn test_keydown_followed_by_ime_commit_echo_types_each_key_once() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    // Mirrors a terminal-style widget that writes on `KeyDown` (and prevents default) while
+    // also accepting `Input` text. GTK's simple IM context echoes every printable key as a
+    // commit right after the physical `KeyDown`; that echo must not be delivered a second time.
+    let typed = Rc::new(RefCell::new(String::new()));
+    let typed_kd = Rc::clone(&typed);
+    let typed_in = Rc::clone(&typed);
+
+    let view = View::new(NodeBlueprint::element(
+        Tag::Div,
+        "w-[400px] h-[200px] bg-[#09090b]",
+        vec![],
+        vec![NodeBlueprint::element(
+            Tag::Div,
+            "w-[360px] h-[160px]",
+            vec![
+                Attribute::property("tabindex", "0"),
+                Attribute::event_listener(EventType::KeyDown, move |e: Event| {
+                    if !e.ctrl_key && !e.meta_key && !e.alt_key && e.key.chars().count() == 1 {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        typed_kd.borrow_mut().push_str(&e.key);
+                    }
+                }),
+                Attribute::event_listener(EventType::Input, move |e: Event| {
+                    typed_in.borrow_mut().push_str(&e.value);
+                }),
+            ],
+            vec![NodeBlueprint::text("Terminal Body")],
+        )],
+    ));
+
+    let mut runtime = AppRuntime::new(view, 400.0, 200.0, 1.0);
+    runtime.freeze_clock_at_epoch();
+    runtime.dispatch_pointer_down(50.0, 50.0);
+    runtime.dispatch_pointer_up(50.0, 50.0);
+    assert!(runtime.current_focus_path.is_some());
+
+    // Lowercase key: KeyDown then ReceivedCharacter echo (what the GTK commit now emits).
+    runtime.step_event(&PlatformEvent::KeyDown {
+        key: KeyCode::KeyA,
+        modifiers: Modifiers::default(),
+    });
+    runtime.advance_clock(Duration::from_millis(1));
+    runtime.step_event(&PlatformEvent::ReceivedCharacter('a'));
+    assert_eq!(typed.borrow().as_str(), "a");
+
+    // Shifted key echoed through a single-character ImeCommit is also suppressed.
+    typed.borrow_mut().clear();
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    runtime.step_event(&PlatformEvent::KeyDown {
+        key: KeyCode::KeyA,
+        modifiers: shift,
+    });
+    runtime.advance_clock(Duration::from_millis(1));
+    runtime.step_event(&PlatformEvent::ImeCommit("A".to_string()));
+    assert_eq!(typed.borrow().as_str(), "A");
+
+    // A real multi-character composition commit is still delivered.
+    typed.borrow_mut().clear();
+    runtime.step_event(&PlatformEvent::ImeCommit("日本語".to_string()));
+    assert_eq!(typed.borrow().as_str(), "日本語");
+
+    // The guard is single-use: a later identical standalone character is a new keystroke.
+    typed.borrow_mut().clear();
+    runtime.advance_clock(Duration::from_millis(500));
+    runtime.step_event(&PlatformEvent::ReceivedCharacter('a'));
+    assert!(!typed.borrow().is_empty());
+}

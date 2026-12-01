@@ -376,6 +376,7 @@ pub struct Canvas2DContext {
     state_stack: Vec<CanvasState>,
     current_path: Vec<CanvasPathVerb>,
     commands: Vec<CanvasCommand>,
+    css_vars: std::collections::HashMap<String, String>,
 }
 
 impl Canvas2DContext {
@@ -387,7 +388,101 @@ impl Canvas2DContext {
             state_stack: Vec::new(),
             current_path: Vec::new(),
             commands: Vec::new(),
+            css_vars: std::collections::HashMap::new(),
         }
+    }
+
+    // --- CSS Custom Properties & String Color Resolution ---
+
+    /// Registers or overrides a CSS custom property (e.g. `"--accent"`, `"#38bdf8"`) used by
+    /// [`Self::resolve_css_color`], [`Self::set_fill_style_str`], and [`Self::set_stroke_style_str`].
+    pub fn set_css_var(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.css_vars.insert(name.into(), value.into());
+    }
+
+    /// Bulk-populates CSS custom properties on this canvas context.
+    pub fn set_css_vars(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
+        self.css_vars.extend(vars);
+    }
+
+    /// Populates CSS custom properties from a cascaded [`strata_style::ComputedStyle`].
+    pub fn set_css_vars_from_style(&mut self, style: &strata_style::ComputedStyle) {
+        if let Some(ref map) = style.custom_properties {
+            for &(k_atom, v_atom) in map.iter() {
+                if let (Some(k), Some(v)) = (
+                    strata_primitives::atom::resolve(k_atom),
+                    strata_primitives::atom::resolve(v_atom),
+                ) {
+                    self.css_vars.insert(k, v);
+                }
+            }
+        }
+    }
+
+    /// Looks up a raw CSS custom property value by name (e.g. `"--accent"`).
+    pub fn get_css_var(&self, name: &str) -> Option<&str> {
+        self.css_vars.get(name.trim()).map(String::as_str)
+    }
+
+    /// Resolves `var(--name)` and `var(--name, fallback)` expressions (including nested
+    /// parentheses and chained variables) against this context's CSS custom-property map.
+    pub fn resolve_css_value(&self, raw: &str) -> String {
+        if !raw.contains("var(") {
+            return raw.trim().to_string();
+        }
+        let mut resolved = raw.to_string();
+        for _ in 0..16 {
+            let Some(start) = resolved.find("var(") else {
+                break;
+            };
+            let after_open = start + 4;
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            let mut first_comma = None;
+            for (rel_i, ch) in resolved[after_open..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(after_open + rel_i);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 && first_comma.is_none() => {
+                        first_comma = Some(after_open + rel_i);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end_idx else {
+                break;
+            };
+            let (name, fallback) = match first_comma {
+                Some(comma) => (
+                    resolved[after_open..comma].trim().to_string(),
+                    resolved[comma + 1..end].trim().to_string(),
+                ),
+                None => (resolved[after_open..end].trim().to_string(), String::new()),
+            };
+            let replacement = self
+                .css_vars
+                .get(&name)
+                .cloned()
+                .unwrap_or(fallback);
+            resolved.replace_range(start..=end, &replacement);
+        }
+        resolved.trim().to_string()
+    }
+
+    /// Parses a CSS color string (hex, `rgb()`, `rgba()`, `hsl()`, named colors, or
+    /// `var(--token, fallback)` expressions) into a [`Color`].
+    pub fn resolve_css_color(&self, spec: &str) -> Option<Color> {
+        let resolved = self.resolve_css_value(spec);
+        if resolved.is_empty() {
+            return None;
+        }
+        strata_style::parser::parse_color(&resolved)
     }
 
     // --- State Stack ---
@@ -441,8 +536,30 @@ impl Canvas2DContext {
         self.current_state.fill_style = color;
     }
 
+    /// Sets the fill color from a CSS color or `var(--name, fallback)` string.
+    /// Returns `true` if the color parsed successfully; leaves the previous fill unchanged otherwise.
+    pub fn set_fill_style_str(&mut self, color_spec: &str) -> bool {
+        if let Some(c) = self.resolve_css_color(color_spec) {
+            self.current_state.fill_style = c;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_stroke_style(&mut self, color: Color) {
         self.current_state.stroke_style = color;
+    }
+
+    /// Sets the stroke color from a CSS color or `var(--name, fallback)` string.
+    /// Returns `true` if the color parsed successfully; leaves the previous stroke unchanged otherwise.
+    pub fn set_stroke_style_str(&mut self, color_spec: &str) -> bool {
+        if let Some(c) = self.resolve_css_color(color_spec) {
+            self.current_state.stroke_style = c;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_line_width(&mut self, width: f32) {
@@ -944,13 +1061,31 @@ impl Canvas2DPaintCallback {
     /// dimensions and returns the recorded [`CanvasCommand`] list.
     pub fn paint(&self, width: f32, height: f32) -> Vec<CanvasCommand> {
         let mut ctx = Canvas2DContext::new(width.max(0.0), height.max(0.0));
+        self.invoke_with_ctx(&mut ctx, width, height);
+        ctx.finish()
+    }
+
+    /// Invokes the registered paint closure with the resolved post-layout `(width, height)`
+    /// dimensions and CSS custom properties seeded from `style`.
+    pub fn paint_with_style(
+        &self,
+        width: f32,
+        height: f32,
+        style: &strata_style::ComputedStyle,
+    ) -> Vec<CanvasCommand> {
+        let mut ctx = Canvas2DContext::new(width.max(0.0), height.max(0.0));
+        ctx.set_css_vars_from_style(style);
+        self.invoke_with_ctx(&mut ctx, width, height);
+        ctx.finish()
+    }
+
+    fn invoke_with_ctx(&self, ctx: &mut Canvas2DContext, width: f32, height: f32) {
         if std::thread::current().id() == self.origin_thread {
             let cb_opt = CANVAS2D_PAINT_HOOKS.with(|hooks| hooks.borrow().get(&self.token).cloned());
             if let Some(cb) = cb_opt {
-                cb(&mut ctx, width, height);
+                cb(ctx, width, height);
             }
         }
-        ctx.finish()
     }
 }
 
@@ -2355,5 +2490,60 @@ mod tests {
         assert_eq!(fb_bevel.get_pixel(53, 27), Color::TRANSPARENT);
         // Inside bevel triangle (51, 29) is lit
         assert!(fb_bevel.get_pixel(51, 29).a > 200);
+    }
+
+    #[test]
+    fn test_canvas2d_css_custom_property_resolution() {
+        let mut ctx = Canvas2DContext::new(64.0, 64.0);
+        ctx.set_css_var("--theme-accent", "#38bdf8");
+        ctx.set_css_var("--theme-stroke", "var(--theme-accent)");
+        ctx.set_css_var("--theme-cycle-a", "var(--theme-cycle-b)");
+        ctx.set_css_var("--theme-cycle-b", "var(--theme-cycle-a, #00ff00)");
+
+        assert_eq!(
+            ctx.resolve_css_color("var(--theme-accent)"),
+            Some(Color::rgb(0x38, 0xbd, 0xf8))
+        );
+        assert_eq!(
+            ctx.resolve_css_color("var(--theme-stroke)"),
+            Some(Color::rgb(0x38, 0xbd, 0xf8))
+        );
+        assert_eq!(
+            ctx.resolve_css_color("var(--missing, #ff0088)"),
+            Some(Color::rgb(0xff, 0x00, 0x88))
+        );
+        assert_eq!(
+            ctx.resolve_css_color("var(--missing, var(--theme-accent, #112233))"),
+            Some(Color::rgb(0x38, 0xbd, 0xf8))
+        );
+        // Cycle terminates safely without infinite recursion
+        let _ = ctx.resolve_css_color("var(--theme-cycle-a)");
+
+        assert!(ctx.set_fill_style_str("var(--theme-accent)"));
+        assert!(ctx.set_stroke_style_str("var(--missing, #22c55e)"));
+        assert!(!ctx.set_fill_style_str("var(--still-missing)"));
+
+        ctx.fill_rect(0.0, 0.0, 10.0, 10.0);
+        let cmds = ctx.finish();
+        assert!(matches!(
+            cmds.first(),
+            Some(CanvasCommand::FillRect { color, .. }) if *color == Color::rgb(0x38, 0xbd, 0xf8)
+        ));
+
+        // Verify paint_with_style propagates ComputedStyle::custom_properties
+        let mut style = strata_style::ComputedStyle::default();
+        let k = strata_primitives::atom::intern("--surface-ink");
+        let v = strata_primitives::atom::intern("#f43f5e");
+        style.custom_properties = Some(std::sync::Arc::new(vec![(k, v)]));
+
+        let cb = Canvas2DPaintCallback::new(std::rc::Rc::new(|c, w, h| {
+            assert!(c.set_fill_style_str("var(--surface-ink, #000000)"));
+            c.fill_rect(0.0, 0.0, w, h);
+        }));
+        let styled_cmds = cb.paint_with_style(32.0, 16.0, &style);
+        assert!(matches!(
+            styled_cmds.first(),
+            Some(CanvasCommand::FillRect { color, .. }) if *color == Color::rgb(0xf4, 0x3f, 0x5e)
+        ));
     }
 }

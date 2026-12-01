@@ -169,11 +169,11 @@ where
 
 /// Launches a Strata application with an event hook and a periodic `on_frame` callback.
 ///
-/// On Linux GTK windows, `on_frame` is driven by the unified window scheduler at
-/// `interval` (or ~16 ms when `None`). Returning [`FrameOutcome::Dirty`] re-invokes
-/// `root_fn` and repaints; returning [`FrameOutcome::RepaintCanvas3D`] repaints
-/// retained `Canvas3D` viewports without rebuilding the DOM; returning
-/// [`FrameOutcome::Unchanged`] skips rebuild and paint.
+/// Across Linux (GTK / X11 / Wayland), Windows (Win32), macOS (AppKit), and headless targets,
+/// `on_frame` is driven by the unified window scheduler at `interval` (or primary display refresh
+/// when `None`). Returning [`FrameOutcome::Dirty`] re-invokes `root_fn` and repaints; returning
+/// [`FrameOutcome::RepaintCanvas3D`] repaints retained `Canvas3D` viewports without rebuilding
+/// the DOM; returning [`FrameOutcome::Unchanged`] skips rebuild and paint.
 pub fn launch_with_frame<F, E, H>(
     root_fn: F,
     config: WindowConfig,
@@ -186,23 +186,116 @@ where
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
     H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
 {
+    if std::env::var("STRATA_HEADLESS").is_ok() {
+        return launch_headless_with_frame(root_fn, config, event_handler, interval, on_frame);
+    }
+
     #[cfg(target_os = "linux")]
     {
+        let root_rc = std::rc::Rc::new(std::cell::RefCell::new(root_fn));
+        let event_rc = std::rc::Rc::new(std::cell::RefCell::new(event_handler));
+        let frame_rc = std::rc::Rc::new(std::cell::RefCell::new(on_frame));
+
         let backend = std::env::var("STRATA_BACKEND")
             .unwrap_or_default()
             .to_lowercase();
-        if (backend.is_empty() || backend == "gtk")
-            && (std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok())
-        {
-            return launch_gtk_with_frame(root_fn, config, event_handler, interval, on_frame);
+        if backend == "x11" {
+            let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+            return launch_x11_with_frame(
+                move || (r.borrow_mut())(),
+                config,
+                move |e, rt| (ev.borrow_mut())(e, rt),
+                interval,
+                move |info, rt| (fr.borrow_mut())(info, rt),
+            );
+        } else if backend == "wayland" {
+            let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+            return launch_wayland_with_frame(
+                move || (r.borrow_mut())(),
+                config,
+                move |e, rt| (ev.borrow_mut())(e, rt),
+                interval,
+                move |info, rt| (fr.borrow_mut())(info, rt),
+            );
+        } else if backend == "gtk" {
+            let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+            return launch_gtk_with_frame(
+                move || (r.borrow_mut())(),
+                config,
+                move |e, rt| (ev.borrow_mut())(e, rt),
+                interval,
+                move |info, rt| (fr.borrow_mut())(info, rt),
+            );
         }
-        launch_with_events(root_fn, config, event_handler)
+
+        if std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok() {
+            let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+            match launch_gtk_with_frame(
+                move || (r.borrow_mut())(),
+                config.clone(),
+                move |e, rt| (ev.borrow_mut())(e, rt),
+                interval,
+                move |info, rt| (fr.borrow_mut())(info, rt),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    eprintln!(
+                        "[Strata] GTK display launch failed: {}. Falling back to native display servers...",
+                        e
+                    );
+                }
+            }
+
+            if std::env::var("WAYLAND_DISPLAY").is_ok() {
+                let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+                if let Ok(()) = launch_wayland_with_frame(
+                    move || (r.borrow_mut())(),
+                    config.clone(),
+                    move |e, rt| (ev.borrow_mut())(e, rt),
+                    interval,
+                    move |info, rt| (fr.borrow_mut())(info, rt),
+                ) {
+                    return Ok(());
+                }
+            }
+
+            if std::env::var("DISPLAY").is_ok() {
+                let (r, ev, fr) = (root_rc.clone(), event_rc.clone(), frame_rc.clone());
+                if let Ok(()) = launch_x11_with_frame(
+                    move || (r.borrow_mut())(),
+                    config.clone(),
+                    move |e, rt| (ev.borrow_mut())(e, rt),
+                    interval,
+                    move |info, rt| (fr.borrow_mut())(info, rt),
+                ) {
+                    return Ok(());
+                }
+            }
+        }
+
+        let (r, ev, fr) = (root_rc, event_rc, frame_rc);
+        launch_headless_with_frame(
+            move || (r.borrow_mut())(),
+            config,
+            move |e, rt| (ev.borrow_mut())(e, rt),
+            interval,
+            move |info, rt| (fr.borrow_mut())(info, rt),
+        )
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        let _ = (interval, on_frame);
-        launch_with_events(root_fn, config, event_handler)
+        launch_win32_with_frame(root_fn, config, event_handler, interval, on_frame)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        launch_macos_with_frame(root_fn, config, event_handler, interval, on_frame)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        launch_headless_with_frame(root_fn, config, event_handler, interval, on_frame)
     }
 }
 
@@ -362,6 +455,94 @@ where
     Ok(())
 }
 
+/// Runs a deterministic headless event pump driving `on_frame` (`FrameOutcome::Dirty`,
+/// `RepaintCanvas3D`, `Unchanged`) for CI and non-display environments.
+pub fn launch_headless_with_frame<F, E, H>(
+    mut root_fn: F,
+    config: WindowConfig,
+    mut event_handler: E,
+    interval: Option<std::time::Duration>,
+    mut on_frame: H,
+) -> Result<(), String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
+{
+    let mut window = strata_platform::MockPlatformWindow::new(config.clone());
+    let width = config.width as f32;
+    let height = config.height as f32;
+    let mut runtime = AppRuntime::from_root(&mut root_fn, width, height, 1.0);
+    runtime.apply_window_config(&config);
+    let mut presenter =
+        SoftwareSurfacePresenter::new(config.width, config.height, SwapchainFormat::Bgra8Unorm);
+    let mut compositor = SwapchainCompositor::new(config.width, config.height, 1.0);
+
+    let max_frames = std::env::var("STRATA_HEADLESS_EXIT_AFTER_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
+    let dt = interval.unwrap_or_else(primary_refresh_interval);
+
+    let mut frames_rendered = 0u64;
+    while frames_rendered < max_frames {
+        let info = AppFrameInfo {
+            frame_index: runtime.frame_count,
+            viewport_width: runtime.viewport_width,
+            viewport_height: runtime.viewport_height,
+            dpr: runtime.dpr,
+            command_count: runtime.display_list.commands.len(),
+            dt,
+        };
+        let mut force_rebuild = false;
+        let mut repaint_3d = false;
+        match on_frame(info, &mut runtime) {
+            FrameOutcome::Dirty => force_rebuild = true,
+            FrameOutcome::RepaintCanvas3D => {
+                runtime.mark_viewport_3d_dirty();
+                repaint_3d = true;
+            }
+            FrameOutcome::Unchanged => {}
+        }
+        if force_rebuild || strata_dom::reactive::has_dirty_signals() {
+            let _ = strata_dom::reactive::take_dirty_signals();
+            runtime.update_root(&mut root_fn);
+        }
+        let _ = runtime.render_frame(
+            &mut compositor,
+            &mut presenter,
+            frames_rendered == 0 || force_rebuild || repaint_3d,
+        );
+        let _ =
+            window.present_surface(&presenter.backing_buffer, presenter.width, presenter.height);
+        frames_rendered += 1;
+
+        let events = window.poll_events();
+        let mut should_exit = false;
+        for ev in events {
+            let (reb, _, exit) = platforms::dispatch_native_platform_event(
+                &ev,
+                &mut runtime,
+                &mut compositor,
+                &mut presenter,
+                &mut event_handler,
+            );
+            if reb {
+                runtime.update_root(&mut root_fn);
+            }
+            if exit {
+                should_exit = true;
+                break;
+            }
+        }
+        if should_exit {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 /// Headless runner returning the initialized `AppRuntime` for testing and layout inspection.
 pub fn launch_headless<F>(root: F, width: f32, height: f32) -> AppRuntime
 where
@@ -503,30 +684,225 @@ where
         None
     };
 
+    let handlers = build_gtk_window_handlers(root_fn, &config, event_handler, on_frame_opt, true);
+    let _ = crate::mcp_bridge::start_mcp_dev_listener(None);
+    strata_platform::launch_gtk_window_with_scheduler(
+        &config,
+        handlers.on_draw,
+        handlers.on_event,
+        handlers.next_wakeup,
+    )
+}
+
+/// Opens an additional native window inside the running application (multi-window).
+///
+/// Must be called on the UI thread while the application's main loop is running (for example
+/// from an event handler, `on_frame` hook, or reactive callback). The new window owns an
+/// independent [`AppRuntime`] with its own `root_fn`, event hook, and optional `on_frame`
+/// scheduler, but shares the process-wide reactive `Signal` graph with every other window:
+/// writing a `Signal` from any window re-renders all windows that read it.
+///
+/// The application stays alive until the **last** window closes. `on_close` runs exactly once
+/// when this window is destroyed.
+pub fn open_window<F, E, H, C>(
+    config: WindowConfig,
+    root_fn: F,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: H,
+    on_close: C,
+) -> Result<strata_platform::WindowId, String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
+    C: FnOnce() + 'static,
+{
+    #[cfg(target_os = "linux")]
+    {
+        if strata_platform::gtk_live_window_count() > 0 {
+            let handlers = build_gtk_window_handlers(
+                root_fn,
+                &config,
+                event_handler,
+                Some((interval, Box::new(on_frame))),
+                false,
+            );
+            return strata_platform::gtk_spawn_secondary_window(
+                &config,
+                handlers.on_draw,
+                handlers.on_event,
+                handlers.next_wakeup,
+                on_close,
+            );
+        }
+        let backend = std::env::var("STRATA_BACKEND")
+            .unwrap_or_default()
+            .to_lowercase();
+        if backend == "wayland" {
+            let win = strata_platform::WaylandWindow::new(config.clone())?;
+            return platforms::spawn_secondary_native_window(
+                win,
+                root_fn,
+                &config,
+                event_handler,
+                interval,
+                Box::new(on_frame),
+                on_close,
+            );
+        }
+        let win = strata_platform::x11_window::X11Window::new_for_gpu(config.clone())?;
+        platforms::spawn_secondary_native_window(
+            win,
+            root_fn,
+            &config,
+            event_handler,
+            interval,
+            Box::new(on_frame),
+            on_close,
+        )
+    }
+
+    #[cfg(windows)]
+    {
+        let win = strata_platform::Win32Window::new(config.clone())?;
+        platforms::spawn_secondary_native_window(
+            win,
+            root_fn,
+            &config,
+            event_handler,
+            interval,
+            Box::new(on_frame),
+            on_close,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let win = strata_platform::MacOsWindow::new(config.clone())?;
+        platforms::spawn_secondary_native_window(
+            win,
+            root_fn,
+            &config,
+            event_handler,
+            interval,
+            Box::new(on_frame),
+            on_close,
+        )
+    }
+
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = (config, root_fn, event_handler, interval, on_frame, on_close);
+        Err("multi-window is not supported on this target platform".to_string())
+    }
+}
+
+/// Closes a window by id. The application exits when the last window closes.
+pub fn close_window(id: strata_platform::WindowId) {
+    strata_platform::close_window(id);
+}
+
+/// Raises and focuses a window by id.
+pub fn focus_window(id: strata_platform::WindowId) {
+    strata_platform::focus_window(id);
+}
+
+/// Sets the OS title of a window by id.
+pub fn set_window_title(id: strata_platform::WindowId, title: &str) {
+    strata_platform::set_window_title(id, title);
+}
+
+/// Toggles fullscreen on a window and returns the new state.
+pub fn toggle_window_fullscreen(id: strata_platform::WindowId) -> bool {
+    strata_platform::toggle_window_fullscreen(id)
+}
+
+/// Minimizes (iconifies) a window.
+pub fn minimize_window(id: strata_platform::WindowId) {
+    strata_platform::minimize_window(id);
+}
+
+/// Toggles maximize/restore on a window.
+pub fn toggle_maximize_window(id: strata_platform::WindowId) {
+    let _ = strata_platform::toggle_maximize_window(id);
+}
+
+/// Starts an interactive OS window move from window-local pointer coordinates.
+pub fn begin_window_drag(id: strata_platform::WindowId, x: f32, y: f32) {
+    strata_platform::begin_window_drag(id, x, y);
+}
+
+/// Number of live native windows across Linux, Windows, and macOS.
+pub fn live_window_count() -> usize {
+    strata_platform::live_window_count()
+}
+
+/// The currently active (focused / last interacted) window id.
+pub fn active_window_id() -> Option<strata_platform::WindowId> {
+    strata_platform::active_window_id()
+}
+
+/// Forces every live window to re-render. Normally unnecessary: any window that drains dirty
+/// reactive signals automatically wakes all other windows.
+pub fn notify_all_windows_dirty() {
+    strata_platform::notify_all_windows_dirty();
+}
+
+/// Boxed GTK window callbacks produced by [`build_gtk_window_handlers`].
+#[cfg(target_os = "linux")]
+struct GtkWindowHandlers {
+    on_draw: Box<dyn FnMut(f32, f32, &strata_platform::cairo::Context)>,
+    on_event: Box<dyn FnMut(&strata_platform::PlatformEvent) -> bool>,
+    next_wakeup: Box<dyn FnMut() -> Option<std::time::Duration>>,
+}
+
+/// Builds the draw / event / wakeup callbacks (one independent [`AppRuntime`]) for a GTK window.
+///
+/// `is_primary` windows own the shared GPU swapchain, the MCP bridge and hot reload.
+/// Secondary windows render through the Cairo path with their own runtime while sharing the
+/// process-wide reactive `Signal` graph, and are woken whenever any window dirties a signal.
+#[cfg(target_os = "linux")]
+fn build_gtk_window_handlers<F, E>(
+    root_fn: F,
+    config: &WindowConfig,
+    event_handler: E,
+    on_frame_opt: Option<(Option<std::time::Duration>, FrameHookFn)>,
+    is_primary: bool,
+) -> GtkWindowHandlers
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+{
+    let config = config.clone();
     let root_fn_rc = std::rc::Rc::new(std::cell::RefCell::new(root_fn));
     let event_handler_rc = std::rc::Rc::new(std::cell::RefCell::new(event_handler));
 
-    let _ = strata_dom::reactive::take_dirty_signals();
+    if is_primary {
+        let _ = strata_dom::reactive::take_dirty_signals();
+    }
     let mut initial_runtime = AppRuntime::from_root(
         || (root_fn_rc.borrow_mut())(),
         config.width as f32,
         config.height as f32,
         1.0,
     );
-    if strata_dom::reactive::has_dirty_signals() {
+    if is_primary && strata_dom::reactive::has_dirty_signals() {
         let _ = strata_dom::reactive::take_dirty_signals();
         initial_runtime.update_root(|| (root_fn_rc.borrow_mut())());
     }
     initial_runtime.apply_window_config(&config);
-    initial_runtime.set_gpu_2d_paths_enabled(strata_platform::gtk_gpu_2d_enabled());
+    initial_runtime.set_gpu_2d_paths_enabled(is_primary && strata_platform::gtk_gpu_2d_enabled());
     let runtime = std::rc::Rc::new(std::cell::RefCell::new(initial_runtime));
 
     #[cfg(feature = "hot-reload")]
-    let hmr_ctrl = std::rc::Rc::new(std::cell::RefCell::new(HmrRuntimeController::from_env(
-        || {
+    let hmr_ctrl = std::rc::Rc::new(std::cell::RefCell::new(if is_primary {
+        HmrRuntimeController::from_env(|| {
             strata_platform::post_platform_event(strata_platform::PlatformEvent::RedrawRequested);
-        },
-    )));
+        })
+    } else {
+        None
+    }));
 
     let transparent_bg = config.transparent
         || config.decoration == strata_platform::WindowDecoration::FramelessTransparent;
@@ -612,7 +988,7 @@ where
         } else {
             None
         };
-        let gpu_timings = {
+        let gpu_timings = if is_primary {
             let cursor_pair = match (cursor_tuple, theme_ref) {
                 // SAFETY: Both pointers borrow disjoint fields of `rt` for the duration of the call.
                 (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
@@ -626,6 +1002,8 @@ where
                 transparent_bg,
                 cursor_pair,
             )
+        } else {
+            strata_platform::GpuPresentTimings::default()
         };
 
         if gpu_timings.presented {
@@ -718,7 +1096,7 @@ where
         // Drain pending MCP requests BEFORE starting `input_dispatch_us` timing so MCP
         // bridge/IPC overhead never pollutes frame input dispatch telemetry, while still
         // routing every synthetic MCP input event through the host application's event hook.
-        {
+        if is_primary {
             let mut rt = runtime_event.borrow_mut();
             let mcp_outcome = crate::mcp_bridge::drain_and_execute_mcp_requests_with_hook(
                 &mut rt,
@@ -748,6 +1126,13 @@ where
             if invoke_user_event_hook(event, &mut rt, &mut *event_handler_event.borrow_mut())
                 || (!hook_signals_before && strata_dom::reactive::has_dirty_signals())
             {
+                needs_rebuild = true;
+                needs_redraw = true;
+            }
+            if matches!(event, strata_platform::PlatformEvent::RedrawRequested)
+                && strata_dom::reactive::has_dirty_signals()
+            {
+                // Another window (or a posted redraw) dirtied shared reactive signals.
                 needs_rebuild = true;
                 needs_redraw = true;
             }
@@ -1254,6 +1639,11 @@ where
             }
             let sig_start = std::time::Instant::now();
             let dirty_sig_names = strata_dom::reactive::peek_dirty_signal_names();
+            if !dirty_sig_names.is_empty() && strata_platform::gtk_live_window_count() > 1 {
+                // The reactive dirty set is process-wide and drained by the window that
+                // rebuilds first; wake every other window so it re-renders its own view too.
+                strata_platform::gtk_notify_all_windows_dirty();
+            }
             let reason = if !dirty_sig_names.is_empty() {
                 RebuildReason::SignalWrite(dirty_sig_names.join(", "))
             } else {
@@ -1398,7 +1788,7 @@ where
             if paint_dirty && !rebuild_done {
                 rt.mark_paint_dirty();
             }
-            if redraw && strata_platform::gtk_gpu_surface_is_active() {
+            if redraw && is_primary && strata_platform::gtk_gpu_surface_is_active() {
                 let dl_recompiled = rt.compile_display_list_if_dirty();
                 #[cfg(feature = "devtools")]
                 {
@@ -1480,7 +1870,7 @@ where
             }
             return redraw;
         }
-        if redraw && !runtime_dirty.borrow().is_paint_dirty() {
+        if redraw && is_primary && !runtime_dirty.borrow().is_paint_dirty() {
             let gpu_timings = strata_platform::gtk_present_active_gpu_surface_now_timed();
             if gpu_timings.presented {
                 let mut rt = runtime_dirty.borrow_mut();
@@ -1547,8 +1937,11 @@ where
         compute_next_wakeup(&runtime_wakeup.borrow(), hook_due, uncapped_present)
     };
 
-    let _ = crate::mcp_bridge::start_mcp_dev_listener(None);
-    strata_platform::launch_gtk_window_with_scheduler(&config, on_draw, on_event, next_wakeup)
+    GtkWindowHandlers {
+        on_draw: Box::new(on_draw),
+        on_event: Box::new(on_event),
+        next_wakeup: Box::new(next_wakeup),
+    }
 }
 
 /// Determines whether a frame should emit a `[perf] slow_frame` diagnostic line.

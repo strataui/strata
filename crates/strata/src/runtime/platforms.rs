@@ -42,6 +42,8 @@ where
     let mut needs_redraw = false;
     let mut should_exit = false;
 
+    runtime.sync_modifiers_from_event(event);
+
     if event_handler(event, runtime) {
         needs_rebuild = true;
     }
@@ -164,6 +166,7 @@ where
                 needs_redraw = true;
             }
             let btn_idx = button.to_button_index();
+            let mods = runtime.live_modifiers();
             if *button == strata_platform::MouseButton::Left {
                 runtime.is_mouse_down = true;
                 if runtime.check_scrollbar_thumb_press(*x, *y) {
@@ -176,7 +179,7 @@ where
                         *x,
                         *y,
                         btn_idx,
-                        Default::default(),
+                        mods,
                     );
                     if action.needs_rebuild() {
                         try_retained_canvas3d_redraw_only(
@@ -202,7 +205,7 @@ where
                     *x,
                     *y,
                     btn_idx,
-                    Default::default(),
+                    mods,
                 );
                 if action.needs_rebuild() {
                     try_retained_canvas3d_redraw_only(
@@ -220,7 +223,7 @@ where
                     *x,
                     *y,
                     btn_idx,
-                    Default::default(),
+                    mods,
                 );
                 if action.needs_rebuild() {
                     try_retained_canvas3d_redraw_only(
@@ -461,15 +464,502 @@ impl AppRuntime {
     }
 }
 
+/// Unified native desktop frame presenter supporting hardware `wgpu::Surface` swapchains
+/// (`PresentMode::Mailbox` / `Immediate` / `Fifo` + configurable MSAA) with automatic fallback
+/// to CPU [`SoftwareSurfacePresenter`] when headless or surface creation fails.
+pub enum NativeFramePresenter {
+    Gpu {
+        wgpu: Box<strata_platform::WgpuWindowPresenter>,
+        software: SoftwareSurfacePresenter,
+        transparent: bool,
+    },
+    Software(SoftwareSurfacePresenter),
+}
+
+impl NativeFramePresenter {
+    /// Creates a software-only presenter.
+    pub fn software(presenter: SoftwareSurfacePresenter) -> Self {
+        Self::Software(presenter)
+    }
+
+    /// Attempts to bind a hardware [`strata_platform::WgpuWindowPresenter`] directly to `window`'s
+    /// raw OS surface handles (`HWND`, `NSView`, Xlib `Display`/`Window`), honoring
+    /// `config.present_mode` and `config.msaa_samples`, falling back cleanly to software rasterization.
+    pub fn for_window<W: strata_platform::NativeSurfaceWindow>(
+        window: &W,
+        config: &WindowConfig,
+    ) -> Self {
+        let software = SoftwareSurfacePresenter::new(
+            config.width.max(1),
+            config.height.max(1),
+            SwapchainFormat::Bgra8Unorm,
+        );
+        let force_software = std::env::var("STRATA_HEADLESS").is_ok()
+            || std::env::var("STRATA_FORCE_SOFTWARE").is_ok();
+        if !force_software {
+            if let Some((wh, dh)) = window.raw_wgpu_handles() {
+                let (lw, lh) = window.size();
+                let dpr = window.scale_factor().max(1.0);
+                let phys_w = ((lw.max(1) as f32) * dpr).round().max(1.0) as u32;
+                let phys_h = ((lh.max(1) as f32) * dpr).round().max(1.0) as u32;
+                match unsafe {
+                    strata_platform::WgpuWindowPresenter::from_raw_handles(
+                        wh,
+                        dh,
+                        phys_w,
+                        phys_h,
+                        config.present_mode,
+                    )
+                } {
+                    Ok(mut wgpu) => {
+                        wgpu.set_msaa_samples(config.msaa_samples);
+                        return Self::Gpu {
+                            wgpu: Box::new(wgpu),
+                            software,
+                            transparent: config.transparent,
+                        };
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[Strata] Native wgpu swapchain init failed ({err}); falling back to SoftwareSurfacePresenter."
+                        );
+                    }
+                }
+            }
+        }
+        Self::Software(software)
+    }
+
+    /// Returns `true` when presenting through a hardware `wgpu::Surface` swapchain.
+    pub fn is_gpu(&self) -> bool {
+        matches!(self, Self::Gpu { .. })
+    }
+
+    /// Returns mutable access to the backing [`SoftwareSurfacePresenter`] (used by event dispatch).
+    pub fn software_mut(&mut self) -> &mut SoftwareSurfacePresenter {
+        match self {
+            Self::Gpu { software, .. } => software,
+            Self::Software(software) => software,
+        }
+    }
+
+    /// Returns current logical presenter `(width, height)`.
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Gpu { software, .. } => (software.width, software.height),
+            Self::Software(software) => (software.width, software.height),
+        }
+    }
+
+    /// Resizes the presenter backing surface (and hardware wgpu swapchain when active).
+    pub fn resize(&mut self, width: u32, height: u32, dpr: f32) {
+        let lw = width.max(1);
+        let lh = height.max(1);
+        match self {
+            Self::Gpu { wgpu, software, .. } => {
+                let _ = software.resize(lw, lh);
+                let pw = ((lw as f32) * dpr.max(1.0)).round().max(1.0) as u32;
+                let ph = ((lh as f32) * dpr.max(1.0)).round().max(1.0) as u32;
+                wgpu.resize(pw, ph);
+            }
+            Self::Software(software) => {
+                let _ = software.resize(lw, lh);
+            }
+        }
+    }
+
+    /// Presents `runtime`'s current frame onto `window` (hardware GPU swapchain or software blit).
+    pub fn present_frame<W: strata_platform::NativeSurfaceWindow>(
+        &mut self,
+        window: &mut W,
+        runtime: &mut AppRuntime,
+        compositor: &mut SwapchainCompositor,
+        force_full_redraw: bool,
+    ) {
+        match self {
+            Self::Gpu {
+                wgpu,
+                software,
+                transparent,
+            } => {
+                if force_full_redraw {
+                    runtime.mark_paint_dirty();
+                }
+                let _ = runtime.compile_display_list_if_dirty();
+                let clear = if *transparent {
+                    [0.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.04, 0.04, 0.05, 1.0]
+                };
+                let (w, h) = window.size();
+                let dpr = window.scale_factor().max(1.0);
+                let pw = ((w.max(1) as f32) * dpr).round().max(1.0) as u32;
+                let ph = ((h.max(1) as f32) * dpr).round().max(1.0) as u32;
+                if wgpu.surface_size() != (pw, ph) {
+                    wgpu.resize(pw, ph);
+                }
+                match wgpu.present_display_list_to_surface(
+                    &runtime.display_list,
+                    runtime.viewport_width.max(1.0),
+                    runtime.viewport_height.max(1.0),
+                    runtime.dpr.max(1.0),
+                    None,
+                    clear,
+                ) {
+                    Ok(_) => {
+                        runtime.frame_count += 1;
+                        runtime.viewport_3d_dirty = false;
+                        return;
+                    }
+                    Err(_) => {
+                        // Graceful software fallback if swapchain surface was temporarily lost.
+                    }
+                }
+                let _ = runtime.render_frame(compositor, software, force_full_redraw);
+                let _ = window.present_surface(
+                    &software.backing_buffer,
+                    software.width,
+                    software.height,
+                );
+            }
+            Self::Software(software) => {
+                let _ = runtime.render_frame(compositor, software, force_full_redraw);
+                let _ = window.present_surface(
+                    &software.backing_buffer,
+                    software.width,
+                    software.height,
+                );
+            }
+        }
+    }
+}
+
+/// Optional periodic `on_frame` scheduler specification passed to native window loops.
+pub struct NativeFrameSchedule {
+    pub interval: Option<std::time::Duration>,
+    pub on_frame: Box<dyn FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome>,
+}
+
+/// Object-safe secondary native window runner pumped alongside the primary window on
+/// Windows, macOS, X11, and Wayland until the last open window closes.
+pub(crate) trait NativeWindowRunner {
+    fn tick(&mut self, external_signal_dirty: bool) -> (bool, bool, Option<std::time::Duration>);
+    fn on_close(&mut self);
+}
+
+thread_local! {
+    static PENDING_SECONDARY_NATIVE_WINDOWS: std::cell::RefCell<Vec<Box<dyn NativeWindowRunner>>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Enqueues a newly created secondary native window to be pumped by the active native event loop.
+pub(crate) fn enqueue_secondary_native_window(runner: Box<dyn NativeWindowRunner>) {
+    PENDING_SECONDARY_NATIVE_WINDOWS.with(|q| q.borrow_mut().push(runner));
+    strata_platform::notify_all_windows_dirty();
+}
+
+fn drain_pending_secondary_native_windows(out: &mut Vec<Box<dyn NativeWindowRunner>>) {
+    PENDING_SECONDARY_NATIVE_WINDOWS.with(|q| {
+        out.extend(q.borrow_mut().drain(..));
+    });
+}
+
+struct SecondaryNativeSession<W, F, E>
+where
+    W: strata_platform::NativeSurfaceWindow,
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool,
+{
+    window: W,
+    root_fn: F,
+    runtime: AppRuntime,
+    compositor: SwapchainCompositor,
+    presenter: NativeFramePresenter,
+    event_handler: E,
+    frame_schedule: Option<NativeFrameSchedule>,
+    last_frame_hook_at: std::time::Instant,
+    next_frame_hook_at: std::time::Instant,
+    uncapped_present: bool,
+    last_applied_cursor: strata_platform::window::CursorIcon,
+    on_close: Option<Box<dyn FnOnce()>>,
+}
+
+impl<W, F, E> SecondaryNativeSession<W, F, E>
+where
+    W: strata_platform::NativeSurfaceWindow,
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool,
+{
+    fn new(
+        mut window: W,
+        mut root_fn: F,
+        config: &WindowConfig,
+        event_handler: E,
+        frame_schedule: Option<NativeFrameSchedule>,
+        on_close: Box<dyn FnOnce()>,
+    ) -> Self {
+        let view = strata_dom::with_root_component_scope(&mut root_fn);
+        let dpr = window.scale_factor().max(1.0);
+        let mut runtime = AppRuntime::new(view, config.width as f32, config.height as f32, dpr);
+        runtime.apply_window_config(config);
+        let mut compositor = SwapchainCompositor::new(config.width, config.height, dpr);
+        let mut presenter = NativeFramePresenter::for_window(&window, config);
+        presenter.present_frame(&mut window, &mut runtime, &mut compositor, true);
+        let now = std::time::Instant::now();
+        let interval = frame_schedule
+            .as_ref()
+            .and_then(|s| s.interval)
+            .unwrap_or_else(launch::primary_refresh_interval);
+        let uncapped_present = matches!(
+            config.present_mode,
+            strata_platform::PresentMode::Immediate | strata_platform::PresentMode::Mailbox
+        );
+        let last_applied_cursor = runtime.current_cursor;
+        Self {
+            window,
+            root_fn,
+            runtime,
+            compositor,
+            presenter,
+            event_handler,
+            frame_schedule,
+            last_frame_hook_at: now,
+            next_frame_hook_at: now + interval,
+            uncapped_present,
+            last_applied_cursor,
+            on_close: Some(on_close),
+        }
+    }
+}
+
+impl<W, F, E> NativeWindowRunner for SecondaryNativeSession<W, F, E>
+where
+    W: strata_platform::NativeSurfaceWindow,
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool,
+{
+    fn tick(&mut self, external_signal_dirty: bool) -> (bool, bool, Option<std::time::Duration>) {
+        if let Some(wid) = self.window.window_id() {
+            if strata_platform::native_controls::is_native_window_close_requested(wid) {
+                return (false, false, None);
+            }
+        }
+        let mut needs_rebuild = external_signal_dirty;
+        let mut needs_redraw = external_signal_dirty;
+        let mut needs_3d_repaint = false;
+        if let Some(wid) = self.window.window_id() {
+            if strata_platform::native_controls::take_native_window_dirty(wid) {
+                needs_redraw = true;
+            }
+        }
+
+        let events = self.window.poll_events();
+        for event in events {
+            if let strata_platform::PlatformEvent::WindowResized { width, height } = event {
+                self.presenter
+                    .resize(width, height, self.window.scale_factor());
+            }
+            if let strata_platform::PlatformEvent::MouseMove { x, y } = event {
+                if self.runtime.poll_window_drag(x, y) {
+                    self.window.begin_window_drag(x, y);
+                }
+            }
+            let (reb, red, exit) = dispatch_native_platform_event(
+                &event,
+                &mut self.runtime,
+                &mut self.compositor,
+                self.presenter.software_mut(),
+                &mut self.event_handler,
+            );
+            if reb {
+                needs_rebuild = true;
+            }
+            if red {
+                needs_redraw = true;
+            }
+            if exit {
+                return (false, false, None);
+            }
+        }
+
+        let now = std::time::Instant::now();
+        let mut frame_hook_due_in = None;
+        if let Some(ref mut sched) = self.frame_schedule {
+            let interval = sched
+                .interval
+                .unwrap_or_else(launch::primary_refresh_interval);
+            if now >= self.next_frame_hook_at {
+                let dt = now.saturating_duration_since(self.last_frame_hook_at);
+                self.last_frame_hook_at = now;
+                let info = AppFrameInfo {
+                    frame_index: self.runtime.frame_count,
+                    viewport_width: self.runtime.viewport_width,
+                    viewport_height: self.runtime.viewport_height,
+                    dpr: self.runtime.dpr,
+                    command_count: self.runtime.display_list.commands.len(),
+                    dt,
+                };
+                match (sched.on_frame)(info, &mut self.runtime) {
+                    FrameOutcome::Dirty => {
+                        needs_rebuild = true;
+                        needs_redraw = true;
+                    }
+                    FrameOutcome::RepaintCanvas3D => {
+                        self.runtime.mark_viewport_3d_dirty();
+                        needs_3d_repaint = true;
+                    }
+                    FrameOutcome::Unchanged => {}
+                }
+                self.next_frame_hook_at = now + interval;
+            }
+            frame_hook_due_in = Some(self.next_frame_hook_at.saturating_duration_since(now));
+        }
+
+        let anim_changed = self.runtime.poll_animations();
+        let scroll_changed = self.runtime.poll_smooth_scroll();
+        let caret_changed = self.runtime.poll_caret_blink();
+        let tooltip_changed = self.runtime.poll_hover_tooltip();
+        let dirty_signals = strata_dom::reactive::has_dirty_signals();
+        if dirty_signals {
+            needs_rebuild = true;
+            needs_redraw = true;
+        }
+        if anim_changed || scroll_changed || caret_changed || tooltip_changed {
+            needs_redraw = true;
+        }
+        if self.runtime.poll_retained_3d_dirty() {
+            needs_3d_repaint = true;
+        }
+
+        if needs_rebuild {
+            if self.runtime.sync_dynamic_text() {
+                self.runtime.mark_paint_dirty();
+                self.presenter.present_frame(
+                    &mut self.window,
+                    &mut self.runtime,
+                    &mut self.compositor,
+                    false,
+                );
+            } else {
+                self.runtime.update_root(&mut self.root_fn);
+                self.presenter.present_frame(
+                    &mut self.window,
+                    &mut self.runtime,
+                    &mut self.compositor,
+                    true,
+                );
+            }
+        } else if needs_redraw || self.window.is_redraw_requested() {
+            self.runtime.mark_paint_dirty();
+            self.presenter.present_frame(
+                &mut self.window,
+                &mut self.runtime,
+                &mut self.compositor,
+                false,
+            );
+        } else if needs_3d_repaint {
+            self.presenter.present_frame(
+                &mut self.window,
+                &mut self.runtime,
+                &mut self.compositor,
+                false,
+            );
+        }
+
+        if self.runtime.current_cursor != self.last_applied_cursor {
+            self.window.set_cursor(self.runtime.current_cursor);
+            self.last_applied_cursor = self.runtime.current_cursor;
+        }
+
+        let due = launch::compute_next_wakeup(
+            &self.runtime,
+            frame_hook_due_in,
+            self.uncapped_present,
+        );
+        (true, dirty_signals, due)
+    }
+
+    fn on_close(&mut self) {
+        if let Some(cb) = self.on_close.take() {
+            cb();
+        }
+    }
+}
+
+/// Spawns a secondary native window into the active non-GTK desktop event loop.
+pub(crate) fn spawn_secondary_native_window<W, F, E, C>(
+    window: W,
+    root_fn: F,
+    config: &WindowConfig,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: Box<dyn FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome>,
+    on_close: C,
+) -> Result<strata_platform::WindowId, String>
+where
+    W: strata_platform::NativeSurfaceWindow + 'static,
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    C: FnOnce() + 'static,
+{
+    let wid = window
+        .window_id()
+        .unwrap_or(strata_platform::WindowId::PRIMARY);
+    let session = SecondaryNativeSession::new(
+        window,
+        root_fn,
+        config,
+        event_handler,
+        Some(NativeFrameSchedule { interval, on_frame }),
+        Box::new(on_close),
+    );
+    enqueue_secondary_native_window(Box::new(session));
+    Ok(wid)
+}
+
 /// Runs an interactive native window event loop against any NativeSurfaceWindow implementation,
 /// pacing frames, evaluating reactive updates, and blitting pixel buffers.
 pub fn run_native_surface_window_loop<W, F, E>(
-    mut window: W,
+    window: W,
+    root_fn: Option<F>,
+    runtime: AppRuntime,
+    compositor: SwapchainCompositor,
+    presenter: SoftwareSurfacePresenter,
+    event_handler: E,
+    hooks: Option<&mut AppLifecycleHooks>,
+) -> Result<(), String>
+where
+    W: strata_platform::NativeSurfaceWindow,
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool,
+{
+    run_native_surface_window_loop_with_frame(
+        window,
+        root_fn,
+        runtime,
+        compositor,
+        NativeFramePresenter::software(presenter),
+        strata_platform::PresentMode::Fifo,
+        event_handler,
+        None,
+        hooks,
+    )
+}
+
+/// Runs an interactive native window event loop with hardware `wgpu::Surface` presentation,
+/// periodic `on_frame` callbacks (`FrameOutcome::Dirty | RepaintCanvas3D | Unchanged`),
+/// adaptive wakeup pacing (`PresentMode::Mailbox` / `Immediate` / `Fifo`), async dialog polling,
+/// and secondary multi-window pumping until the last open window closes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_surface_window_loop_with_frame<W, F, E>(
+    window: W,
     mut root_fn: Option<F>,
     mut runtime: AppRuntime,
     mut compositor: SwapchainCompositor,
-    mut presenter: SoftwareSurfacePresenter,
+    mut presenter: NativeFramePresenter,
+    present_mode: strata_platform::PresentMode,
     mut event_handler: E,
+    mut frame_schedule: Option<NativeFrameSchedule>,
     mut hooks: Option<&mut AppLifecycleHooks>,
 ) -> Result<(), String>
 where
@@ -477,9 +967,12 @@ where
     F: FnMut() -> View + 'static,
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool,
 {
+    let mut primary_window = Some(window);
+
     // Initial frame presentation
-    let _ = runtime.render_frame(&mut compositor, &mut presenter, true);
-    let _ = window.present_surface(&presenter.backing_buffer, presenter.width, presenter.height);
+    if let Some(ref mut win) = primary_window {
+        presenter.present_frame(win, &mut runtime, &mut compositor, true);
+    }
 
     if let Some(ref mut h) = hooks {
         if let Some(ref mut on_start) = h.on_start {
@@ -498,10 +991,16 @@ where
         }
     }
 
+    let (pw, ph) = presenter.dimensions();
     println!(
-        "[OK] Strata Native Window active: {}x{} physical pixels, {} commands presented.",
-        presenter.width,
-        presenter.height,
+        "[OK] Strata Native Window active ({}): {}x{} logical pixels, {} commands presented.",
+        if presenter.is_gpu() {
+            "wgpu hardware swapchain"
+        } else {
+            "software surface"
+        },
+        pw,
+        ph,
         runtime.display_list.commands.len()
     );
 
@@ -520,220 +1019,336 @@ where
     #[cfg(feature = "hot-reload")]
     let mut hmr_ctrl = HmrRuntimeController::from_env(|| {});
 
+    let uncapped_present = matches!(
+        present_mode,
+        strata_platform::PresentMode::Immediate | strata_platform::PresentMode::Mailbox
+    );
+    let mut last_frame_hook_at = std::time::Instant::now();
+    let initial_interval = frame_schedule
+        .as_ref()
+        .and_then(|s| s.interval)
+        .unwrap_or_else(launch::primary_refresh_interval);
+    let mut next_frame_hook_at = last_frame_hook_at + initial_interval;
+
+    let mut secondary_windows: Vec<Box<dyn NativeWindowRunner>> = Vec::new();
     let mut last_applied_cursor = runtime.current_cursor;
-    let mut running = true;
-    while running {
+
+    loop {
         if let Some(max_f) = max_headless_frames {
             if frames_presented >= max_f {
                 break;
             }
         }
-        let events = window.poll_events();
-        let mut needs_rebuild = false;
-        let mut needs_redraw = false;
-        let mut cursor_left_this_tick = false;
 
-        #[cfg(feature = "hot-reload")]
-        if let Some(ref mut hmr) = hmr_ctrl {
-            if let Some(outcome) = hmr.poll_and_apply(&mut runtime) {
-                if outcome.ok {
-                    needs_redraw = true;
-                }
-            }
-            if hmr.shutdown_requested() {
-                break;
-            }
-            if hmr.take_dirty_signals() {
-                needs_rebuild = true;
-                needs_redraw = true;
-            }
-        }
-
-        for event in events {
-            if let Some(ref mut h) = hooks {
-                if let Some(ref mut on_ev) = h.on_event {
-                    let mut control = strata_platform::EventLoopControl::Poll;
-                    on_ev(&event, &mut control, &mut runtime);
-                    if control == strata_platform::EventLoopControl::Exit {
-                        running = false;
-                        break;
-                    }
-                }
-            }
-
-            if let strata_platform::PlatformEvent::DoubleClick { button, x, y } = event {
-                if button == strata_platform::MouseButton::Left {
-                    let region = AppRuntime::hit_test_property(
-                        &runtime.root_blueprint,
-                        &runtime.layout_root,
-                        x,
-                        y,
-                        "data-app-region",
-                    );
-                    let is_drag = region.as_deref() == Some("drag")
-                        || runtime.csd_controller.hit_test(
-                            runtime.viewport_width,
-                            runtime.viewport_height,
-                            x,
-                            y,
-                        ) == strata_platform::CsdHitZone::Titlebar;
-                    if is_drag {
-                        let is_max = window.toggle_maximize();
-                        window.push_event(strata_platform::PlatformEvent::WindowMaximized(is_max));
-                        needs_rebuild = true;
-                    }
-                }
-            }
-
-            match event {
-                strata_platform::PlatformEvent::CursorLeft => cursor_left_this_tick = true,
-                strata_platform::PlatformEvent::MouseMove { .. }
-                | strata_platform::PlatformEvent::MouseDown { .. }
-                | strata_platform::PlatformEvent::MouseUp { .. } => cursor_left_this_tick = false,
-                _ => {}
-            }
-
-            if let strata_platform::PlatformEvent::MouseMove { x, y } = event {
-                if runtime.poll_window_drag(x, y) {
-                    window.begin_window_drag(x, y);
-                }
-            }
-
-            let (reb, red, exit) = dispatch_native_platform_event(
-                &event,
-                &mut runtime,
-                &mut compositor,
-                &mut presenter,
-                &mut event_handler,
-            );
-            if reb {
-                needs_rebuild = true;
-            }
-            if red {
-                needs_redraw = true;
-            }
-            if exit {
-                running = false;
-                break;
-            }
-        }
-
-        if !running {
+        drain_pending_secondary_native_windows(&mut secondary_windows);
+        if primary_window.is_none() && secondary_windows.is_empty() {
             break;
         }
 
-        let anim_changed = runtime.poll_animations();
-        let scroll_changed = runtime.poll_smooth_scroll();
-        let caret_changed = runtime.poll_caret_blink();
-        let timers_fired = strata_js::web::tick_timers() > 0;
-        if timers_fired || strata_dom::reactive::has_dirty_signals() {
-            needs_rebuild = true;
-            needs_redraw = true;
-        }
-        if anim_changed || scroll_changed || caret_changed {
-            needs_redraw = true;
-        }
+        let _ = strata_platform::dialog::poll_pending_dialog_callbacks();
 
-        if needs_rebuild {
-            if runtime.sync_dynamic_text() {
-                let _ = strata_dom::reactive::take_dirty_signals();
-                runtime.mark_paint_dirty();
-                let _ = runtime.render_frame(&mut compositor, &mut presenter, false);
-                let _ = window.present_surface(
-                    &presenter.backing_buffer,
-                    presenter.width,
-                    presenter.height,
-                );
+        let mut broadcast_signal_dirty = false;
+        let mut next_wakeup: Option<std::time::Duration> = None;
+        let mut consider_wakeup = |d: Option<std::time::Duration>| {
+            if let Some(dur) = d {
+                next_wakeup = Some(match next_wakeup {
+                    Some(cur) => cur.min(dur),
+                    None => dur,
+                });
+            }
+        };
+
+        let mut primary_should_close = false;
+        if let Some(ref mut win) = primary_window {
+            let mut needs_rebuild = false;
+            let mut needs_redraw = false;
+            let mut needs_3d_repaint = false;
+            let mut cursor_left_this_tick = false;
+
+            if let Some(wid) = win.window_id() {
+                if strata_platform::native_controls::is_native_window_close_requested(wid) {
+                    primary_should_close = true;
+                }
+                if strata_platform::native_controls::take_native_window_dirty(wid) {
+                    needs_redraw = true;
+                }
+            }
+
+            #[cfg(feature = "hot-reload")]
+            if let Some(ref mut hmr) = hmr_ctrl {
+                if let Some(outcome) = hmr.poll_and_apply(&mut runtime) {
+                    if outcome.ok {
+                        needs_redraw = true;
+                    }
+                }
+                if hmr.shutdown_requested() {
+                    primary_should_close = true;
+                }
+                if hmr.take_dirty_signals() {
+                    needs_rebuild = true;
+                    needs_redraw = true;
+                }
+            }
+
+            let events = if primary_should_close {
+                Vec::new()
             } else {
-                #[cfg(feature = "hot-reload")]
-                let hot_view = hmr_ctrl.as_ref().and_then(|h| h.render_active_view());
-                #[cfg(not(feature = "hot-reload"))]
-                let hot_view: Option<View> = None;
+                win.poll_events()
+            };
 
-                if let Some(view) = hot_view {
-                    let _ = strata_dom::reactive::take_dirty_signals();
-                    runtime.update_view(view);
-                    let _ = runtime.render_frame(&mut compositor, &mut presenter, true);
-                    let _ = window.present_surface(
-                        &presenter.backing_buffer,
-                        presenter.width,
-                        presenter.height,
-                    );
-                } else if let Some(ref mut f) = root_fn {
-                    let _ = strata_dom::reactive::take_dirty_signals();
-                    runtime.update_root(f);
-                    let _ = runtime.render_frame(&mut compositor, &mut presenter, true);
-                    let _ = window.present_surface(
-                        &presenter.backing_buffer,
-                        presenter.width,
-                        presenter.height,
-                    );
-                } else {
-                    runtime.mark_paint_dirty();
-                    let _ = runtime.render_frame(&mut compositor, &mut presenter, true);
-                    let _ = window.present_surface(
-                        &presenter.backing_buffer,
-                        presenter.width,
-                        presenter.height,
-                    );
+            for event in events {
+                if let Some(ref mut h) = hooks {
+                    if let Some(ref mut on_ev) = h.on_event {
+                        let mut control = strata_platform::EventLoopControl::Poll;
+                        on_ev(&event, &mut control, &mut runtime);
+                        if control == strata_platform::EventLoopControl::Exit {
+                            primary_should_close = true;
+                            break;
+                        }
+                    }
                 }
-            }
-            if !cursor_left_this_tick
-                || strata_dom::hooks::current_cursor() != strata_dom::hooks::CursorIcon::Default
-                || runtime.pointer_capture_target.is_some()
-            {
-                runtime.current_cursor = resolved_cursor_at(
-                    &runtime,
-                    runtime.last_mouse_pos.0,
-                    runtime.last_mouse_pos.1,
+
+                if let strata_platform::PlatformEvent::WindowResized { width, height } = event {
+                    presenter.resize(width, height, win.scale_factor());
+                }
+
+                if let strata_platform::PlatformEvent::DoubleClick { button, x, y } = event {
+                    if button == strata_platform::MouseButton::Left {
+                        let region = AppRuntime::hit_test_property(
+                            &runtime.root_blueprint,
+                            &runtime.layout_root,
+                            x,
+                            y,
+                            "data-app-region",
+                        );
+                        let is_drag = region.as_deref() == Some("drag")
+                            || runtime.csd_controller.hit_test(
+                                runtime.viewport_width,
+                                runtime.viewport_height,
+                                x,
+                                y,
+                            ) == strata_platform::CsdHitZone::Titlebar;
+                        if is_drag {
+                            let is_max = win.toggle_maximize();
+                            win.push_event(strata_platform::PlatformEvent::WindowMaximized(is_max));
+                            needs_rebuild = true;
+                        }
+                    }
+                }
+
+                match event {
+                    strata_platform::PlatformEvent::CursorLeft => cursor_left_this_tick = true,
+                    strata_platform::PlatformEvent::MouseMove { .. }
+                    | strata_platform::PlatformEvent::MouseDown { .. }
+                    | strata_platform::PlatformEvent::MouseUp { .. } => {
+                        cursor_left_this_tick = false
+                    }
+                    _ => {}
+                }
+
+                if let strata_platform::PlatformEvent::MouseMove { x, y } = event {
+                    if runtime.poll_window_drag(x, y) {
+                        win.begin_window_drag(x, y);
+                    }
+                }
+
+                let (reb, red, exit) = dispatch_native_platform_event(
+                    &event,
+                    &mut runtime,
+                    &mut compositor,
+                    presenter.software_mut(),
+                    &mut event_handler,
                 );
-            }
-        } else if needs_redraw || window.is_redraw_requested() {
-            // A per-frame draw hook edits the display list, so it forces a fresh compile.
-            let has_draw_hook = hooks.as_ref().is_some_and(|h| h.on_draw.is_some());
-            if needs_redraw || has_draw_hook {
-                runtime.mark_paint_dirty();
-            }
-            if let Some(ref mut h) = hooks {
-                if let Some(ref mut on_draw) = h.on_draw {
-                    on_draw(&mut runtime.display_list);
+                if reb {
+                    needs_rebuild = true;
+                }
+                if red {
+                    needs_redraw = true;
+                }
+                if exit {
+                    primary_should_close = true;
+                    break;
                 }
             }
-            let _ = runtime.render_frame(&mut compositor, &mut presenter, false);
-            let _ = window.present_surface(
-                &presenter.backing_buffer,
-                presenter.width,
-                presenter.height,
-            );
-            if let Some(ref mut h) = hooks {
-                if let Some(ref mut on_frame) = h.on_frame {
-                    let info = AppFrameInfo {
-                        frame_index: runtime.frame_count,
-                        viewport_width: runtime.viewport_width,
-                        viewport_height: runtime.viewport_height,
-                        dpr: runtime.dpr,
-                        command_count: runtime.display_list.commands.len(),
-                        dt: std::time::Duration::ZERO,
-                    };
-                    on_frame(info, &mut runtime);
+
+            if !primary_should_close {
+                let now = std::time::Instant::now();
+                let mut frame_hook_due_in = None;
+                if let Some(ref mut sched) = frame_schedule {
+                    let interval = sched
+                        .interval
+                        .unwrap_or_else(launch::primary_refresh_interval);
+                    if now >= next_frame_hook_at {
+                        let dt = now.saturating_duration_since(last_frame_hook_at);
+                        last_frame_hook_at = now;
+                        let info = AppFrameInfo {
+                            frame_index: runtime.frame_count,
+                            viewport_width: runtime.viewport_width,
+                            viewport_height: runtime.viewport_height,
+                            dpr: runtime.dpr,
+                            command_count: runtime.display_list.commands.len(),
+                            dt,
+                        };
+                        match (sched.on_frame)(info, &mut runtime) {
+                            FrameOutcome::Dirty => {
+                                needs_rebuild = true;
+                                needs_redraw = true;
+                            }
+                            FrameOutcome::RepaintCanvas3D => {
+                                runtime.mark_viewport_3d_dirty();
+                                needs_3d_repaint = true;
+                            }
+                            FrameOutcome::Unchanged => {}
+                        }
+                        next_frame_hook_at = now + interval;
+                    }
+                    frame_hook_due_in = Some(next_frame_hook_at.saturating_duration_since(now));
                 }
+
+                let anim_changed = runtime.poll_animations();
+                let scroll_changed = runtime.poll_smooth_scroll();
+                let caret_changed = runtime.poll_caret_blink();
+                let tooltip_changed = runtime.poll_hover_tooltip();
+                let timers_fired = strata_js::web::tick_timers() > 0;
+                let signals_dirty = strata_dom::reactive::has_dirty_signals();
+                if signals_dirty {
+                    broadcast_signal_dirty = true;
+                }
+                if timers_fired || signals_dirty {
+                    needs_rebuild = true;
+                    needs_redraw = true;
+                }
+                if anim_changed || scroll_changed || caret_changed || tooltip_changed {
+                    needs_redraw = true;
+                }
+                if runtime.poll_retained_3d_dirty() {
+                    needs_3d_repaint = true;
+                }
+
+                if needs_rebuild {
+                    if runtime.sync_dynamic_text() {
+                        if secondary_windows.is_empty() {
+                            let _ = strata_dom::reactive::take_dirty_signals();
+                        }
+                        runtime.mark_paint_dirty();
+                        presenter.present_frame(win, &mut runtime, &mut compositor, false);
+                    } else {
+                        #[cfg(feature = "hot-reload")]
+                        let hot_view = hmr_ctrl.as_ref().and_then(|h| h.render_active_view());
+                        #[cfg(not(feature = "hot-reload"))]
+                        let hot_view: Option<View> = None;
+
+                        if secondary_windows.is_empty() {
+                            let _ = strata_dom::reactive::take_dirty_signals();
+                        }
+                        if let Some(view) = hot_view {
+                            runtime.update_view(view);
+                            presenter.present_frame(win, &mut runtime, &mut compositor, true);
+                        } else if let Some(ref mut f) = root_fn {
+                            runtime.update_root(f);
+                            presenter.present_frame(win, &mut runtime, &mut compositor, true);
+                        } else {
+                            runtime.mark_paint_dirty();
+                            presenter.present_frame(win, &mut runtime, &mut compositor, true);
+                        }
+                    }
+                    if !cursor_left_this_tick
+                        || strata_dom::hooks::current_cursor()
+                            != strata_dom::hooks::CursorIcon::Default
+                        || runtime.pointer_capture_target.is_some()
+                    {
+                        runtime.current_cursor = resolved_cursor_at(
+                            &runtime,
+                            runtime.last_mouse_pos.0,
+                            runtime.last_mouse_pos.1,
+                        );
+                    }
+                } else if needs_redraw || win.is_redraw_requested() {
+                    let has_draw_hook = hooks.as_ref().is_some_and(|h| h.on_draw.is_some());
+                    if needs_redraw || has_draw_hook {
+                        runtime.mark_paint_dirty();
+                    }
+                    if let Some(ref mut h) = hooks {
+                        if let Some(ref mut on_draw) = h.on_draw {
+                            on_draw(&mut runtime.display_list);
+                        }
+                    }
+                    presenter.present_frame(win, &mut runtime, &mut compositor, false);
+                    if let Some(ref mut h) = hooks {
+                        if let Some(ref mut on_frame) = h.on_frame {
+                            let info = AppFrameInfo {
+                                frame_index: runtime.frame_count,
+                                viewport_width: runtime.viewport_width,
+                                viewport_height: runtime.viewport_height,
+                                dpr: runtime.dpr,
+                                command_count: runtime.display_list.commands.len(),
+                                dt: std::time::Duration::ZERO,
+                            };
+                            on_frame(info, &mut runtime);
+                        }
+                    }
+                } else if needs_3d_repaint {
+                    presenter.present_frame(win, &mut runtime, &mut compositor, false);
+                }
+
+                if runtime.current_cursor != last_applied_cursor {
+                    win.set_cursor(runtime.current_cursor);
+                    last_applied_cursor = runtime.current_cursor;
+                }
+
+                consider_wakeup(launch::compute_next_wakeup(
+                    &runtime,
+                    frame_hook_due_in,
+                    uncapped_present,
+                ));
             }
         }
 
-        if runtime.current_cursor != last_applied_cursor {
-            window.set_cursor(runtime.current_cursor);
-            last_applied_cursor = runtime.current_cursor;
+        if primary_should_close {
+            primary_window = None;
+        }
+
+        // Pump secondary windows spawned via `open_window`.
+        drain_pending_secondary_native_windows(&mut secondary_windows);
+        let mut idx = 0usize;
+        while idx < secondary_windows.len() {
+            let (alive, sec_dirty, sec_due) =
+                secondary_windows[idx].tick(broadcast_signal_dirty);
+            if sec_dirty {
+                broadcast_signal_dirty = true;
+            }
+            if alive {
+                consider_wakeup(sec_due);
+                idx += 1;
+            } else {
+                let mut closed = secondary_windows.remove(idx);
+                closed.on_close();
+            }
+        }
+        if !secondary_windows.is_empty() && broadcast_signal_dirty {
+            let _ = strata_dom::reactive::take_dirty_signals();
+        }
+
+        if primary_window.is_none() && secondary_windows.is_empty() {
+            break;
         }
 
         frames_presented += 1;
         if max_headless_frames.is_none() {
-            let is_active = anim_changed
-                || scroll_changed
-                || caret_changed
-                || timers_fired
-                || needs_rebuild
-                || needs_redraw;
-            std::thread::sleep(runtime.compute_idle_sleep(is_active));
+            match next_wakeup {
+                Some(d) if d.is_zero() => {
+                    // Active animation / uncapped PresentMode::Immediate or Mailbox: yield without
+                    // imposing an artificial 16 ms sleep cap.
+                    std::thread::yield_now();
+                }
+                Some(d) => {
+                    // Cap single sleep quantum at 16 ms so OS input events remain responsive.
+                    std::thread::sleep(d.min(std::time::Duration::from_millis(16)));
+                }
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            }
         }
     }
 
@@ -757,7 +1372,7 @@ where
 #[cfg(target_os = "linux")]
 /// Launches an interactive native X11 desktop window on Linux with a custom event hook.
 pub fn launch_x11_with_events<F, E>(
-    mut root_fn: F,
+    root_fn: F,
     config: WindowConfig,
     event_handler: E,
 ) -> Result<(), String>
@@ -765,27 +1380,51 @@ where
     F: FnMut() -> View + 'static,
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
 {
+    launch_x11_with_frame(root_fn, config, event_handler, None, |_, _| {
+        FrameOutcome::Unchanged
+    })
+}
+
+#[cfg(target_os = "linux")]
+/// Launches an interactive native X11 desktop window with hardware `wgpu::Surface` swapchain,
+/// custom event hook, and periodic `on_frame` scheduler.
+pub fn launch_x11_with_frame<F, E, H>(
+    mut root_fn: F,
+    config: WindowConfig,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: H,
+) -> Result<(), String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
+{
     println!(
         "[+] Launching Strata Native Desktop Window on X11: \"{}\"...",
         config.title
     );
-    let x11_window = strata_platform::x11_window::X11Window::new(config.clone())?;
+    let x11_window = strata_platform::x11_window::X11Window::new_for_gpu(config.clone())?;
     let view = strata_dom::with_root_component_scope(&mut root_fn);
     let width = config.width as f32;
     let height = config.height as f32;
     let mut runtime = AppRuntime::new(view, width, height, 1.0);
     runtime.apply_window_config(&config);
-    let presenter =
-        SoftwareSurfacePresenter::new(config.width, config.height, SwapchainFormat::Bgra8Unorm);
+    let presenter = NativeFramePresenter::for_window(&x11_window, &config);
     let compositor = SwapchainCompositor::new(config.width, config.height, 1.0);
 
-    run_native_surface_window_loop(
+    run_native_surface_window_loop_with_frame(
         x11_window,
         Some(root_fn),
         runtime,
         compositor,
         presenter,
+        config.present_mode,
         event_handler,
+        Some(NativeFrameSchedule {
+            interval,
+            on_frame: Box::new(on_frame),
+        }),
         None,
     )
 }
@@ -802,13 +1441,33 @@ where
 #[cfg(target_os = "linux")]
 /// Launches an interactive native Wayland desktop window on Linux with a custom event hook.
 pub fn launch_wayland_with_events<F, E>(
-    mut root_fn: F,
+    root_fn: F,
     config: WindowConfig,
     event_handler: E,
 ) -> Result<(), String>
 where
     F: FnMut() -> View + 'static,
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+{
+    launch_wayland_with_frame(root_fn, config, event_handler, None, |_, _| {
+        FrameOutcome::Unchanged
+    })
+}
+
+#[cfg(target_os = "linux")]
+/// Launches an interactive native Wayland desktop window on Linux with custom event hook
+/// and periodic `on_frame` scheduler.
+pub fn launch_wayland_with_frame<F, E, H>(
+    mut root_fn: F,
+    config: WindowConfig,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: H,
+) -> Result<(), String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
 {
     println!(
         "[+] Launching Strata Native Desktop Window on Wayland: \"{}\"...",
@@ -821,17 +1480,21 @@ where
     let dpr = wayland_window.scale_factor();
     let mut runtime = AppRuntime::new(view, width, height, dpr);
     runtime.apply_window_config(&config);
-    let presenter =
-        SoftwareSurfacePresenter::new(config.width, config.height, SwapchainFormat::Bgra8Unorm);
+    let presenter = NativeFramePresenter::for_window(&wayland_window, &config);
     let compositor = SwapchainCompositor::new(config.width, config.height, dpr);
 
-    run_native_surface_window_loop(
+    run_native_surface_window_loop_with_frame(
         wayland_window,
         Some(root_fn),
         runtime,
         compositor,
         presenter,
+        config.present_mode,
         event_handler,
+        Some(NativeFrameSchedule {
+            interval,
+            on_frame: Box::new(on_frame),
+        }),
         None,
     )
 }
@@ -848,7 +1511,7 @@ where
 #[cfg(windows)]
 /// Launches an interactive native Win32 desktop window on Windows with a custom event hook.
 pub fn launch_win32_with_events<F, E>(
-    mut root_fn: F,
+    root_fn: F,
     config: WindowConfig,
     event_handler: E,
 ) -> Result<(), String>
@@ -856,28 +1519,52 @@ where
     F: FnMut() -> View + 'static,
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
 {
+    launch_win32_with_frame(root_fn, config, event_handler, None, |_, _| {
+        FrameOutcome::Unchanged
+    })
+}
+
+#[cfg(windows)]
+/// Launches an interactive native Win32 desktop window with hardware `wgpu::Surface` swapchain,
+/// custom event hook, and periodic `on_frame` scheduler.
+pub fn launch_win32_with_frame<F, E, H>(
+    mut root_fn: F,
+    config: WindowConfig,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: H,
+) -> Result<(), String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
+{
     println!(
         "[+] Launching Strata Native Desktop Window on Windows (Win32): \"{}\"...",
         config.title
     );
     let win32_window = strata_platform::Win32Window::new(config.clone())?;
-    let view = strata_dom::with_root_component_scope(|| root_fn());
+    let view = strata_dom::with_root_component_scope(&mut root_fn);
     let width = config.width as f32;
     let height = config.height as f32;
     let dpr = win32_window.scale_factor();
     let mut runtime = AppRuntime::new(view, width, height, dpr);
     runtime.apply_window_config(&config);
-    let presenter =
-        SoftwareSurfacePresenter::new(config.width, config.height, SwapchainFormat::Bgra8Unorm);
+    let presenter = NativeFramePresenter::for_window(&win32_window, &config);
     let compositor = SwapchainCompositor::new(config.width, config.height, dpr);
 
-    run_native_surface_window_loop(
+    run_native_surface_window_loop_with_frame(
         win32_window,
         Some(root_fn),
         runtime,
         compositor,
         presenter,
+        config.present_mode,
         event_handler,
+        Some(NativeFrameSchedule {
+            interval,
+            on_frame: Box::new(on_frame),
+        }),
         None,
     )
 }
@@ -894,7 +1581,7 @@ where
 #[cfg(target_os = "macos")]
 /// Launches an interactive native macOS Cocoa desktop window with a custom event hook.
 pub fn launch_macos_with_events<F, E>(
-    mut root_fn: F,
+    root_fn: F,
     config: WindowConfig,
     event_handler: E,
 ) -> Result<(), String>
@@ -902,28 +1589,52 @@ where
     F: FnMut() -> View + 'static,
     E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
 {
+    launch_macos_with_frame(root_fn, config, event_handler, None, |_, _| {
+        FrameOutcome::Unchanged
+    })
+}
+
+#[cfg(target_os = "macos")]
+/// Launches an interactive native macOS Cocoa desktop window with hardware Metal/`wgpu::Surface`
+/// swapchain, custom event hook, and periodic `on_frame` scheduler.
+pub fn launch_macos_with_frame<F, E, H>(
+    mut root_fn: F,
+    config: WindowConfig,
+    event_handler: E,
+    interval: Option<std::time::Duration>,
+    on_frame: H,
+) -> Result<(), String>
+where
+    F: FnMut() -> View + 'static,
+    E: FnMut(&strata_platform::PlatformEvent, &mut AppRuntime) -> bool + 'static,
+    H: FnMut(AppFrameInfo, &mut AppRuntime) -> FrameOutcome + 'static,
+{
     println!(
         "[+] Launching Strata Native Desktop Window on macOS (Cocoa): \"{}\"...",
         config.title
     );
     let macos_window = strata_platform::MacOsWindow::new(config.clone())?;
-    let view = strata_dom::with_root_component_scope(|| root_fn());
+    let view = strata_dom::with_root_component_scope(&mut root_fn);
     let width = config.width as f32;
     let height = config.height as f32;
     let dpr = macos_window.scale_factor();
     let mut runtime = AppRuntime::new(view, width, height, dpr);
     runtime.apply_window_config(&config);
-    let presenter =
-        SoftwareSurfacePresenter::new(config.width, config.height, SwapchainFormat::Bgra8Unorm);
+    let presenter = NativeFramePresenter::for_window(&macos_window, &config);
     let compositor = SwapchainCompositor::new(config.width, config.height, dpr);
 
-    run_native_surface_window_loop(
+    run_native_surface_window_loop_with_frame(
         macos_window,
         Some(root_fn),
         runtime,
         compositor,
         presenter,
+        config.present_mode,
         event_handler,
+        Some(NativeFrameSchedule {
+            interval,
+            on_frame: Box::new(on_frame),
+        }),
         None,
     )
 }

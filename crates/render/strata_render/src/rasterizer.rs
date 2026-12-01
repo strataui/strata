@@ -1559,6 +1559,13 @@ impl FrameBuffer {
                         Some(effective_clip),
                     );
                 }
+                DrawCommand::DrawGpuSurface { bounds, callback } => {
+                    let tb = transform_rect_fn(*bounds);
+                    if tb.width > 0.0 && tb.height > 0.0 {
+                        let mut ctx = crate::custom_shader::GpuRenderContext::new(tb, 0.0, 0);
+                        callback.invoke(&mut ctx);
+                    }
+                }
                 DrawCommand::DrawTextFragments { fragments } => {
                     for frag in fragments {
                         if !frag.text.is_empty() {

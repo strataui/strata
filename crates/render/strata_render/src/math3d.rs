@@ -514,7 +514,12 @@ impl Ray3D {
         }
     }
 
-    /// Unprojects screen coordinates into a world-space Ray3D.
+    /// Unprojects screen coordinates into a world-space [`Ray3D`].
+    ///
+    /// Unprojects both the near (`ndc_z = 0.0`) and far (`ndc_z = 1.0`) clip planes
+    /// (matching the `[0, 1]` NDC depth range used by `Mat4::perspective` and
+    /// `Mat4::orthographic`), so both perspective and orthographic cameras produce
+    /// geometrically exact ray origins and directions.
     pub fn unproject(
         screen_x: f32,
         screen_y: f32,
@@ -523,20 +528,93 @@ impl Ray3D {
         inv_proj: &Mat4,
         inv_view: &Mat4,
     ) -> Self {
+        let vw = viewport_w.max(1e-6);
+        let vh = viewport_h.max(1e-6);
         // Normalized Device Coordinates (NDC) in range [-1, 1]
-        let ndc_x = (2.0 * screen_x / viewport_w) - 1.0;
-        let ndc_y = 1.0 - (2.0 * screen_y / viewport_h);
+        let ndc_x = (2.0 * screen_x / vw) - 1.0;
+        let ndc_y = 1.0 - (2.0 * screen_y / vh);
 
-        // Camera position in world space (eye)
-        let eye = inv_view.transform_point(Vec3::ZERO);
+        // Near plane point (ndc_z = 0.0) in world space
+        let near_ndc = Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let near_view = inv_proj.transform_vec4(near_ndc);
+        let near_world = inv_view.transform_vec4(near_view);
+        let near_w = if near_world.w.abs() > 1e-12 {
+            near_world.w
+        } else {
+            1.0
+        };
+        let p_near = near_world.xyz() / near_w;
 
-        // Far plane point in world space
+        // Far plane point (ndc_z = 1.0) in world space
         let far_ndc = Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
         let far_view = inv_proj.transform_vec4(far_ndc);
         let far_world = inv_view.transform_vec4(far_view);
-        let p_far = far_world.xyz() / far_world.w;
+        let far_w = if far_world.w.abs() > 1e-12 {
+            far_world.w
+        } else {
+            1.0
+        };
+        let p_far = far_world.xyz() / far_w;
 
-        let dir = (p_far - eye).normalize();
-        Self::new(eye, dir)
+        Self::new(p_near, p_far - p_near)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray3d_unproject_perspective_center_and_corners() {
+        let eye = Vec3::new(0.0, 0.0, 10.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let near = 0.5;
+        let proj = Mat4::perspective(std::f32::consts::FRAC_PI_2, 1.0, near, 100.0);
+        let inv_view = view.inverse().expect("invertible view");
+        let inv_proj = proj.inverse().expect("invertible proj");
+
+        let center = Ray3D::unproject(400.0, 300.0, 800.0, 600.0, &inv_proj, &inv_view);
+        assert!((center.origin.x).abs() < 1e-4);
+        assert!((center.origin.y).abs() < 1e-4);
+        assert!((center.origin.z - (eye.z - near)).abs() < 1e-4);
+        assert!((center.direction.z - (-1.0)).abs() < 1e-4);
+
+        let top_right = Ray3D::unproject(800.0, 0.0, 800.0, 600.0, &inv_proj, &inv_view);
+        assert!(top_right.direction.x > 0.4);
+        assert!(top_right.direction.y > 0.4);
+        assert!(top_right.direction.z < -0.4);
+    }
+
+    #[test]
+    fn ray3d_unproject_orthographic_parallel_rays_with_world_offsets() {
+        let eye = Vec3::new(0.0, 0.0, 20.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let proj = Mat4::orthographic(-10.0, 10.0, -5.0, 5.0, 1.0, 100.0);
+        let inv_view = view.inverse().expect("invertible view");
+        let inv_proj = proj.inverse().expect("invertible proj");
+
+        let center = Ray3D::unproject(400.0, 300.0, 800.0, 600.0, &inv_proj, &inv_view);
+        assert!((center.origin.x - 0.0).abs() < 1e-4);
+        assert!((center.origin.y - 0.0).abs() < 1e-4);
+        assert!((center.origin.z - 19.0).abs() < 1e-4);
+        assert!((center.direction.x).abs() < 1e-4);
+        assert!((center.direction.y).abs() < 1e-4);
+        assert!((center.direction.z - (-1.0)).abs() < 1e-4);
+
+        // Top-right corner must map to world (+10, +5, 19) with identical parallel -Z direction
+        let top_right = Ray3D::unproject(800.0, 0.0, 800.0, 600.0, &inv_proj, &inv_view);
+        assert!((top_right.origin.x - 10.0).abs() < 1e-4);
+        assert!((top_right.origin.y - 5.0).abs() < 1e-4);
+        assert!((top_right.origin.z - 19.0).abs() < 1e-4);
+        assert!((top_right.direction.x).abs() < 1e-4);
+        assert!((top_right.direction.y).abs() < 1e-4);
+        assert!((top_right.direction.z - (-1.0)).abs() < 1e-4);
+
+        // Bottom-left corner must map to world (-10, -5, 19) with identical parallel -Z direction
+        let bottom_left = Ray3D::unproject(0.0, 600.0, 800.0, 600.0, &inv_proj, &inv_view);
+        assert!((bottom_left.origin.x - (-10.0)).abs() < 1e-4);
+        assert!((bottom_left.origin.y - (-5.0)).abs() < 1e-4);
+        assert!((bottom_left.origin.z - 19.0).abs() < 1e-4);
+        assert!((bottom_left.direction.z - (-1.0)).abs() < 1e-4);
     }
 }

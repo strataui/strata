@@ -4,7 +4,70 @@
 //! and geometric zooming with pole gimbal-lock prevention.
 
 use crate::math3d::{Mat4, Vec3};
-use crate::scene3d::Camera3D;
+use crate::scene3d::{Camera3D, Scene3D};
+
+/// Configurable world up axis for [`OrbitControls`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum OrbitUpAxis {
+    /// Standard graphics `+Y` up (default).
+    #[default]
+    YUp,
+    /// Engineering / CAD / GIS / robotics `+Z` up.
+    ZUp,
+    /// Arbitrary custom world up direction (normalized automatically).
+    Custom(Vec3),
+}
+
+impl OrbitUpAxis {
+    /// Returns the normalized up vector.
+    #[inline]
+    pub fn up_vec(self) -> Vec3 {
+        match self {
+            Self::YUp => Vec3::new(0.0, 1.0, 0.0),
+            Self::ZUp => Vec3::new(0.0, 0.0, 1.0),
+            Self::Custom(v) => {
+                let len = v.length();
+                if len > 1e-6 {
+                    v / len
+                } else {
+                    Vec3::new(0.0, 1.0, 0.0)
+                }
+            }
+        }
+    }
+
+    /// Returns a right-handed orthonormal spherical basis `(right, up, forward_ref)` where
+    /// `right.cross(up) == forward_ref`.
+    ///
+    /// - `YUp`: `(+X, +Y, +Z)`
+    /// - `ZUp`: `(+X, +Z, -Y)` (orbiting around `+Z` with `+X` right and `theta = 0` looking `+Y`)
+    #[inline]
+    pub fn basis(self) -> (Vec3, Vec3, Vec3) {
+        match self {
+            Self::YUp => (
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+            Self::ZUp => (
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, -1.0, 0.0),
+            ),
+            Self::Custom(_) => {
+                let up = self.up_vec();
+                let ref_axis = if up.z.abs() < 0.9 {
+                    Vec3::new(0.0, 0.0, 1.0)
+                } else {
+                    Vec3::new(1.0, 0.0, 0.0)
+                };
+                let right = up.cross(ref_axis).normalize();
+                let forward_ref = right.cross(up).normalize();
+                (right, up, forward_ref)
+            }
+        }
+    }
+}
 
 /// Active mouse or pointer drag interaction mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,6 +94,19 @@ pub struct OrbitControls {
     target_theta: f32,
     target_center: Vec3,
 
+    /// World up axis used for polar/azimuthal orbit and screen-space panning (`+Y` by default).
+    pub up_axis: OrbitUpAxis,
+
+    /// Magnification zoom factor applied to [`Camera3D::Orthographic`] frustum bounds (`1.0` = base bounds, `> 1.0` = zoomed in).
+    pub ortho_zoom: f32,
+    target_ortho_zoom: f32,
+    /// Minimum orthographic zoom factor (`0.05` default).
+    pub min_ortho_zoom: f32,
+    /// Maximum orthographic zoom factor (`100.0` default).
+    pub max_ortho_zoom: f32,
+    /// Base orthographic frustum `[left, right, top, bottom]` captured from [`Camera3D::Orthographic`].
+    ortho_base_bounds: Option<[f32; 4]>,
+
     // Limits and tuning
     pub min_distance: f32,
     pub max_distance: f32,
@@ -55,16 +131,25 @@ impl Default for OrbitControls {
 }
 
 impl OrbitControls {
-    /// Creates OrbitControls initialized from target focus point and camera eye position.
+    /// Creates OrbitControls initialized from target focus point and camera eye position (`+Y` up).
     pub fn new_with_target_and_eye(target: Vec3, eye: Vec3) -> Self {
+        Self::new_with_target_and_eye_up(target, eye, OrbitUpAxis::YUp)
+    }
+
+    /// Creates OrbitControls initialized from target focus point, eye position, and explicit [`OrbitUpAxis`].
+    pub fn new_with_target_and_eye_up(target: Vec3, eye: Vec3, up_axis: OrbitUpAxis) -> Self {
+        let (e_right, e_up, e_fwd) = up_axis.basis();
         let offset = eye - target;
         let radius = offset.length().max(0.1);
+        let comp_u = offset.dot(e_up);
+        let comp_r = offset.dot(e_right);
+        let comp_f = offset.dot(e_fwd);
         let phi = if radius > 1e-5 {
-            (offset.y / radius).clamp(-1.0, 1.0).acos()
+            (comp_u / radius).clamp(-1.0, 1.0).acos()
         } else {
             std::f32::consts::FRAC_PI_2
         };
-        let theta = offset.x.atan2(offset.z);
+        let theta = comp_r.atan2(comp_f);
 
         Self {
             radius,
@@ -75,6 +160,12 @@ impl OrbitControls {
             target_phi: phi,
             target_theta: theta,
             target_center: target,
+            up_axis,
+            ortho_zoom: 1.0,
+            target_ortho_zoom: 1.0,
+            min_ortho_zoom: 0.05,
+            max_ortho_zoom: 100.0,
+            ortho_base_bounds: None,
             min_distance: 0.2,
             max_distance: 2000.0,
             min_polar_angle: 0.01,
@@ -90,35 +181,107 @@ impl OrbitControls {
         }
     }
 
-    /// Initializes OrbitControls from an existing Camera3D.
+    /// Initializes OrbitControls from an existing [`Camera3D`] (`+Y` up).
     pub fn from_camera(camera: &Camera3D) -> Self {
+        Self::from_camera_with_up(camera, OrbitUpAxis::YUp)
+    }
+
+    /// Initializes OrbitControls from an existing [`Camera3D`] and world [`OrbitUpAxis`].
+    pub fn from_camera_with_up(camera: &Camera3D, up_axis: OrbitUpAxis) -> Self {
         match camera {
             Camera3D::Perspective {
-                position, target, ..
-            }
-            | Camera3D::Orthographic {
                 position, target, ..
             } => {
                 let eye = Vec3::new(position[0], position[1], position[2]);
                 let tgt = Vec3::new(target[0], target[1], target[2]);
-                Self::new_with_target_and_eye(tgt, eye)
+                Self::new_with_target_and_eye_up(tgt, eye, up_axis)
+            }
+            Camera3D::Orthographic {
+                left,
+                right,
+                top,
+                bottom,
+                position,
+                target,
+                ..
+            } => {
+                let eye = Vec3::new(position[0], position[1], position[2]);
+                let tgt = Vec3::new(target[0], target[1], target[2]);
+                let mut ctrl = Self::new_with_target_and_eye_up(tgt, eye, up_axis);
+                ctrl.ortho_base_bounds = Some([*left, *right, *top, *bottom]);
+                ctrl
             }
         }
+    }
+
+    /// Initializes OrbitControls from a [`Scene3D`], inferring [`OrbitUpAxis`] from `scene.camera_up()`.
+    pub fn from_scene(scene: &Scene3D) -> Self {
+        let up_axis = match scene.camera_up() {
+            Some([x, y, z]) => {
+                let v = Vec3::new(x as f32, y as f32, z as f32);
+                let len = v.length();
+                if len <= 1e-6 {
+                    OrbitUpAxis::YUp
+                } else {
+                    let u = v / len;
+                    if (u.y - 1.0).abs() < 1e-4 && u.x.abs() < 1e-4 && u.z.abs() < 1e-4 {
+                        OrbitUpAxis::YUp
+                    } else if (u.z - 1.0).abs() < 1e-4 && u.x.abs() < 1e-4 && u.y.abs() < 1e-4 {
+                        OrbitUpAxis::ZUp
+                    } else {
+                        OrbitUpAxis::Custom(u)
+                    }
+                }
+            }
+            None => OrbitUpAxis::YUp,
+        };
+        Self::from_camera_with_up(&scene.camera, up_axis)
+    }
+
+    /// Changes the world up axis while preserving the current eye and target positions.
+    pub fn set_up_axis(&mut self, up_axis: OrbitUpAxis) {
+        let eye = self.eye_position();
+        let (e_right, e_up, e_fwd) = up_axis.basis();
+        let offset = eye - self.target;
+        let radius = offset.length().max(self.min_distance.max(0.1));
+        let phi = (offset.dot(e_up) / radius)
+            .clamp(-1.0, 1.0)
+            .acos()
+            .clamp(self.min_polar_angle, self.max_polar_angle);
+        let theta = offset.dot(e_right).atan2(offset.dot(e_fwd));
+        self.up_axis = up_axis;
+        self.radius = radius;
+        self.phi = phi;
+        self.theta = theta;
+        self.target_radius = radius;
+        self.target_phi = phi;
+        self.target_theta = theta;
+    }
+
+    /// Builder helper setting the world up axis while preserving current eye/target.
+    pub fn with_up_axis(mut self, up_axis: OrbitUpAxis) -> Self {
+        self.set_up_axis(up_axis);
+        self
+    }
+
+    /// Sets the base orthographic frustum `[left, right, top, bottom]` scaled by `ortho_zoom`.
+    pub fn set_ortho_bounds(&mut self, left: f32, right: f32, top: f32, bottom: f32) {
+        self.ortho_base_bounds = Some([left, right, top, bottom]);
     }
 
     /// Computes the current 3D eye position in Cartesian coordinates.
     #[inline]
     pub fn eye_position(&self) -> Vec3 {
+        let (e_right, e_up, e_fwd) = self.up_axis.basis();
         let sin_phi = self.phi.sin();
         let cos_phi = self.phi.cos();
         let sin_theta = self.theta.sin();
         let cos_theta = self.theta.cos();
 
-        Vec3::new(
-            self.target.x + self.radius * sin_phi * sin_theta,
-            self.target.y + self.radius * cos_phi,
-            self.target.z + self.radius * sin_phi * cos_theta,
-        )
+        self.target
+            + e_right * (self.radius * sin_phi * sin_theta)
+            + e_up * (self.radius * cos_phi)
+            + e_fwd * (self.radius * sin_phi * cos_theta)
     }
 
     /// Rotates azimuthal (theta) and polar (phi) angles by given deltas.
@@ -133,14 +296,17 @@ impl OrbitControls {
         }
     }
 
-    /// Zooms camera radius by multiplicative factor or wheel delta.
+    /// Zooms camera radius (perspective) and orthographic frustum zoom factor (orthographic).
     pub fn zoom_delta(&mut self, delta: f32) {
-        let factor = 1.0 - delta * 0.1 * self.zoom_speed;
+        let factor = (1.0 - delta * 0.1 * self.zoom_speed).clamp(0.1, 10.0);
         self.target_radius =
             (self.target_radius * factor).clamp(self.min_distance, self.max_distance);
+        self.target_ortho_zoom =
+            (self.target_ortho_zoom / factor).clamp(self.min_ortho_zoom, self.max_ortho_zoom);
 
         if !self.enable_damping {
             self.radius = self.target_radius;
+            self.ortho_zoom = self.target_ortho_zoom;
         }
     }
 
@@ -155,16 +321,27 @@ impl OrbitControls {
     ) {
         let eye = self.eye_position();
         let forward = (self.target - eye).normalize();
-        let right = forward.cross(Vec3::UP).normalize();
+        let world_up = self.up_axis.up_vec();
+        let mut right = forward.cross(world_up);
+        if right.length_squared() < 1e-6 {
+            let (basis_r, _, _) = self.up_axis.basis();
+            right = basis_r;
+        } else {
+            right = right.normalize();
+        }
         let up = right.cross(forward).normalize();
 
-        let fov_rad = fov_degrees.to_radians();
-        let factor = 2.0 * self.radius * (fov_rad * 0.5).tan();
-        let dx = (-delta_x / viewport_width.max(1.0))
-            * factor
-            * (viewport_width / viewport_height.max(1.0))
-            * self.pan_speed;
-        let dy = (delta_y / viewport_height.max(1.0)) * factor * self.pan_speed;
+        let (span_x, span_y) = if let Some([l, r, t, b]) = self.ortho_base_bounds {
+            let zoom = self.ortho_zoom.max(1e-4);
+            ((r - l).abs() / zoom, (t - b).abs() / zoom)
+        } else {
+            let fov_rad = fov_degrees.to_radians();
+            let factor = 2.0 * self.radius * (fov_rad * 0.5).tan();
+            (factor * (viewport_width / viewport_height.max(1.0)), factor)
+        };
+
+        let dx = (-delta_x / viewport_width.max(1.0)) * span_x * self.pan_speed;
+        let dy = (delta_y / viewport_height.max(1.0)) * span_y * self.pan_speed;
 
         let pan_offset = right * dx + up * dy;
         self.target_center = self.target_center + pan_offset;
@@ -240,30 +417,62 @@ impl OrbitControls {
 
         let alpha = (self.damping_factor * (dt / 0.016)).clamp(0.01, 1.0);
         self.radius += (self.target_radius - self.radius) * alpha;
+        self.ortho_zoom += (self.target_ortho_zoom - self.ortho_zoom) * alpha;
         self.phi += (self.target_phi - self.phi) * alpha;
         self.theta += (self.target_theta - self.theta) * alpha;
         self.target = self.target.lerp(self.target_center, alpha);
     }
 
-    /// Writes updated eye position and target back to a Camera3D.
+    /// Writes updated eye position, target, and (for orthographic cameras) zoomed frustum bounds
+    /// back to a [`Camera3D`].
     pub fn update_camera(&self, camera: &mut Camera3D) {
         let eye = self.eye_position();
         match camera {
             Camera3D::Perspective {
                 position, target, ..
-            }
-            | Camera3D::Orthographic {
-                position, target, ..
             } => {
                 *position = [eye.x, eye.y, eye.z];
                 *target = [self.target.x, self.target.y, self.target.z];
             }
+            Camera3D::Orthographic {
+                left,
+                right,
+                top,
+                bottom,
+                position,
+                target,
+                ..
+            } => {
+                *position = [eye.x, eye.y, eye.z];
+                *target = [self.target.x, self.target.y, self.target.z];
+                let [bl, br, bt, bb] = self
+                    .ortho_base_bounds
+                    .unwrap_or([*left, *right, *top, *bottom]);
+                let zoom = self.ortho_zoom.max(1e-4);
+                let cx = 0.5 * (bl + br);
+                let cy = 0.5 * (bt + bb);
+                let half_w = 0.5 * (br - bl) / zoom;
+                let half_h = 0.5 * (bt - bb) / zoom;
+                *left = cx - half_w;
+                *right = cx + half_w;
+                *bottom = cy - half_h;
+                *top = cy + half_h;
+            }
+        }
+    }
+
+    /// Writes updated camera pose, orthographic frustum zoom, and configured up vector to `scene`.
+    pub fn update_scene(&self, scene: &mut Scene3D) {
+        self.update_camera(&mut scene.camera);
+        if self.up_axis != OrbitUpAxis::YUp {
+            let u = self.up_axis.up_vec();
+            scene.set_camera_up(Some([u.x as f64, u.y as f64, u.z as f64]));
         }
     }
 
     /// Computes the look-at view matrix corresponding to the current camera state.
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at(self.eye_position(), self.target, Vec3::UP)
+        Mat4::look_at(self.eye_position(), self.target, self.up_axis.up_vec())
     }
 }
 
@@ -325,5 +534,72 @@ mod tests {
 
         controls.pan_by(50.0, 0.0, 800.0, 600.0, 60.0);
         assert_ne!(controls.target, orig_target);
+    }
+
+    #[test]
+    fn test_orbit_controls_z_up_orbit_and_pan() {
+        let target = Vec3::ZERO;
+        let eye = Vec3::new(0.0, -10.0, 4.0);
+        let mut controls = OrbitControls::new_with_target_and_eye_up(target, eye, OrbitUpAxis::ZUp);
+        controls.enable_damping = false;
+
+        let roundtrip = controls.eye_position();
+        assert!((roundtrip.x - eye.x).abs() < 1e-4);
+        assert!((roundtrip.y - eye.y).abs() < 1e-4);
+        assert!((roundtrip.z - eye.z).abs() < 1e-4);
+
+        // Azimuthal rotation around +Z must keep eye.z constant!
+        controls.rotate_by(std::f32::consts::FRAC_PI_2, 0.0);
+        let rotated = controls.eye_position();
+        assert!((rotated.z - eye.z).abs() < 1e-4);
+        assert!(rotated.x > 5.0);
+
+        // Vertical screen pan must move target along +Z (not +Y) when looking horizontally
+        let mut horiz = OrbitControls::new_with_target_and_eye_up(
+            Vec3::ZERO,
+            Vec3::new(0.0, -10.0, 0.0),
+            OrbitUpAxis::ZUp,
+        );
+        horiz.enable_damping = false;
+        horiz.pan_by(0.0, 100.0, 800.0, 600.0, 60.0);
+        assert!(horiz.target.z.abs() > 0.1, "Z-up vertical pan should shift Z");
+        assert!(horiz.target.y.abs() < 1e-4, "Z-up vertical pan should not drift Y");
+    }
+
+    #[test]
+    fn test_orbit_controls_orthographic_zoom_scales_frustum() {
+        let mut cam = Camera3D::Orthographic {
+            left: -20.0,
+            right: 20.0,
+            top: 15.0,
+            bottom: -15.0,
+            near: 0.1,
+            far: 500.0,
+            position: [0.0, 0.0, 50.0],
+            target: [0.0, 0.0, 0.0],
+        };
+        let mut controls = OrbitControls::from_camera(&cam);
+        controls.enable_damping = false;
+
+        // Zoom in (positive delta => factor = 0.5 => ortho_zoom = 2.0 => half frustum size)
+        controls.zoom_delta(5.0);
+        assert!((controls.ortho_zoom - 2.0).abs() < 1e-4);
+        controls.update_camera(&mut cam);
+
+        match cam {
+            Camera3D::Orthographic {
+                left,
+                right,
+                top,
+                bottom,
+                ..
+            } => {
+                assert!((left - (-10.0)).abs() < 1e-4);
+                assert!((right - 10.0).abs() < 1e-4);
+                assert!((top - 7.5).abs() < 1e-4);
+                assert!((bottom - (-7.5)).abs() < 1e-4);
+            }
+            _ => panic!("expected orthographic camera"),
+        }
     }
 }

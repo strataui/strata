@@ -12,10 +12,9 @@ static CLIPBOARD_BRIDGE_INIT: std::sync::Once = std::sync::Once::new();
 /// so `<input>`, `<textarea>`, and external widgets like `strata-editor` share one clipboard.
 pub(crate) fn ensure_clipboard_bridge_registered() {
     CLIPBOARD_BRIDGE_INIT.call_once(|| {
-        #[cfg(target_os = "linux")]
         strata_dom::clipboard::register_system_clipboard_bridge(
-            strata_platform::gtk_get_clipboard_text,
-            strata_platform::gtk_set_clipboard_text,
+            strata_platform::get_clipboard_text,
+            strata_platform::set_clipboard_text,
         );
     });
 }

@@ -37,6 +37,7 @@ pub mod ios_window;
 pub mod macos_window;
 pub mod mcp_cursor;
 pub mod menu;
+pub mod native_controls;
 pub mod notifications;
 pub mod print;
 pub mod raw_abi;
@@ -174,6 +175,11 @@ pub use gtk_window::{
     gtk_set_gpu_2d_enabled, gtk_set_ime_cursor_location, gtk_set_ime_surrounding_text,
     gtk_set_pending_scroll_blit, gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos,
     gtk_toggle_maximize, gtk_warp_cursor,
+    gtk_active_window_id, gtk_begin_window_drag_by_id, gtk_close_window, gtk_focus_window_by_id,
+    gtk_is_fullscreen, gtk_is_window_fullscreen, gtk_is_window_maximized, gtk_live_window_count,
+    gtk_minimize_window, gtk_notify_all_windows_dirty, gtk_set_title, gtk_set_window_title,
+    gtk_spawn_secondary_window, gtk_toggle_fullscreen, gtk_toggle_maximize_window,
+    gtk_toggle_window_fullscreen,
     init_pango_text_measurement, launch_gtk_window, launch_gtk_window_with_config,
     launch_gtk_window_with_scheduler, pango_font_metrics, pango_measure_styled_text,
     pango_measure_styled_text_family, pango_measure_text, pango_measure_text_family,
@@ -280,10 +286,252 @@ pub fn init_pango_text_measurement() {
     // Graceful no-op fallback when built without GTK/Pango
 }
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
-pub fn gtk_begin_window_drag(_x: f32, _y: f32) {}
+pub fn gtk_begin_window_drag(x: f32, y: f32) {
+    native_controls::begin_active_window_drag(x, y);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_begin_window_drag_by_id(id: WindowId, x: f32, y: f32) {
+    native_controls::begin_window_drag_by_id(id, x, y);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_live_window_count() -> usize {
+    native_controls::live_native_window_count()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_active_window_id() -> Option<WindowId> {
+    native_controls::active_native_window_id()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_window_title(id: WindowId, title: &str) {
+    native_controls::set_window_title(id, title);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_title(title: &str) {
+    native_controls::set_active_window_title(title);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_minimize() {
+    native_controls::minimize_active_window();
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_minimize_window(id: WindowId) {
+    native_controls::minimize_window(id);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_toggle_maximize() -> bool {
+    native_controls::toggle_maximize_active_window()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_toggle_maximize_window(id: WindowId) -> bool {
+    native_controls::toggle_maximize_window(id)
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_is_window_maximized(id: WindowId) -> bool {
+    native_controls::is_window_maximized(id)
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_toggle_window_fullscreen(id: WindowId) -> bool {
+    native_controls::toggle_window_fullscreen(id)
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_toggle_fullscreen() -> bool {
+    native_controls::toggle_active_window_fullscreen()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_is_window_fullscreen(id: WindowId) -> bool {
+    native_controls::is_window_fullscreen(id)
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_is_fullscreen() -> bool {
+    native_controls::is_active_window_fullscreen()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_focus_window() {
+    native_controls::focus_active_window();
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_focus_window_by_id(id: WindowId) {
+    native_controls::focus_window(id);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_close() {
+    native_controls::close_active_window();
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_close_window(id: WindowId) {
+    native_controls::close_window(id);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_is_closing() -> bool {
+    native_controls::is_active_native_window_closing()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_current_modifiers() -> events::Modifiers {
+    native_controls::live_native_modifiers()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_get_clipboard_text() -> Option<String> {
+    native_controls::get_native_clipboard_text()
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_clipboard_text(text: &str) {
+    native_controls::set_native_clipboard_text(text);
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_cursor(_cursor: CursorIcon) {}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_notify_all_windows_dirty() {
+    native_controls::notify_all_windows_dirty();
+}
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_is_maximized() -> bool {
-    false
+    native_controls::is_active_window_maximized()
+}
+
+/// Returns live keyboard modifier state across Linux (GTK / X11 / Wayland), Windows, and macOS.
+pub fn current_modifiers() -> events::Modifiers {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        let gtk_m = gtk_current_modifiers();
+        let nat_m = native_controls::live_native_modifiers();
+        events::Modifiers {
+            shift: gtk_m.shift || nat_m.shift,
+            ctrl: gtk_m.ctrl || nat_m.ctrl,
+            alt: gtk_m.alt || nat_m.alt,
+            meta: gtk_m.meta || nat_m.meta,
+        }
+    }
+    #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+    {
+        native_controls::live_native_modifiers()
+    }
+}
+
+/// Updates the tracked native modifier state from keyboard events.
+pub fn set_native_modifiers(mods: events::Modifiers) {
+    native_controls::set_native_modifiers(mods);
+}
+
+/// Reads plain UTF-8 text from the OS clipboard across Linux, Windows, and macOS.
+pub fn get_clipboard_text() -> Option<String> {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        if gtk_live_window_count() > 0 {
+            if let Some(t) = gtk_get_clipboard_text() {
+                return Some(t);
+            }
+        }
+    }
+    native_controls::get_native_clipboard_text()
+}
+
+/// Writes plain UTF-8 text to the OS clipboard across Linux, Windows, and macOS.
+pub fn set_clipboard_text(text: &str) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        if gtk_live_window_count() > 0 {
+            gtk_set_clipboard_text(text);
+        }
+    }
+    native_controls::set_native_clipboard_text(text);
+}
+
+/// Closes a native window by [`WindowId`] across Linux (GTK/X11/Wayland), Windows, and macOS.
+pub fn close_window(id: WindowId) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_close_window(id);
+        return;
+    }
+    native_controls::close_window(id);
+}
+
+/// Minimizes a native window by [`WindowId`] across Linux, Windows, and macOS.
+pub fn minimize_window(id: WindowId) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_minimize_window(id);
+        return;
+    }
+    native_controls::minimize_window(id);
+}
+
+/// Toggles maximize/restore on a native window by [`WindowId`] across Linux, Windows, and macOS.
+pub fn toggle_maximize_window(id: WindowId) -> bool {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        return gtk_toggle_maximize_window(id);
+    }
+    native_controls::toggle_maximize_window(id)
+}
+
+/// Starts an interactive OS window move drag on `id` across Linux, Windows, and macOS.
+pub fn begin_window_drag(id: WindowId, x: f32, y: f32) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_begin_window_drag_by_id(id, x, y);
+        return;
+    }
+    native_controls::begin_window_drag_by_id(id, x, y);
+}
+
+/// Sets the OS title of a native window by [`WindowId`] across Linux, Windows, and macOS.
+pub fn set_window_title(id: WindowId, title: &str) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_set_window_title(id, title);
+        return;
+    }
+    native_controls::set_window_title(id, title);
+}
+
+/// Toggles fullscreen on a native window by [`WindowId`] across Linux, Windows, and macOS.
+pub fn toggle_window_fullscreen(id: WindowId) -> bool {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        return gtk_toggle_window_fullscreen(id);
+    }
+    native_controls::toggle_window_fullscreen(id)
+}
+
+/// Raises and focuses a native window by [`WindowId`] across Linux, Windows, and macOS.
+pub fn focus_window(id: WindowId) {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_focus_window_by_id(id);
+        return;
+    }
+    native_controls::focus_window(id);
+}
+
+/// Returns the number of live native windows across Linux, Windows, and macOS.
+pub fn live_window_count() -> usize {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        let gtk_n = gtk_live_window_count();
+        if gtk_n > 0 {
+            return gtk_n;
+        }
+    }
+    native_controls::live_native_window_count()
+}
+
+/// Returns the currently active native [`WindowId`] across Linux, Windows, and macOS.
+pub fn active_window_id() -> Option<WindowId> {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if let Some(id) = gtk_active_window_id() {
+        return Some(id);
+    }
+    native_controls::active_native_window_id()
+}
+
+/// Marks all live native windows dirty across Linux, Windows, and macOS.
+pub fn notify_all_windows_dirty() {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    if gtk_live_window_count() > 0 {
+        gtk_notify_all_windows_dirty();
+    }
+    native_controls::notify_all_windows_dirty();
 }
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_take_scroll_pointer_pos() -> Option<(f32, f32)> {

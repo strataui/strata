@@ -1462,6 +1462,21 @@ impl X11Window {
         }
     }
 
+    /// Instantiates an X11 window preferring `xlib` when available so raw `Display*`/`Window`
+    /// handles can bind directly to a hardware `wgpu::Surface` swapchain, falling back to
+    /// pure-Rust X11 otherwise.
+    pub fn new_for_gpu(config: WindowConfig) -> Result<Self, String> {
+        #[cfg(feature = "xlib")]
+        {
+            if std::env::var("STRATA_X11_PURE").is_err() {
+                if let Ok(xlib_win) = XlibWindowInner::new(config.clone()) {
+                    return Ok(Self::Xlib(xlib_win));
+                }
+            }
+        }
+        Self::new(config)
+    }
+
     /// Returns true if the window is driven by pure-Rust wire protocols without C xlib.
     pub fn is_pure(&self) -> bool {
         matches!(self, Self::Pure(_))
@@ -1681,6 +1696,33 @@ impl NativeSurfaceWindow for X11Window {
         height: u32,
     ) -> Result<(), PresentError> {
         self.present_bgra(pixels, width, height)
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    fn raw_wgpu_handles(
+        &self,
+    ) -> Option<(
+        raw_window_handle::RawWindowHandle,
+        raw_window_handle::RawDisplayHandle,
+    )> {
+        match self {
+            Self::Pure(_) => None,
+            #[cfg(feature = "xlib")]
+            Self::Xlib(w) => {
+                if w.display.is_null() || w.window == 0 {
+                    return None;
+                }
+                let display_ptr = std::ptr::NonNull::new(w.display as *mut std::ffi::c_void)?;
+                let screen = unsafe { xlib::XDefaultScreen(w.display) };
+                let win_handle = raw_window_handle::XlibWindowHandle::new(w.window);
+                let disp_handle =
+                    raw_window_handle::XlibDisplayHandle::new(Some(display_ptr), screen);
+                Some((
+                    raw_window_handle::RawWindowHandle::Xlib(win_handle),
+                    raw_window_handle::RawDisplayHandle::Xlib(disp_handle),
+                ))
+            }
+        }
     }
 }
 

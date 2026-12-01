@@ -3514,6 +3514,10 @@ pub enum HardwareRenderItem {
         bounds: Rect,
         scene: std::sync::Arc<crate::scene3d::Scene3D>,
     },
+    GpuSurface {
+        bounds: Rect,
+        callback: crate::custom_shader::GpuSurfaceCallback,
+    },
 }
 
 /// Complete compiled hardware 2D/3D frame ready for live `wgpu` swapchain or offscreen execution.
@@ -3549,7 +3553,7 @@ impl Hardware2DFrame {
                     }
                     calls += 1;
                 }
-                HardwareRenderItem::Viewport3D { .. } => {
+                HardwareRenderItem::Viewport3D { .. } | HardwareRenderItem::GpuSurface { .. } => {
                     calls += 1;
                     active_mask = None;
                 }
@@ -3857,6 +3861,15 @@ impl<'a> HardwareFrameBuilder<'a> {
                         self.frame.items.push(HardwareRenderItem::Viewport3D {
                             bounds: self.transform_rect(*bounds),
                             scene: std::sync::Arc::clone(scene),
+                        });
+                    }
+                    continue;
+                }
+                DrawCommand::DrawGpuSurface { bounds, callback } => {
+                    if bounds.width > 0.0 && bounds.height > 0.0 {
+                        self.frame.items.push(HardwareRenderItem::GpuSurface {
+                            bounds: self.transform_rect(*bounds),
+                            callback: callback.clone(),
                         });
                     }
                     continue;

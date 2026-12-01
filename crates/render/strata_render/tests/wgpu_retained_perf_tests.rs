@@ -946,13 +946,15 @@ fn wgpu_directional_mountain_shadows_and_gpu_ocean_coastal_surf() {
         "mountain ridge must cast a real shadow darkening the valley (shadowed={valley_shadowed:.1}, unshadowed={valley_unshadowed:.1})"
     );
 
-    // 3. Enable GPU 8-octave ocean waves + 16x16 coastal SDF surf texture and verify clean rendering
+    // 3. Attaching RetainedOceanSurface metadata at low altitude must render cleanly without
+    //    injecting legacy TERRAIN_PULL_WGSL Gerstner waves (low-altitude ocean is now rendered
+    //    by external GpuSceneExtension compute-FFT passes on top of the terrain seabed).
     let sdf_tex = Arc::new(RetainedTileTexture {
         id: 505,
         revision: 1,
         width: 16,
         height: 16,
-        rgba8: Arc::new([255u8, 60, 255, 128].repeat(256)), // pure water close to shore, shore_dir = +East
+        rgba8: Arc::new([255u8, 60, 255, 128].repeat(256)),
     });
     let ocean = Arc::new(RetainedOceanSurface {
         enabled: true,
@@ -986,9 +988,9 @@ fn wgpu_directional_mountain_shadows_and_gpu_ocean_coastal_surf() {
     });
     retained.update_camera_and_ocean(cam, Some(ocean));
     let px_ocean = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
-    assert_ne!(
+    assert_eq!(
         px_ocean, px_unshadowed,
-        "GPU 8-octave ocean & coastal surf shading must visibly shade water pixels"
+        "low-altitude terrain pass must stay free of legacy Gerstner ocean shading (handled by GpuSceneExtension)"
     );
 }
 
@@ -1344,9 +1346,9 @@ fn wgpu_3d_ocean_vertex_wave_displacement_and_close_ground_micro_detail() {
 
     let px_t0 = render_ocean_at(&mut renderer, 0.0, 0.0);
     let px_t3 = render_ocean_at(&mut renderer, 3.0, 0.0);
-    assert_ne!(
+    assert_eq!(
         px_t0, px_t3,
-        "continuous 3D ocean waves must animate vertex & normal pixels across time_s"
+        "low-altitude TERRAIN_PULL_WGSL must not inject legacy Gerstner vertex waves (FFT ocean renders via GpuSceneExtension)"
     );
 
     // 2D mode must completely suppress ocean animation & lighting on the exact same scene
@@ -1521,8 +1523,8 @@ fn wgpu_mixed_close_ground_grid_topologies_render_all_tiles_cleanly() {
 }
 
 #[test]
-fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
-    use strata_render::scene3d::{RetainedOceanSurface, RetainedOceanWaveTrain};
+fn wgpu_orbital_ocean_glint_renders_at_space_altitude_and_stays_clean_at_low_altitude() {
+    use strata_render::scene3d::RetainedOceanSurface;
 
     let Ok(mut renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) else {
         return;
@@ -1530,7 +1532,8 @@ fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
     let (w, h) = (128u32, 128u32);
     let r_earth = 6_378_137.0_f64;
 
-    let ocean_rgba = [20u8, 60, 118, 255].repeat(64 * 64);
+    // Deep blue water tile so the orbital water heuristic identifies ocean pixels cleanly.
+    let ocean_rgba = [14u8, 42, 108, 255].repeat(64 * 64);
     let ocean_tex = Arc::new(RetainedTileTexture {
         id: 890,
         revision: 1,
@@ -1539,25 +1542,21 @@ fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
         rgba8: Arc::new(ocean_rgba),
     });
 
-    // Place a 400x400m flat sea-level patch in a tangent frame matching WGS84 2.5D at (37.75°, -122.50°).
-    let lat0_deg = 37.75_f64;
-    let lon0_deg = -122.50_f64;
-    let lat0_rad = lat0_deg.to_radians();
-    let cos0 = lat0_rad.cos();
-    let anchor = [6_378_137.0_f64, 0.0, 0.0];
-    let grid = 17u32;
-    let span = 400.0_f32;
+    // Large ocean tile at ECEF +X surface normal for orbital camera view (~320 km altitude).
+    let anchor = [r_earth, 0.0, 0.0];
+    let grid = 9u32;
+    let span = 220_000.0_f32;
     let mut verts = Vec::with_capacity((grid * grid) as usize);
     for row in 0..grid {
         let v = row as f32 / (grid - 1) as f32;
-        let pz = (0.5 - v) * span; // -north
+        let py = (0.5 - v) * span;
         for col in 0..grid {
             let u = col as f32 / (grid - 1) as f32;
-            let px = (u - 0.5) * span; // +east
-            verts.push(RteTileVertex::new([px, 0.0, pz], [0.0, 1.0, 0.0], [u, v]));
+            let pz = (u - 0.5) * span;
+            verts.push(RteTileVertex::new([0.0, py, pz], [1.0, 0.0, 0.0], [u, v]));
         }
     }
-    let key = TileKeyId::new(15, 0, 0, 0);
+    let key = TileKeyId::new(6, 0, 0, 0);
     let mesh = Arc::new(RetainedTileMesh {
         key,
         revision: 1,
@@ -1565,36 +1564,51 @@ fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
         grid_res: grid,
         has_skirts: false,
         vertices: Arc::new(verts),
-        bounding_radius: 300.0,
+        bounding_radius: span,
     });
 
-    let merc_y = |lat_rad: f64| -> f64 {
-        r_earth * (std::f64::consts::FRAC_PI_4 + lat_rad * 0.5).tan().ln()
-    };
+    // Camera at 320 km altitude looking toward specular reflection of the sun across the ocean.
+    let eye = [r_earth + 320_000.0, -140_000.0, 0.0];
+    let mut cam = camera_uniforms(eye, anchor, w, h);
+    let aspect = (w as f64) / (h as f64);
+    let f = 1.0 / (45.0_f64.to_radians() * 0.5).tan();
+    let near = 1_000.0_f64;
+    let far = 2_000_000.0_f64;
+    let range_inv = 1.0 / (near - far);
+    cam.proj = [
+        [(f / aspect) as f32, 0.0, 0.0, 0.0],
+        [0.0, f as f32, 0.0, 0.0],
+        [0.0, 0.0, (far * range_inv) as f32, -1.0],
+        [0.0, 0.0, (near * far * range_inv) as f32, 0.0],
+    ];
+    cam.view_proj_rte = mul_mat4_col(&cam.proj, &cam.view_rot);
+    cam.near = near as f32;
+    cam.far = far as f32;
+    cam.sun_dir = [0.916, 0.400, 0.0];
+    cam.sun_color = [1.0, 0.96, 0.90];
+    cam.day_night_strength = 1.0;
 
-    let render_with_origin = |renderer: &mut Wgpu3DRenderer, dlat_deg: f64, dlon_deg: f64| {
-        let q_lat = lat0_deg + dlat_deg;
-        let q_lon = lon0_deg + dlon_deg;
-        let de_m = dlon_deg.to_radians() * r_earth * cos0;
-        let dn_m = dlat_deg.to_radians() * r_earth;
-        // Origin placed at anchor + de_m * east(+X) + dn_m * north(-Z).
-        let orig_ecef = [anchor[0] + de_m, anchor[1], anchor[2] - dn_m];
-        let wx = r_earth * q_lon.to_radians();
-        let wy = merc_y(q_lat.to_radians());
+    let ocean_mask_tex = Arc::new(RetainedTileTexture {
+        id: 891,
+        revision: 1,
+        width: 2,
+        height: 2,
+        rgba8: Arc::new([0u8, 0, 0, 255].repeat(4)), // R=0 => open ocean
+    });
 
-        let mut cam = camera_uniforms(
-            [anchor[0] + 0.0, 95.0, anchor[2] + 150.0],
-            [anchor[0], 0.0, anchor[2] - 20.0],
-            w,
-            h,
-        );
-        cam.sun_dir = [0.42, 0.48, 0.76];
-        cam.sun_color = [1.0, 0.96, 0.90];
-        cam.day_night_strength = 1.0;
-        cam.local_25d_blend = 1.0;
-        cam.realistic_25d_sky = 1.0;
-        cam.terrain_25d_lighting = 1.0;
-
+    let render_case = |renderer: &mut Wgpu3DRenderer,
+                       land_mask: Option<Arc<RetainedTileTexture>>,
+                       ocean: Option<Arc<RetainedOceanSurface>>| {
+        let environment = land_mask.map(|lm| {
+            Arc::new(strata_render::scene3d::RetainedEnvironmentAssets {
+                revision: 1,
+                land_mask: Some(lm),
+                cloud_map: None,
+                moon_texture: None,
+                stars: None,
+                skybox_cubemap: None,
+            })
+        });
         let frame = Arc::new(RetainedTerrainFrame {
             camera: cam,
             geometry_revision: 1,
@@ -1609,32 +1623,10 @@ fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 tint: [1.0, 1.0, 1.0, 1.0],
                 unlit: false,
-                night_texture_id: None,
-                night_texture_revision: 0,
-                night_uv_rect: [0.0, 0.0, 1.0, 1.0],
-            }],
-            ocean: Some(Arc::new(RetainedOceanSurface {
-                enabled: true,
-                origin_ecef: orig_ecef,
-                basis_east: [1.0, 0.0, 0.0],
-                basis_north: [0.0, 0.0, -1.0],
-                basis_up: [0.0, 1.0, 0.0],
-                train_a: RetainedOceanWaveTrain {
-                    dir_en: [0.92, 0.39],
-                    wind_speed_mps: 9.0,
-                    phase_time_s: 12.5,
-                    weight: 1.0,
-                },
-                wave_strength: 1.3,
-                wave_scale: 1.0,
-                glint_intensity: 1.2,
-                opacity: 1.0,
-                alt_fade: 1.0,
-                world_origin_merc_m: [wx, wy],
-                origin_lat_rad: q_lat.to_radians() as f32,
-                east_scale: cos0 as f32,
                 ..Default::default()
-            })),
+            }],
+            environment,
+            ocean,
             ..Default::default()
         });
         let retained = RetainedScene3D::new(cam);
@@ -1643,186 +1635,97 @@ fn wgpu_ocean_waves_are_invariant_across_origin_shift_and_non_repetitive() {
         renderer.render_offscreen(&scene, w, h, true, true).unwrap()
     };
 
-    let px_a = render_with_origin(&mut renderer, 0.0, 0.0);
-    // Simulate panning across a quantized +0.05° (+5.5 km) ocean origin snap cell!
-    let px_b = render_with_origin(&mut renderer, 0.05, 0.05);
-
-    let mut max_diff = 0i32;
-    let mut sum_diff = 0i64;
-    for (&a, &b) in px_a.iter().zip(px_b.iter()) {
-        let d = (a as i32 - b as i32).abs();
-        max_diff = max_diff.max(d);
-        sum_diff += d as i64;
-    }
-    let mean_diff = sum_diff as f64 / px_a.len() as f64;
-    assert!(
-        mean_diff < 1.5 && max_diff <= 24,
-        "ocean waves must stay invariant across +0.05° origin snap jumps (mean_diff={mean_diff:.3}, max_diff={max_diff})"
+    let px_land_masked = render_case(&mut renderer, None, None);
+    let px_orbital_ocean = render_case(
+        &mut renderer,
+        Some(ocean_mask_tex),
+        Some(Arc::new(RetainedOceanSurface {
+            enabled: true,
+            glint_intensity: 2.0,
+            opacity: 1.0,
+            ..Default::default()
+        })),
     );
-
-    // Check left vs right patches aren't uniform or trivially repeated
-    let mut diff_lr = 0i64;
-    for y in 40..100 {
-        for x in 0..48 {
-            let i0 = (y * w + (x + 12)) as usize * 4;
-            let i1 = (y * w + (x + 68)) as usize * 4;
-            diff_lr += (px_a[i0] as i32 - px_a[i1] as i32).abs() as i64;
-        }
-    }
-    assert!(
-        diff_lr > 5_000,
-        "stochastic ocean waves must show rich non-repetitive spatial variation across the water surface (diff_lr={diff_lr})"
+    assert_ne!(
+        px_land_masked, px_orbital_ocean,
+        "space-altitude (>185 km) orbital specular ocean glint fallback must brighten ocean pixels"
     );
 }
 
 #[test]
-fn wgpu_coastal_swash_animates_and_offshore_fetch_grows_smoothly() {
-    use strata_render::scene3d::{RetainedOceanSurface, RetainedOceanWaveTrain};
-
+fn wgpu_shadow_pass_caching_preserves_shadows_and_invalidates_on_sun_change() {
     let Ok(mut renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) else {
         return;
     };
     let (w, h) = (128u32, 128u32);
+    let mut cam = camera_uniforms([0.0, 85.0, 95.0], [0.0, 0.0, 0.0], w, h);
+    cam.local_25d_blend = 1.0;
+    cam.realistic_25d_sky = 1.0;
+    cam.terrain_25d_lighting = 1.0;
+    cam.terrain_25d_shadows = 0.9;
+    cam.shadow_map_size = 512;
+    cam.sun_dir = [0.92, 0.39, 0.0];
 
-    // Coastal tile: X in [-180..+180] m where X < -90 is sloping sandy shore (+Y up to 2.2m),
-    // and X >= -90 is shallow-to-open sea (Y = 0).
-    let grid = 25u32;
-    let span = 360.0_f32;
+    let grid = 17u32;
     let mut verts = Vec::with_capacity((grid * grid) as usize);
-    for row in 0..grid {
-        let v = row as f32 / (grid - 1) as f32;
-        let pz = (0.5 - v) * span;
-        for col in 0..grid {
-            let u = col as f32 / (grid - 1) as f32;
-            let px = (u - 0.5) * span;
-            let py = if px < -90.0 {
-                ((-90.0 - px) / 90.0) * 2.2
-            } else {
-                0.0
-            };
-            verts.push(RteTileVertex::new([px, py, pz], [0.0, 1.0, 0.0], [u, v]));
+    for r in 0..grid {
+        let vz = 40.0 - (r as f32 / (grid - 1) as f32) * 80.0;
+        let v = r as f32 / (grid - 1) as f32;
+        for c in 0..grid {
+            let vx = -40.0 + (c as f32 / (grid - 1) as f32) * 80.0;
+            let u = c as f32 / (grid - 1) as f32;
+            let ridge_t = (1.0 - ((vx - 20.0).abs() / 10.0)).clamp(0.0, 1.0);
+            verts.push(RteTileVertex::new([vx, ridge_t * 34.0, vz], [0.0, 1.0, 0.0], [u, v]));
         }
     }
-    let mut tex_px = Vec::with_capacity(64 * 64 * 4);
-    for _y in 0..64 {
-        for x in 0..64 {
-            if x < 16 {
-                tex_px.extend_from_slice(&[178, 152, 118, 255]);
-            } else {
-                tex_px.extend_from_slice(&[24, 72, 126, 255]);
-            }
-        }
-    }
-    let coast_tex = Arc::new(RetainedTileTexture {
-        id: 891,
-        revision: 1,
-        width: 64,
-        height: 64,
-        rgba8: Arc::new(tex_px),
-    });
-
-    // SDF covering [-180..+180] m: shore at u = 0.25 (X = -90m), distance increasing East (+X).
-    let sdf_w = 32usize;
-    let mut sdf_rgba = Vec::with_capacity(sdf_w * sdf_w * 4);
-    let range_m = 270.0_f32;
-    for _y in 0..sdf_w {
-        for x in 0..sdf_w {
-            let px = ((x as f32 + 0.5) / sdf_w as f32 - 0.5) * span;
-            let d_m = (px + 90.0).max(0.0);
-            let w_mask = if px < -90.0 { 0u8 } else { 255u8 };
-            let g = ((d_m / range_m).clamp(0.0, 1.0) * 255.0).round() as u8;
-            sdf_rgba.extend_from_slice(&[w_mask, g, 0, 128]);
-        }
-    }
-    let sdf_tex = Arc::new(RetainedTileTexture {
-        id: 892,
-        revision: 1,
-        width: sdf_w as u32,
-        height: sdf_w as u32,
-        rgba8: Arc::new(sdf_rgba),
-    });
-
-    let key = TileKeyId::new(16, 0, 0, 0);
     let mesh = Arc::new(RetainedTileMesh {
-        key,
+        key: TileKeyId::quadtree(12, 0, 0),
         revision: 1,
         center_ecef: [0.0, 0.0, 0.0],
         grid_res: grid,
         has_skirts: false,
         vertices: Arc::new(verts),
-        bounding_radius: 260.0,
+        bounding_radius: 75.0,
     });
-
-    let render_at_t = |renderer: &mut Wgpu3DRenderer, t: f32| {
-        let mut cam = camera_uniforms([-40.0, 48.0, 75.0], [-45.0, 0.0, 0.0], w, h);
-        cam.sun_dir = [0.45, 0.55, 0.70];
-        cam.sun_color = [1.0, 0.96, 0.90];
-        cam.day_night_strength = 1.0;
-        cam.local_25d_blend = 1.0;
-        cam.realistic_25d_sky = 1.0;
-        cam.terrain_25d_lighting = 1.0;
-        cam.time_s = t;
-
-        let ocean = Arc::new(RetainedOceanSurface {
-            enabled: true,
-            origin_ecef: [0.0, 0.0, 0.0],
-            basis_east: [1.0, 0.0, 0.0],
-            basis_north: [0.0, 0.0, -1.0],
-            basis_up: [0.0, 1.0, 0.0],
-            train_a: RetainedOceanWaveTrain {
-                dir_en: [-0.9, 0.43],
-                wind_speed_mps: 9.0,
-                phase_time_s: t,
-                weight: 1.0,
-            },
-            wave_strength: 1.0,
-            wave_scale: 1.0,
-            glint_intensity: 1.2,
-            opacity: 0.9,
-            alt_fade: 1.0,
-            coastal_shoaling: true,
-            shoaling_range_m: range_m,
-            sdf_half_span_m: span * 0.5,
-            sdf_center_en_m: [0.0, 0.0],
-            coastal_sdf: Some(Arc::clone(&sdf_tex)),
+    let tex = Arc::new(RetainedTileTexture {
+        id: 101,
+        revision: 1,
+        width: 4,
+        height: 4,
+        rgba8: Arc::new([190u8, 190, 190, 255].repeat(16)),
+    });
+    let frame = Arc::new(RetainedTerrainFrame {
+        camera: cam,
+        geometry_revision: 1,
+        meshes: vec![mesh],
+        instances: vec![RetainedTileInstance {
+            key: TileKeyId::quadtree(12, 0, 0),
+            mesh_revision: 1,
+            center_ecef: [0.0, 0.0, 0.0],
+            texture_id: Some(101),
+            texture_revision: 1,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+            unlit: false,
             ..Default::default()
-        });
-        let frame = Arc::new(RetainedTerrainFrame {
-            camera: cam,
-            geometry_revision: 1,
-            meshes: vec![Arc::clone(&mesh)],
-            textures: vec![Arc::clone(&coast_tex)],
-            instances: vec![RetainedTileInstance {
-                key,
-                mesh_revision: 1,
-                center_ecef: [0.0, 0.0, 0.0],
-                texture_id: Some(891),
-                texture_revision: 1,
-                uv_rect: [0.0, 0.0, 1.0, 1.0],
-                tint: [1.0, 1.0, 1.0, 1.0],
-                unlit: false,
-                ..Default::default()
-            }],
-            ocean: Some(ocean),
-            ..Default::default()
-        });
-        let retained = RetainedScene3D::new(cam);
-        retained.update_terrain(frame);
-        let scene = Scene3D::new().with_retained_handle(retained);
-        renderer.render_offscreen(&scene, w, h, true, true).unwrap()
-    };
+        }],
+        textures: vec![tex],
+        ..Default::default()
+    });
+    let retained = RetainedScene3D::new(cam);
+    retained.update_terrain(frame);
+    let scene = Scene3D::new().with_retained_handle(retained.clone());
 
-    let px_t0 = render_at_t(&mut renderer, 0.0);
-    let px_t3 = render_at_t(&mut renderer, 3.2);
-    let px_t6 = render_at_t(&mut renderer, 6.4);
-    assert_ne!(
-        px_t0, px_t3,
-        "coastal swash & surf must visibly come and go between t=0s and t=3.2s"
-    );
-    assert_ne!(
-        px_t3, px_t6,
-        "coastal swash & surf must keep cycling naturally between t=3.2s and t=6.4s"
-    );
+    // Frame 1 renders shadow map; Frame 2 hits shadow-pass cache and must match bit-for-bit.
+    let px1 = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    let px2 = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert_eq!(px1, px2, "cached shadow pass must match initial shadow pass bit-for-bit");
+
+    // Flipping sun direction must invalidate the shadow-pass cache and shift the cast shadow.
+    cam.sun_dir = [-0.92, 0.39, 0.0];
+    retained.update_camera(cam);
+    let px3 = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+    assert_ne!(px1, px3, "moving sun_dir must invalidate cached shadow map");
 }
 
 #[test]

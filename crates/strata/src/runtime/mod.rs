@@ -318,6 +318,8 @@ pub struct AppRuntime {
     pub(crate) window_pointer_cancel_listeners: WindowPointerListeners,
     /// Set when an active `pointer_capture_target` unmounts mid-press before `MouseUp` arrives.
     pub(crate) capture_lost_while_mouse_down: bool,
+    /// Live keyboard modifier state tracked across all desktop/native backends.
+    pub current_modifiers: strata_platform::Modifiers,
 }
 
 /// Whether opt-in `[perf]` timing output is enabled through `STRATA_PERF_LOG`.
@@ -568,6 +570,7 @@ impl AppRuntime {
             window_pointer_up_listeners: WindowPointerListeners::default(),
             window_pointer_cancel_listeners: WindowPointerListeners::default(),
             capture_lost_while_mouse_down: false,
+            current_modifiers: strata_platform::Modifiers::default(),
         };
 
         runtime.has_resize_listeners =
@@ -598,6 +601,33 @@ impl AppRuntime {
         runtime.update_accessibility_tree();
         runtime.compile_display_list();
         runtime
+    }
+
+    /// Updates `current_modifiers` from keyboard/focus platform events so pointer events
+    /// on every backend (Win32, macOS, X11, Wayland, GTK, and headless tests) carry live modifiers.
+    pub fn sync_modifiers_from_event(&mut self, event: &strata_platform::PlatformEvent) {
+        match event {
+            strata_platform::PlatformEvent::KeyDown { modifiers, .. }
+            | strata_platform::PlatformEvent::KeyUp { modifiers, .. } => {
+                self.current_modifiers = *modifiers;
+            }
+            strata_platform::PlatformEvent::WindowFocused(false) => {
+                self.current_modifiers = strata_platform::Modifiers::default();
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the live keyboard modifier state by merging runtime-tracked modifiers with
+    /// the host OS query when available.
+    pub fn live_modifiers(&self) -> strata_platform::Modifiers {
+        let os = strata_platform::current_modifiers();
+        strata_platform::Modifiers {
+            shift: self.current_modifiers.shift || os.shift,
+            ctrl: self.current_modifiers.ctrl || os.ctrl,
+            alt: self.current_modifiers.alt || os.alt,
+            meta: self.current_modifiers.meta || os.meta,
+        }
     }
 
     /// Returns the active runtime timestamp (`manual_clock` when frozen, otherwise `Instant::now()`).

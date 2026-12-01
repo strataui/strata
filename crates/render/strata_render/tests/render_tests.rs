@@ -86,15 +86,26 @@ fn test_screen_raycast_unproject() {
     // Unproject center of screen (400, 300 on an 800x600 viewport)
     let ray = Ray3D::unproject(400.0, 300.0, 800.0, 600.0, &inv_proj, &inv_view);
 
-    // Ray origin must be at the eye position
+    // Ray origin lies on the near clip plane along the camera view ray (eye + dir * near)
     assert!((ray.origin.x - eye.x).abs() < 1e-3);
     assert!((ray.origin.y - eye.y).abs() < 1e-3);
-    assert!((ray.origin.z - eye.z).abs() < 1e-3);
+    assert!((ray.origin.z - (eye.z - 0.1)).abs() < 1e-3);
 
     // Center ray must point directly down -Z axis
     assert!((ray.direction.x).abs() < 1e-3);
     assert!((ray.direction.y).abs() < 1e-3);
     assert!((ray.direction.z - (-1.0)).abs() < 1e-3);
+
+    // Orthographic off-center ray must originate at the unprojected near-plane point with parallel -Z direction
+    let ortho_proj = Mat4::orthographic(-20.0, 20.0, -15.0, 15.0, 0.5, 500.0);
+    let inv_ortho = ortho_proj.inverse().expect("Ortho proj invertible");
+    let ortho_ray = Ray3D::unproject(600.0, 150.0, 800.0, 600.0, &inv_ortho, &inv_view);
+    assert!((ortho_ray.origin.x - 10.0).abs() < 1e-3);
+    assert!((ortho_ray.origin.y - 7.5).abs() < 1e-3);
+    assert!((ortho_ray.origin.z - (eye.z - 0.5)).abs() < 1e-3);
+    assert!(ortho_ray.direction.x.abs() < 1e-3);
+    assert!(ortho_ray.direction.y.abs() < 1e-3);
+    assert!((ortho_ray.direction.z - (-1.0)).abs() < 1e-3);
 }
 
 #[test]

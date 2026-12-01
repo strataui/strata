@@ -10,6 +10,21 @@ pub struct WindowId(pub u64);
 
 impl WindowId {
     pub const MAIN: Self = Self(1);
+
+    /// Well-known identifier assigned to the primary application window.
+    pub const PRIMARY: Self = Self(1);
+
+    /// Returns the raw numeric identifier.
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for WindowId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "window-{}", self.0)
+    }
 }
 
 /// Internal tracking entry for a managed window.
@@ -219,5 +234,18 @@ impl WindowManager {
             }
         }
         all_events
+    }
+}
+
+#[cfg(test)]
+mod window_id_tests {
+    use super::WindowId;
+
+    #[test]
+    fn primary_is_main_and_displays_stably() {
+        assert_eq!(WindowId::PRIMARY, WindowId::MAIN);
+        assert_eq!(WindowId::PRIMARY.raw(), 1);
+        assert_eq!(WindowId(7).to_string(), "window-7");
+        assert!(WindowId(2) > WindowId::PRIMARY);
     }
 }

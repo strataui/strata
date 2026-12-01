@@ -45,8 +45,17 @@ struct NSRect {
     size: NSSize,
 }
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+thread_local! {
+    static MACOS_WINDOW_EVENT_QUEUES: RefCell<HashMap<usize, VecDeque<PlatformEvent>>> =
+        RefCell::new(HashMap::new());
+}
+
 /// Native macOS Cocoa / AppKit window backed by `NSWindow` and `CAMetalLayer`.
 pub struct MacOsWindow {
+    window_id: crate::window_manager::WindowId,
     nswindow: *mut c_void,
     nsview: *mut c_void,
     metal_layer: *mut c_void,
@@ -213,7 +222,19 @@ impl MacOsWindow {
                 std::mem::transmute(objc_msgSend as *const ());
             msg_activate(app, activate_sel, true);
 
+            let window_id = crate::native_controls::register_macos_window(
+                nswindow as usize,
+                nsview as usize,
+            );
+            MACOS_WINDOW_EVENT_QUEUES.with(|queues| {
+                queues
+                    .borrow_mut()
+                    .entry(nswindow as usize)
+                    .or_default();
+            });
+
             Ok(Self {
+                window_id,
                 nswindow,
                 nsview,
                 metal_layer,
@@ -341,7 +362,7 @@ impl MacOsWindow {
         Ok(())
     }
 
-    /// Pumps pending macOS Cocoa NSEvents and returns translated platform events.
+    /// Pumps pending macOS Cocoa NSEvents and returns translated platform events routed to this window.
     pub fn poll_native_events(&mut self) -> Vec<PlatformEvent> {
         unsafe {
             let app_cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
@@ -355,6 +376,7 @@ impl MacOsWindow {
             );
             let send_event_sel = sel_registerName(b"sendEvent:\0".as_ptr() as *const c_char);
             let update_windows_sel = sel_registerName(b"updateWindows\0".as_ptr() as *const c_char);
+            let event_window_sel = sel_registerName(b"window\0".as_ptr() as *const c_char);
 
             let default_mode = create_ns_string("kCFRunLoopDefaultMode");
 
@@ -379,8 +401,25 @@ impl MacOsWindow {
                     break;
                 }
 
+                let target_win = msg_shared(nsevent, event_window_sel);
+                let target_key = if target_win.is_null() {
+                    self.nswindow as usize
+                } else {
+                    target_win as usize
+                };
+
                 if let Some(event) = translate_ns_event(nsevent, self.scale_factor) {
-                    self.push_event(event);
+                    if target_key == self.nswindow as usize {
+                        self.push_event(event);
+                    } else {
+                        MACOS_WINDOW_EVENT_QUEUES.with(|queues| {
+                            if let Some(q) = queues.borrow_mut().get_mut(&target_key) {
+                                q.push_back(event);
+                            } else {
+                                self.push_event(event);
+                            }
+                        });
+                    }
                 }
 
                 let msg_send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
@@ -392,12 +431,23 @@ impl MacOsWindow {
                 msg_update(app, update_windows_sel);
             }
         }
-        self.event_queue.drain(..).collect()
+        let mut out: Vec<PlatformEvent> = Vec::new();
+        MACOS_WINDOW_EVENT_QUEUES.with(|queues| {
+            if let Some(q) = queues.borrow_mut().get_mut(&(self.nswindow as usize)) {
+                out.extend(q.drain(..));
+            }
+        });
+        out.extend(self.event_queue.drain(..));
+        out
     }
 }
 
 impl Drop for MacOsWindow {
     fn drop(&mut self) {
+        crate::native_controls::unregister_native_window(self.window_id);
+        MACOS_WINDOW_EVENT_QUEUES.with(|queues| {
+            queues.borrow_mut().remove(&(self.nswindow as usize));
+        });
         unsafe {
             let close_sel = sel_registerName(b"close\0".as_ptr() as *const c_char);
             let msg_close: unsafe extern "C" fn(*mut c_void, *mut c_void) =
@@ -461,12 +511,43 @@ impl PlatformWindow for MacOsWindow {
 
     fn set_mode(&mut self, mode: WindowMode) {
         self.config.mode = mode;
-        if mode == WindowMode::Maximized {
-            unsafe {
-                let zoom_sel = sel_registerName(b"zoom:\0".as_ptr() as *const c_char);
-                let msg_zoom: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                msg_zoom(self.nswindow, zoom_sel, std::ptr::null_mut());
+        unsafe {
+            match mode {
+                WindowMode::Maximized => {
+                    let zoom_sel = sel_registerName(b"zoom:\0".as_ptr() as *const c_char);
+                    let msg_zoom: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_zoom(self.nswindow, zoom_sel, std::ptr::null_mut());
+                }
+                WindowMode::Minimized => {
+                    let min_sel = sel_registerName(b"miniaturize:\0".as_ptr() as *const c_char);
+                    let msg_min: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_min(self.nswindow, min_sel, std::ptr::null_mut());
+                }
+                WindowMode::Windowed => {
+                    let is_zoomed_sel = sel_registerName(b"isZoomed\0".as_ptr() as *const c_char);
+                    let msg_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    if msg_bool(self.nswindow, is_zoomed_sel) != 0 {
+                        let zoom_sel = sel_registerName(b"zoom:\0".as_ptr() as *const c_char);
+                        let msg_zoom: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        msg_zoom(self.nswindow, zoom_sel, std::ptr::null_mut());
+                    }
+                    let demin_sel =
+                        sel_registerName(b"deminiaturize:\0".as_ptr() as *const c_char);
+                    let msg_demin: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_demin(self.nswindow, demin_sel, std::ptr::null_mut());
+                }
+                WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen => {
+                    let fs_sel =
+                        sel_registerName(b"toggleFullScreen:\0".as_ptr() as *const c_char);
+                    let msg_fs: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    msg_fs(self.nswindow, fs_sel, std::ptr::null_mut());
+                }
             }
         }
     }
@@ -477,6 +558,9 @@ impl PlatformWindow for MacOsWindow {
 
     fn set_focused(&mut self, focused: bool) {
         self.is_focused = focused;
+        if focused {
+            crate::native_controls::set_active_native_window(self.window_id);
+        }
     }
 
     fn cursor(&self) -> CursorIcon {
@@ -552,6 +636,10 @@ impl PlatformWindow for MacOsWindow {
             }
         }
     }
+
+    fn window_id(&self) -> Option<crate::window_manager::WindowId> {
+        Some(self.window_id)
+    }
 }
 
 impl crate::window::NativeSurfaceWindow for MacOsWindow {
@@ -563,6 +651,23 @@ impl crate::window::NativeSurfaceWindow for MacOsWindow {
     ) -> Result<(), crate::surface::PresentError> {
         self.present_bgra(pixels, width, height)
             .map_err(crate::surface::PresentError::Custom)
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    fn raw_wgpu_handles(
+        &self,
+    ) -> Option<(
+        raw_window_handle::RawWindowHandle,
+        raw_window_handle::RawDisplayHandle,
+    )> {
+        let ns_view = std::ptr::NonNull::new(self.nsview)?;
+        let handle = raw_window_handle::AppKitWindowHandle::new(ns_view);
+        Some((
+            raw_window_handle::RawWindowHandle::AppKit(handle),
+            raw_window_handle::RawDisplayHandle::AppKit(
+                raw_window_handle::AppKitDisplayHandle::new(),
+            ),
+        ))
     }
 }
 
@@ -678,11 +783,38 @@ impl EventLoop for MacOsEventLoop {
     }
 }
 
+#[inline]
+fn modifiers_from_ns_flags(flags: usize) -> Modifiers {
+    Modifiers {
+        shift: (flags & (1 << 17)) != 0,
+        ctrl: (flags & (1 << 18)) != 0,
+        alt: (flags & (1 << 19)) != 0,
+        meta: (flags & (1 << 20)) != 0,
+    }
+}
+
+pub(crate) unsafe fn query_live_modifiers() -> Modifiers {
+    let cls = objc_getClass(b"NSEvent\0".as_ptr() as *const c_char);
+    if cls.is_null() {
+        return Modifiers::default();
+    }
+    let flags_sel = sel_registerName(b"modifierFlags\0".as_ptr() as *const c_char);
+    let msg_flags: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+        std::mem::transmute(objc_msgSend as *const ());
+    modifiers_from_ns_flags(msg_flags(cls, flags_sel))
+}
+
 unsafe fn translate_ns_event(nsevent: *mut c_void, scale: f32) -> Option<PlatformEvent> {
     let type_sel = sel_registerName(b"type\0".as_ptr() as *const c_char);
     let msg_type: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
         std::mem::transmute(objc_msgSend as *const ());
     let event_type = msg_type(nsevent, type_sel);
+
+    let flags_sel = sel_registerName(b"modifierFlags\0".as_ptr() as *const c_char);
+    let msg_flags: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+        std::mem::transmute(objc_msgSend as *const ());
+    let modifiers = modifiers_from_ns_flags(msg_flags(nsevent, flags_sel));
+    crate::native_controls::set_native_modifiers(modifiers);
 
     let loc_sel = sel_registerName(b"locationInWindow\0".as_ptr() as *const c_char);
     let msg_loc: unsafe extern "C" fn(*mut c_void, *mut c_void) -> NSPoint =
@@ -780,16 +912,6 @@ unsafe fn translate_ns_event(nsevent: *mut c_void, scale: f32) -> Option<Platfor
                 std::mem::transmute(objc_msgSend as *const ());
             let key_code = msg_u16(nsevent, code_sel);
             let key = map_macos_key_code(key_code)?;
-            let flags_sel = sel_registerName(b"modifierFlags\0".as_ptr() as *const c_char);
-            let msg_flags: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
-                std::mem::transmute(objc_msgSend as *const ());
-            let flags = msg_flags(nsevent, flags_sel);
-            let modifiers = Modifiers {
-                shift: (flags & (1 << 17)) != 0,
-                ctrl: (flags & (1 << 18)) != 0,
-                alt: (flags & (1 << 19)) != 0,
-                meta: (flags & (1 << 20)) != 0,
-            };
             Some(PlatformEvent::KeyDown { key, modifiers })
         }
         // NSKeyUp = 11
@@ -799,18 +921,10 @@ unsafe fn translate_ns_event(nsevent: *mut c_void, scale: f32) -> Option<Platfor
                 std::mem::transmute(objc_msgSend as *const ());
             let key_code = msg_u16(nsevent, code_sel);
             let key = map_macos_key_code(key_code)?;
-            let flags_sel = sel_registerName(b"modifierFlags\0".as_ptr() as *const c_char);
-            let msg_flags: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
-                std::mem::transmute(objc_msgSend as *const ());
-            let flags = msg_flags(nsevent, flags_sel);
-            let modifiers = Modifiers {
-                shift: (flags & (1 << 17)) != 0,
-                ctrl: (flags & (1 << 18)) != 0,
-                alt: (flags & (1 << 19)) != 0,
-                meta: (flags & (1 << 20)) != 0,
-            };
             Some(PlatformEvent::KeyUp { key, modifiers })
         }
+        // NSFlagsChanged = 12 (modifiers already synced above)
+        12 => None,
         _ => None,
     }
 }

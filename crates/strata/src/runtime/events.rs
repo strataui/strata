@@ -2135,6 +2135,16 @@ impl AppRuntime {
         self.dispatch_dom_event_along_focus_path(ev)
     }
 
+    /// Time window during which a text echo (`ReceivedCharacter` / single-char `ImeCommit`) of a
+    /// physical `KeyDown` that a DOM listener already consumed is suppressed.
+    pub(crate) const KEY_TEXT_DEDUP_WINDOW: std::time::Duration =
+        std::time::Duration::from_millis(150);
+
+    /// Case-insensitive Unicode scalar comparison used by the key/text echo de-duplication guard.
+    pub(crate) fn chars_eq_ignore_case(a: char, b: char) -> bool {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+
     /// Dispatches keyboard events to the active focused input element, returning a fine-grained KeyDispatchResult.
     pub fn dispatch_key_event(&mut self, event: &PlatformEvent) -> KeyDispatchResult {
         if self.active_focus.is_none() {
@@ -2143,7 +2153,11 @@ impl AppRuntime {
                     self.last_dom_keydown_consumed_char = None;
                     let (dom_handled, dom_default_prevented, dom_stopped) = self
                         .dispatch_dom_key_event(strata_dom::EventType::KeyDown, *key, *modifiers);
-                    if dom_handled && !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
+                    if (dom_handled || dom_default_prevented || dom_stopped)
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta
+                    {
                         let dom_key = Self::keycode_to_dom_key(*key, modifiers.shift);
                         let mut chars = dom_key.chars();
                         if let (Some(ch), None) = (chars.next(), chars.next()) {
@@ -2192,8 +2206,9 @@ impl AppRuntime {
                 PlatformEvent::ReceivedCharacter(ch) => {
                     if !ch.is_control() && self.current_focus_path.is_some() {
                         if let Some((prev, ts)) = self.last_dom_keydown_consumed_char.take() {
-                            if prev == *ch
-                                && self.elapsed_since(ts) < std::time::Duration::from_millis(50)
+                            if Self::chars_eq_ignore_case(prev, *ch)
+                                && self.elapsed_since(ts)
+                                    < Self::KEY_TEXT_DEDUP_WINDOW
                             {
                                 return KeyDispatchResult::Ignored;
                             }
@@ -2218,7 +2233,19 @@ impl AppRuntime {
                     }
                 }
                 PlatformEvent::ImeCommit(text) => {
-                    self.last_dom_keydown_consumed_char = None;
+                    // A single-character commit that follows a consumed physical `KeyDown`
+                    // is the input method echoing the same keystroke; deliver it only once.
+                    let consumed = self.last_dom_keydown_consumed_char.take();
+                    if let Some((prev, ts)) = consumed {
+                        let mut chars = text.chars();
+                        if let (Some(ch), None) = (chars.next(), chars.next()) {
+                            if Self::chars_eq_ignore_case(prev, ch)
+                                && self.elapsed_since(ts) < Self::KEY_TEXT_DEDUP_WINDOW
+                            {
+                                return KeyDispatchResult::Ignored;
+                            }
+                        }
+                    }
                     if !text.is_empty() && self.current_focus_path.is_some() {
                         let mut input_ev = strata_dom::Event::with_value(
                             strata_dom::EventType::Input,
@@ -2565,14 +2592,11 @@ impl AppRuntime {
             ev.offset_x = px as f64;
             ev.offset_y = py as f64;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let mods = strata_platform::gtk_current_modifiers();
-            ev.shift_key = mods.shift;
-            ev.ctrl_key = mods.ctrl;
-            ev.alt_key = mods.alt;
-            ev.meta_key = mods.meta;
-        }
+        let mods = self.live_modifiers();
+        ev.shift_key = mods.shift;
+        ev.ctrl_key = mods.ctrl;
+        ev.alt_key = mods.alt;
+        ev.meta_key = mods.meta;
         ev
     }
 

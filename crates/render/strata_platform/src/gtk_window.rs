@@ -3371,6 +3371,12 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                     }
                 }
             }
+            DrawCommand::DrawGpuSurface { bounds, callback }
+                if bounds.width > 0.0 && bounds.height > 0.0 =>
+            {
+                let mut ctx = strata_render::custom_shader::GpuRenderContext::new(*bounds, 0.0, 0);
+                callback.invoke(&mut ctx);
+            }
             _ => {}
         }
     }
@@ -3500,11 +3506,77 @@ pub fn render_to_png_bytes(
     render_to_captured_buffer(display_list, width, height, cursor_overlay)?.encode_png_bytes()
 }
 
+#[derive(Clone)]
+struct GtkWindowSlot {
+    window: gtk::Window,
+    drawing_area: gtk::DrawingArea,
+    im_context: Option<gtk::IMMulticontext>,
+    is_maximized: std::rc::Rc<std::cell::Cell<bool>>,
+    is_fullscreen: std::rc::Rc<std::cell::Cell<bool>>,
+    is_docked: bool,
+    normal_geometry: std::rc::Rc<std::cell::Cell<(i32, i32, i32, i32)>>,
+    is_closing: std::rc::Rc<std::cell::Cell<bool>>,
+    notify_dirty: Option<std::rc::Rc<dyn Fn()>>,
+}
+
 thread_local! {
     static CURRENT_GTK_WINDOW: std::cell::RefCell<Option<gtk::Window>> = const { std::cell::RefCell::new(None) };
     static IS_MAXIMIZED_TRACKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static IS_WINDOW_DOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WINDOW_NORMAL_GEOMETRY: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((100, 100, 1280, 800)) };
+    static WINDOW_REGISTRY: std::cell::RefCell<std::collections::HashMap<crate::window::WindowId, GtkWindowSlot>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static ACTIVE_WINDOW_ID: std::cell::Cell<Option<crate::window::WindowId>> =
+        const { std::cell::Cell::new(None) };
+    static NEXT_WINDOW_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(2) };
+}
+
+fn alloc_secondary_window_id() -> crate::window::WindowId {
+    NEXT_WINDOW_ID.with(|n| {
+        let id = n.get().max(2);
+        n.set(id.wrapping_add(1).max(2));
+        crate::window::WindowId(id)
+    })
+}
+
+fn set_active_gtk_window(id: crate::window::WindowId) {
+    if ACTIVE_WINDOW_ID.with(|a| a.get()) == Some(id)
+        && WINDOW_REGISTRY.with(|r| r.borrow().contains_key(&id))
+    {
+        return;
+    }
+    let slot_opt = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned());
+    if let Some(slot) = slot_opt {
+        ACTIVE_WINDOW_ID.with(|a| a.set(Some(id)));
+        // The cursor shape is tracked per active window; force the next request to apply.
+        CURRENT_CURSOR.with(|c| c.set(None));
+        CURRENT_GTK_WINDOW.with(|w| *w.borrow_mut() = Some(slot.window.clone()));
+        IS_MAXIMIZED_TRACKER.with(|t| t.set(slot.is_maximized.get()));
+        IS_WINDOW_DOCKED.with(|d| d.set(slot.is_docked));
+        WINDOW_NORMAL_GEOMETRY.with(|g| g.set(slot.normal_geometry.get()));
+        if let Some(im) = slot.im_context {
+            CURRENT_IM_CONTEXT.with(|c| *c.borrow_mut() = Some(im));
+        }
+    }
+}
+
+fn active_or_primary_window_id() -> Option<crate::window::WindowId> {
+    if let Some(id) = ACTIVE_WINDOW_ID.with(|a| a.get()) {
+        if WINDOW_REGISTRY.with(|r| r.borrow().contains_key(&id)) {
+            return Some(id);
+        }
+    }
+    WINDOW_REGISTRY.with(|r| r.borrow().keys().next().copied())
+}
+
+/// Returns the number of currently live GTK windows managed by Strata.
+pub fn gtk_live_window_count() -> usize {
+    WINDOW_REGISTRY.with(|r| r.borrow().len())
+}
+
+/// Returns the currently active (focused or last-interacted) GTK [`WindowId`], if any.
+pub fn gtk_active_window_id() -> Option<crate::window::WindowId> {
+    active_or_primary_window_id()
 }
 
 /// Registers the GTK window used by the global window-control helpers.
@@ -3520,24 +3592,100 @@ pub fn gtk_register_window(window: gtk::Window) {
     });
 }
 
-/// Minimizes the current native GTK desktop window.
-pub fn gtk_minimize() {
-    CURRENT_GTK_WINDOW.with(|w| {
-        use gtk::prelude::*;
-        if let Some(win) = w.borrow().as_ref() {
-            win.iconify();
-        }
-    });
+/// Updates the OS title bar text for a specific GTK window.
+pub fn gtk_set_window_title(id: crate::window::WindowId, title: &str) {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        slot.window.set_title(title);
+    } else if id == crate::window::WindowId::PRIMARY {
+        CURRENT_GTK_WINDOW.with(|w| {
+            if let Some(win) = w.borrow().as_ref() {
+                win.set_title(title);
+            }
+        });
+    }
 }
 
-/// Toggles maximize / restore state on the current native GTK desktop window.
-/// Returns true if the window is now maximized, false otherwise.
-pub fn gtk_toggle_maximize() -> bool {
+/// Updates the OS title bar text of the currently active GTK window.
+pub fn gtk_set_title(title: &str) {
+    if let Some(id) = active_or_primary_window_id() {
+        gtk_set_window_title(id, title);
+    } else {
+        use gtk::prelude::*;
+        CURRENT_GTK_WINDOW.with(|w| {
+            if let Some(win) = w.borrow().as_ref() {
+                win.set_title(title);
+            }
+        });
+    }
+}
+
+/// Minimizes a specific native GTK window.
+pub fn gtk_minimize_window(id: crate::window::WindowId) {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        slot.window.iconify();
+    } else if id == crate::window::WindowId::PRIMARY {
+        CURRENT_GTK_WINDOW.with(|w| {
+            if let Some(win) = w.borrow().as_ref() {
+                win.iconify();
+            }
+        });
+    }
+}
+
+/// Minimizes the current native GTK desktop window.
+pub fn gtk_minimize() {
+    if let Some(id) = active_or_primary_window_id() {
+        gtk_minimize_window(id);
+    } else {
+        CURRENT_GTK_WINDOW.with(|w| {
+            use gtk::prelude::*;
+            if let Some(win) = w.borrow().as_ref() {
+                win.iconify();
+            }
+        });
+    }
+}
+
+/// Toggles maximize / restore state on a specific native GTK window.
+pub fn gtk_toggle_maximize_window(id: crate::window::WindowId) -> bool {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        if slot.is_docked {
+            return false;
+        }
+        let win = &slot.window;
+        let was_max = win.is_maximized() || slot.is_maximized.get();
+        let next_max = !was_max;
+        slot.is_maximized.set(next_max);
+        if ACTIVE_WINDOW_ID.with(|a| a.get()) == Some(id) {
+            IS_MAXIMIZED_TRACKER.with(|t| t.set(next_max));
+        }
+        if was_max {
+            win.unmaximize();
+            let (gx, gy, gw, gh) = slot.normal_geometry.get();
+            win.resize(gw, gh);
+            win.move_(gx, gy);
+        } else {
+            let (wx, wy) = win.position();
+            let (ww, wh) = win.size();
+            slot.normal_geometry.set((wx, wy, ww, wh));
+            win.maximize();
+            if let Some(display) = gtk::gdk::Display::default() {
+                if let Some(monitor) = display.primary_monitor() {
+                    let geom = monitor.geometry();
+                    win.move_(geom.x(), geom.y());
+                    win.resize(geom.width(), geom.height());
+                }
+            }
+        }
+        return next_max;
+    }
     if IS_WINDOW_DOCKED.with(|d| d.get()) {
         return false;
     }
     CURRENT_GTK_WINDOW.with(|w| {
-        use gtk::prelude::*;
         if let Some(win) = w.borrow().as_ref() {
             let was_max = win.is_maximized() || IS_MAXIMIZED_TRACKER.with(|t| t.get());
             let next_max = !was_max;
@@ -3567,8 +3715,30 @@ pub fn gtk_toggle_maximize() -> bool {
     })
 }
 
+/// Toggles maximize / restore state on the current native GTK desktop window.
+/// Returns true if the window is now maximized, false otherwise.
+pub fn gtk_toggle_maximize() -> bool {
+    if let Some(id) = active_or_primary_window_id() {
+        gtk_toggle_maximize_window(id)
+    } else {
+        gtk_toggle_maximize_window(crate::window::WindowId::PRIMARY)
+    }
+}
+
+/// Returns true while a specific native GTK window is maximized.
+pub fn gtk_is_window_maximized(id: crate::window::WindowId) -> bool {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        return slot.window.is_maximized() || slot.is_maximized.get();
+    }
+    false
+}
+
 /// Returns true while the native GTK window is maximized.
 pub fn gtk_is_maximized() -> bool {
+    if let Some(id) = active_or_primary_window_id() {
+        return gtk_is_window_maximized(id);
+    }
     CURRENT_GTK_WINDOW.with(|w| {
         use gtk::prelude::*;
         w.borrow()
@@ -3578,13 +3748,89 @@ pub fn gtk_is_maximized() -> bool {
     })
 }
 
+/// Toggles native OS fullscreen mode on a specific GTK window, returning the new fullscreen state.
+pub fn gtk_toggle_window_fullscreen(id: crate::window::WindowId) -> bool {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        if slot.is_docked {
+            return false;
+        }
+        let next = !slot.is_fullscreen.get();
+        slot.is_fullscreen.set(next);
+        if next {
+            slot.window.fullscreen();
+        } else {
+            slot.window.unfullscreen();
+        }
+        return next;
+    }
+    false
+}
+
+/// Toggles native OS fullscreen mode on the active GTK window.
+pub fn gtk_toggle_fullscreen() -> bool {
+    if let Some(id) = active_or_primary_window_id() {
+        gtk_toggle_window_fullscreen(id)
+    } else {
+        false
+    }
+}
+
+/// Returns true if a specific native GTK window is currently fullscreen.
+pub fn gtk_is_window_fullscreen(id: crate::window::WindowId) -> bool {
+    WINDOW_REGISTRY.with(|r| r.borrow().get(&id).is_some_and(|s| s.is_fullscreen.get()))
+}
+
+/// Returns true if the active native GTK window is currently fullscreen.
+pub fn gtk_is_fullscreen() -> bool {
+    active_or_primary_window_id().is_some_and(gtk_is_window_fullscreen)
+}
+
+/// Brings a specific native GTK window to the foreground, deiconifying if needed.
+pub fn gtk_focus_window_by_id(id: crate::window::WindowId) -> bool {
+    use gtk::prelude::*;
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        slot.window.deiconify();
+        slot.window.present();
+        slot.drawing_area.grab_focus();
+        set_active_gtk_window(id);
+        true
+    } else {
+        false
+    }
+}
+
 /// Brings the native GTK desktop window to the foreground, un-minimizing / deiconifying if needed.
 pub fn gtk_focus_window() {
-    CURRENT_GTK_WINDOW.with(|w| {
-        use gtk::prelude::*;
-        if let Some(win) = w.borrow().as_ref() {
-            win.deiconify();
-            win.present();
+    if let Some(id) = active_or_primary_window_id() {
+        let _ = gtk_focus_window_by_id(id);
+    } else {
+        CURRENT_GTK_WINDOW.with(|w| {
+            use gtk::prelude::*;
+            if let Some(win) = w.borrow().as_ref() {
+                win.deiconify();
+                win.present();
+            }
+        });
+    }
+}
+
+/// Requests a clean asynchronous rebuild/redraw across all open GTK windows (used when shared
+/// reactive `Signal`s are modified from one window, e.g. a separate Preferences window).
+pub fn gtk_notify_all_windows_dirty() {
+    let notifiers: Vec<std::rc::Rc<dyn Fn()>> = WINDOW_REGISTRY.with(|r| {
+        r.borrow()
+            .values()
+            .filter(|slot| !slot.is_closing.get())
+            .filter_map(|slot| slot.notify_dirty.clone())
+            .collect()
+    });
+    if notifiers.is_empty() {
+        return;
+    }
+    let _ = gtk::glib::idle_add_local_once(move || {
+        for notify in notifiers {
+            notify();
         }
     });
 }
@@ -5858,13 +6104,52 @@ pub fn gtk_current_modifiers() -> crate::events::Modifiers {
     CURRENT_MODIFIERS.with(|m| m.get())
 }
 
-/// Starts a window-manager move for the current press. When the window is maximized it is first
+/// Starts a window-manager move for a specific window. When maximized, the window is first
 /// restored and repositioned so the pointer keeps its proportional place on the title strip.
-pub fn gtk_begin_window_drag(fraction_x: f32, local_y: f32) {
+pub fn gtk_begin_window_drag_by_id(
+    id: crate::window::WindowId,
+    fraction_x: f32,
+    local_y: f32,
+) {
+    let (rx, ry, button, time) = LAST_PRESS.with(|p| p.get());
+    if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
+        if slot.is_docked {
+            return;
+        }
+        use gtk::prelude::*;
+        set_active_gtk_window(id);
+        let win = &slot.window;
+        let is_max = win.is_maximized() || slot.is_maximized.get();
+        if is_max {
+            let (normal_w, normal_h) = {
+                let (_, _, gw, gh) = slot.normal_geometry.get();
+                let (dw, dh) = win.default_size();
+                (if dw > 0 { dw } else { gw }, if dh > 0 { dh } else { gh })
+            };
+            win.unmaximize();
+            slot.is_maximized.set(false);
+            IS_MAXIMIZED_TRACKER.with(|t| t.set(false));
+            win.resize(normal_w, normal_h);
+            let new_x = (rx - fraction_x as f64 * normal_w as f64) as i32;
+            let new_y = (ry - local_y as f64) as i32;
+            win.move_(new_x, new_y.max(0));
+        }
+        win.begin_move_drag(button as i32, rx as i32, ry as i32, time);
+        let (wx, wy) = win.position();
+        DRAG_STATE.with(|d| {
+            d.set(Some(WindowDragState {
+                start_root_x: rx,
+                start_root_y: ry,
+                start_win_x: wx,
+                start_win_y: wy,
+                active: true,
+            }));
+        });
+        return;
+    }
     if IS_WINDOW_DOCKED.with(|d| d.get()) {
         return;
     }
-    let (rx, ry, button, time) = LAST_PRESS.with(|p| p.get());
     CURRENT_GTK_WINDOW.with(|w| {
         use gtk::prelude::*;
         if let Some(win) = w.borrow().as_ref() {
@@ -5882,10 +6167,7 @@ pub fn gtk_begin_window_drag(fraction_x: f32, local_y: f32) {
                 let new_y = (ry - local_y as f64) as i32;
                 win.move_(new_x, new_y.max(0));
             }
-            // Request native window manager interactive movement drag
             win.begin_move_drag(button as i32, rx as i32, ry as i32, time);
-
-            // Record drag state for manual motion fallback if WM does not grab
             let (wx, wy) = win.position();
             DRAG_STATE.with(|d| {
                 d.set(Some(WindowDragState {
@@ -5898,6 +6180,13 @@ pub fn gtk_begin_window_drag(fraction_x: f32, local_y: f32) {
             });
         }
     });
+}
+
+/// Starts a window-manager move for the current press. When the window is maximized it is first
+/// restored and repositioned so the pointer keeps its proportional place on the title strip.
+pub fn gtk_begin_window_drag(fraction_x: f32, local_y: f32) {
+    let id = active_or_primary_window_id().unwrap_or(crate::window::WindowId::PRIMARY);
+    gtk_begin_window_drag_by_id(id, fraction_x, local_y);
 }
 
 /// Computes the next manual window drag position when active and left-button is held,
@@ -6011,8 +6300,31 @@ pub fn gtk_is_closing() -> bool {
     IS_CLOSING.with(|c| c.get())
 }
 
-/// Closes the current native GTK desktop window immediately.
-pub fn gtk_close() {
+/// Closes a specific native GTK desktop window cleanly.
+///
+/// If other Strata windows are still open, only this window is closed and the application
+/// event loop keeps running; if this was the last live window, `gtk::main_quit()` is invoked.
+pub fn gtk_close_window(id: crate::window::WindowId) {
+    let slot_opt = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned());
+    if let Some(slot) = slot_opt {
+        use gtk::prelude::*;
+        slot.is_closing.set(true);
+        // The session-wide closing flag gates rebuild/present work in the runtime; raise it
+        // immediately only when this is the last live window so teardown races are avoided.
+        if WINDOW_REGISTRY.with(|r| r.borrow().len()) <= 1 {
+            IS_CLOSING.with(|c| c.set(true));
+        }
+        if id == crate::window::WindowId::PRIMARY {
+            gtk_destroy_gpu_state();
+        }
+        // Defer `win.close()` to idle when called inside a GTK event handler so we never
+        // drop a `RefCell` closure while it is currently executing on the stack.
+        let win = slot.window.clone();
+        let _ = gtk::glib::idle_add_local_once(move || {
+            win.close();
+        });
+        return;
+    }
     IS_CLOSING.with(|c| c.set(true));
     gtk_destroy_gpu_state();
     let win = CURRENT_GTK_WINDOW.with(|w| w.borrow().clone());
@@ -6021,6 +6333,22 @@ pub fn gtk_close() {
         win.close();
     }
     gtk::main_quit();
+}
+
+/// Closes the current active native GTK desktop window.
+pub fn gtk_close() {
+    if let Some(id) = active_or_primary_window_id() {
+        gtk_close_window(id);
+    } else {
+        IS_CLOSING.with(|c| c.set(true));
+        gtk_destroy_gpu_state();
+        let win = CURRENT_GTK_WINDOW.with(|w| w.borrow().clone());
+        if let Some(win) = win {
+            use gtk::prelude::*;
+            win.close();
+        }
+        gtk::main_quit();
+    }
 }
 
 /// Reads current system clipboard text content via GTK.
@@ -6211,13 +6539,22 @@ pub fn gtk_set_cursor(cursor_icon: crate::window::CursorIcon) {
                     }
                 };
                 gdk_win.set_cursor(cursor.as_ref());
-                DRAWING_AREA_HANDLE.with(|da| {
-                    if let Some(area) = da.borrow().as_ref() {
-                        if let Some(da_win) = area.window() {
-                            da_win.set_cursor(cursor.as_ref());
-                        }
-                    }
+                let active_area = active_or_primary_window_id().and_then(|id| {
+                    WINDOW_REGISTRY.with(|r| r.borrow().get(&id).map(|s| s.drawing_area.clone()))
                 });
+                if let Some(area) = active_area {
+                    if let Some(da_win) = area.window() {
+                        da_win.set_cursor(cursor.as_ref());
+                    }
+                } else {
+                    DRAWING_AREA_HANDLE.with(|da| {
+                        if let Some(area) = da.borrow().as_ref() {
+                            if let Some(da_win) = area.window() {
+                                da_win.set_cursor(cursor.as_ref());
+                            }
+                        }
+                    });
+                }
                 display.flush();
                 CURRENT_CURSOR.with(|c| c.set(Some(cursor_icon)));
             }
@@ -6631,6 +6968,42 @@ where
     launch_gtk_window_with_scheduler(config, on_draw, on_event, || None)
 }
 
+/// Spawns a secondary live native GTK3 window inside the already-running `gtk::main()` loop.
+///
+/// The secondary window runs its own independent `on_draw`, `on_event`, and `next_wakeup`
+/// scheduler on the GTK main thread, allowing live shared reactive `Signal`s with zero IPC.
+pub fn gtk_spawn_secondary_window<F, E, S, C>(
+    config: &crate::window::WindowConfig,
+    on_draw: F,
+    on_event: E,
+    next_wakeup: S,
+    on_close: C,
+) -> Result<crate::window::WindowId, String>
+where
+    F: FnMut(f32, f32, &cairo::Context) + 'static,
+    E: FnMut(&crate::events::PlatformEvent) -> bool + 'static,
+    S: FnMut() -> Option<std::time::Duration> + 'static,
+    C: FnOnce() + 'static,
+{
+    if !gtk::is_initialized() || !gtk::is_initialized_main_thread() {
+        return Err(
+            "GTK main loop must be running on the main thread to spawn a secondary window"
+                .to_string(),
+        );
+    }
+    let id = alloc_secondary_window_id();
+    setup_gtk_window_instance(
+        id,
+        false,
+        config,
+        on_draw,
+        on_event,
+        next_wakeup,
+        Some(Box::new(on_close)),
+    )?;
+    Ok(id)
+}
+
 /// Launches a live native GTK3 desktop window with a unified wakeup scheduler.
 ///
 /// `next_wakeup` is queried after every input event and every tick to determine
@@ -6648,14 +7021,92 @@ where
     E: FnMut(&crate::events::PlatformEvent) -> bool + 'static,
     S: FnMut() -> Option<std::time::Duration> + 'static,
 {
-    use gtk::prelude::*;
-
     if gtk::init().is_err() {
         return Err("Failed to initialize GTK on current DISPLAY".to_string());
     }
 
     IS_CLOSING.with(|c| c.set(false));
     ACTIVE_PRESENT_MODE.with(|m| m.set(config.present_mode));
+    WINDOW_REGISTRY.with(|r| r.borrow_mut().clear());
+    ACTIVE_WINDOW_ID.with(|a| a.set(None));
+    NEXT_WINDOW_ID.with(|n| n.set(2));
+
+    struct SessionCleanupGuard;
+    impl Drop for SessionCleanupGuard {
+        fn drop(&mut self) {
+            clear_gtk_session_tls();
+        }
+    }
+
+    setup_gtk_window_instance(
+        crate::window::WindowId::PRIMARY,
+        true,
+        config,
+        on_draw,
+        on_event,
+        next_wakeup,
+        None,
+    )?;
+
+    let _session_cleanup_guard = SessionCleanupGuard;
+    gtk::main();
+    drop(_session_cleanup_guard);
+
+    Ok(())
+}
+
+fn clear_gtk_session_tls() {
+    let _ = IS_CLOSING.try_with(|c| c.set(true));
+    // Destroy all thread-local GPU swapchain & offscreen wgpu renderer state while the
+    // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
+    gtk_destroy_gpu_state();
+    let _ = WINDOW_REGISTRY.try_with(|r| {
+        if let Ok(mut map) = r.try_borrow_mut() {
+            for slot in map.values() {
+                slot.is_closing.set(true);
+            }
+            map.clear();
+        }
+    });
+    let _ = ACTIVE_WINDOW_ID.try_with(|a| a.set(None));
+    let _ = IS_MAXIMIZED_TRACKER.try_with(|t| t.set(false));
+    let _ = IS_WINDOW_DOCKED.try_with(|d| d.set(false));
+    let _ = DRAG_STATE.try_with(|d| d.set(None));
+    let _ = LAST_SCROLL_POINTER_POS.try_with(|p| p.set(None));
+    let _ = LAST_SCROLL_IS_CONTINUOUS.try_with(|c| c.set(false));
+    let _ = PENDING_SCROLL_BLIT.try_with(|b| b.set(None));
+    let _ = CURR_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
+    let _ = PREV_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
+    let _ = FRAME_CLOCK_EMPIRICAL_SLOW.try_with(|s| s.set(false));
+    let _old_win = CURRENT_GTK_WINDOW
+        .try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_cb = EVENT_DISPATCH_CALLBACK
+        .try_with(|cb| cb.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_da = DRAWING_AREA_HANDLE
+        .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_cur_da = CURRENT_DRAWING_AREA
+        .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_im = CURRENT_IM_CONTEXT
+        .try_with(|im| im.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_vp3d = VIEWPORT_3D_CACHE
+        .try_with(|c| c.try_borrow_mut().ok().map(|mut g| std::mem::take(&mut *g)));
+}
+
+fn setup_gtk_window_instance<F, E, S>(
+    win_id: crate::window::WindowId,
+    is_primary: bool,
+    config: &crate::window::WindowConfig,
+    on_draw: F,
+    on_event: E,
+    next_wakeup: S,
+    on_close: Option<Box<dyn FnOnce()>>,
+) -> Result<(), String>
+where
+    F: FnMut(f32, f32, &cairo::Context) + 'static,
+    E: FnMut(&crate::events::PlatformEvent) -> bool + 'static,
+    S: FnMut() -> Option<std::time::Duration> + 'static,
+{
+    use gtk::prelude::*;
 
     let width = config.width.max(1);
     let height = config.height.max(1);
@@ -6669,7 +7120,14 @@ where
     let resizable = if docked { false } else { config.resizable };
     let always_on_top = docked || config.always_on_top;
 
-    IS_WINDOW_DOCKED.with(|d| d.set(docked));
+    let win_closing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let win_maximized = std::rc::Rc::new(std::cell::Cell::new(false));
+    let win_fullscreen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let win_normal_geom = std::rc::Rc::new(std::cell::Cell::new((100, 100, win_w, win_h)));
+
+    if is_primary {
+        IS_WINDOW_DOCKED.with(|d| d.set(docked));
+    }
 
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title(&config.title);
@@ -6720,6 +7178,7 @@ where
     if !docked {
         match config.mode {
             crate::window::WindowMode::Maximized => {
+                win_maximized.set(true);
                 IS_MAXIMIZED_TRACKER.with(|t| t.set(true));
                 window.maximize();
             }
@@ -6728,15 +7187,18 @@ where
             }
             crate::window::WindowMode::BorderlessFullscreen
             | crate::window::WindowMode::ExclusiveFullscreen => {
+                win_fullscreen.set(true);
                 window.fullscreen();
             }
             crate::window::WindowMode::Windowed => {}
         }
     }
 
-    CURRENT_GTK_WINDOW.with(|w| {
-        *w.borrow_mut() = Some(window.clone());
-    });
+    if is_primary {
+        CURRENT_GTK_WINDOW.with(|w| {
+            *w.borrow_mut() = Some(window.clone());
+        });
+    }
 
     let drawing_area = gtk::DrawingArea::new();
     if transparent {
@@ -6769,9 +7231,12 @@ where
     // Initialize OS Input Method Editor (IME) context for CJK and international text entry
     let im_context = gtk::IMMulticontext::new();
     let ime_composing = std::rc::Rc::new(std::cell::Cell::new(false));
-    CURRENT_IM_CONTEXT.with(|im| {
-        *im.borrow_mut() = Some(im_context.clone());
-    });
+    let ime_had_preedit = std::rc::Rc::new(std::cell::Cell::new(false));
+    if is_primary {
+        CURRENT_IM_CONTEXT.with(|im| {
+            *im.borrow_mut() = Some(im_context.clone());
+        });
+    }
 
     let im_realize = im_context.clone();
     drawing_area.connect_realize(move |widget| {
@@ -6784,23 +7249,33 @@ where
     let im_unrealize = im_context.clone();
     drawing_area.connect_unrealize(move |_widget| {
         use gtk::prelude::*;
-        gtk_destroy_gpu_state();
+        if is_primary {
+            gtk_destroy_gpu_state();
+        }
         im_unrealize.set_client_window(None::<&gtk::gdk::Window>);
+    });
+
+    drawing_area.connect_enter_notify_event(move |_widget, _event| {
+        set_active_gtk_window(win_id);
+        gtk::glib::Propagation::Proceed
     });
 
     let im_focus_in = im_context.clone();
     drawing_area.connect_focus_in_event(move |_widget, _event| {
         use gtk::prelude::*;
+        set_active_gtk_window(win_id);
         im_focus_in.focus_in();
         gtk::glib::Propagation::Proceed
     });
 
     let im_focus_out = im_context.clone();
     let ime_composing_focus_out = ime_composing.clone();
+    let ime_had_preedit_focus_out = ime_had_preedit.clone();
     drawing_area.connect_focus_out_event(move |_widget, _event| {
         use gtk::prelude::*;
         DRAG_STATE.with(|d| d.set(None));
         ime_composing_focus_out.set(false);
+        ime_had_preedit_focus_out.set(false);
         im_focus_out.focus_out();
         gtk::glib::Propagation::Proceed
     });
@@ -6839,8 +7314,9 @@ where
         next_wakeup: std::rc::Rc<std::cell::RefCell<dyn FnMut() -> Option<std::time::Duration>>>,
         tick_gen: std::rc::Rc<std::cell::Cell<u64>>,
         armed_deadline: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
+        win_closing: std::rc::Rc<std::cell::Cell<bool>>,
     ) {
-        if IS_CLOSING.with(|c| c.get()) {
+        if IS_CLOSING.with(|c| c.get()) || win_closing.get() {
             armed_deadline.set(None);
             tick_gen.set(tick_gen.get().wrapping_add(1));
             return;
@@ -6876,7 +7352,7 @@ where
 
         if delay.is_zero() || vsync_idle_pace {
             let mut run_opt = Some(move || {
-                if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
+                if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
                     return;
                 }
                 armed_tick.set(None);
@@ -6891,7 +7367,7 @@ where
                     use gtk::prelude::WidgetExt;
                     da.queue_draw();
                 }
-                arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick);
+                arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick, win_closing);
             });
             // Must be strictly greater (lower priority) than GTK_PRIORITY_RESIZE (110)
             // and GDK_PRIORITY_REDRAW (120) so continuous 0ms/VSync wakeups cannot starve
@@ -6924,7 +7400,7 @@ where
                 let last_cb_instant: std::cell::Cell<Option<std::time::Instant>> =
                     std::cell::Cell::new(None);
                 da.add_tick_callback(move |widget, frame_clock| {
-                    if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
+                    if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
                         return gtk::glib::ControlFlow::Break;
                     }
                     let now = std::time::Instant::now();
@@ -6950,6 +7426,7 @@ where
                                 next_wakeup.clone(),
                                 tick_gen_run.clone(),
                                 armed_tick.clone(),
+                                win_closing.clone(),
                             );
                             return gtk::glib::ControlFlow::Break;
                         }
@@ -6966,7 +7443,7 @@ where
                     if changed {
                         widget.queue_draw();
                     }
-                    if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
+                    if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
                         return gtk::glib::ControlFlow::Break;
                     }
                     let next_delay = (next_wakeup.borrow_mut())();
@@ -6994,6 +7471,7 @@ where
                         next_wakeup.clone(),
                         tick_gen_run.clone(),
                         armed_tick.clone(),
+                        win_closing.clone(),
                     );
                     gtk::glib::ControlFlow::Break
                 });
@@ -7002,7 +7480,7 @@ where
                 gtk::glib::timeout_add_local_once(
                     std::time::Duration::from_millis(rounded_ms),
                     move || {
-                        if IS_CLOSING.with(|c| c.get()) || tick_gen_run.get() != next_gen {
+                        if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
                             return;
                         }
                         armed_tick.set(None);
@@ -7016,7 +7494,7 @@ where
                         if changed {
                             da.queue_draw();
                         }
-                        arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick);
+                        arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick, win_closing);
                     },
                 );
             }
@@ -7033,6 +7511,7 @@ where
     let rearm_wakeup = next_wakeup_rc.clone();
     let rearm_gen = tick_gen.clone();
     let rearm_deadline = armed_deadline.clone();
+    let rearm_closing = win_closing.clone();
     let inner_rc = on_event_rc.clone();
     let inner_weak = std::rc::Rc::downgrade(&inner_rc);
     let on_event_rc: std::rc::Rc<
@@ -7047,6 +7526,7 @@ where
                     rearm_wakeup.clone(),
                     rearm_gen.clone(),
                     rearm_deadline.clone(),
+                    rearm_closing.clone(),
                 );
             }
             changed
@@ -7060,7 +7540,9 @@ where
         let w = alloc.width().max(1) as u32;
         let h = alloc.height().max(1) as u32;
         #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
-        gtk_gpu_x11::resize_active(w, h);
+        if is_primary {
+            gtk_gpu_x11::resize_active(w, h);
+        }
         if last_allocated_size.get() != (w, h) {
             last_allocated_size.set((w, h));
             let ev = crate::events::PlatformEvent::WindowResized {
@@ -7074,13 +7556,50 @@ where
         }
     });
 
-    DRAWING_AREA_HANDLE.with(|da| {
-        *da.borrow_mut() = Some(drawing_area.clone());
-    });
-    let on_event_dispatch = on_event_rc.clone();
-    EVENT_DISPATCH_CALLBACK.with(|cb| {
-        *cb.borrow_mut() = Some(Box::new(move |ev| (on_event_dispatch.borrow_mut())(&ev)));
-    });
+    if is_primary {
+        DRAWING_AREA_HANDLE.with(|da| {
+            *da.borrow_mut() = Some(drawing_area.clone());
+        });
+        let on_event_dispatch = on_event_rc.clone();
+        EVENT_DISPATCH_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(move |ev| (on_event_dispatch.borrow_mut())(&ev)));
+        });
+    }
+
+    // Register this window in the live multi-window registry so cross-window helpers
+    // (title, focus, fullscreen, redraw broadcast) can address it by `WindowId`.
+    {
+        let notify_event = on_event_rc.clone();
+        let notify_da = drawing_area.clone();
+        let notify_closing = win_closing.clone();
+        let notify_dirty: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            use gtk::prelude::WidgetExt;
+            if notify_closing.get() {
+                return;
+            }
+            if let Ok(mut cb) = notify_event.try_borrow_mut() {
+                let _ = (*cb)(&crate::events::PlatformEvent::RedrawRequested);
+            }
+            notify_da.queue_draw();
+        });
+        WINDOW_REGISTRY.with(|r| {
+            r.borrow_mut().insert(
+                win_id,
+                GtkWindowSlot {
+                    window: window.clone(),
+                    drawing_area: drawing_area.clone(),
+                    im_context: Some(im_context.clone()),
+                    is_maximized: win_maximized.clone(),
+                    is_fullscreen: win_fullscreen.clone(),
+                    is_docked: docked,
+                    normal_geometry: win_normal_geom.clone(),
+                    is_closing: win_closing.clone(),
+                    notify_dirty: Some(notify_dirty),
+                },
+            );
+        });
+        set_active_gtk_window(win_id);
+    }
 
     // OS file drag-and-drop destination handler (`text/uri-list` / `text/plain`)
     {
@@ -7515,11 +8034,15 @@ where
     let on_event_preedit = on_event_rc.clone();
     let da_preedit = drawing_area.clone();
     let ime_composing_preedit = ime_composing.clone();
+    let ime_had_preedit_preedit = ime_had_preedit.clone();
     im_context.connect_preedit_changed(move |ctx| {
         use gtk::prelude::*;
         let (text, _attrs, cursor_pos) = ctx.preedit_string();
         let text_str = text.to_string();
         ime_composing_preedit.set(!text_str.is_empty());
+        if !text_str.is_empty() {
+            ime_had_preedit_preedit.set(true);
+        }
         let cursor = if cursor_pos >= 0 {
             Some((cursor_pos as usize, cursor_pos as usize))
         } else {
@@ -7537,9 +8060,22 @@ where
     let on_event_commit = on_event_rc.clone();
     let da_commit = drawing_area.clone();
     let ime_composing_commit = ime_composing.clone();
+    let ime_had_preedit_commit = ime_had_preedit.clone();
     im_context.connect_commit(move |_ctx, text| {
         ime_composing_commit.set(false);
-        let plat_event = crate::events::PlatformEvent::ImeCommit(text.to_string());
+        // `GtkIMContextSimple` commits every plain printable key through this signal right
+        // after the physical `KeyDown`. A single-character commit with no preceding preedit
+        // is a plain typed character, so it is delivered as `ReceivedCharacter` (which the
+        // runtime de-duplicates against the consumed `KeyDown`) instead of a composed
+        // `ImeCommit`, which would otherwise type every key twice in focusable widgets.
+        let had_preedit = ime_had_preedit_commit.replace(false);
+        let mut chars = text.chars();
+        let plat_event = match (chars.next(), chars.next()) {
+            (Some(ch), None) if !had_preedit && !ch.is_control() => {
+                crate::events::PlatformEvent::ReceivedCharacter(ch)
+            }
+            _ => crate::events::PlatformEvent::ImeCommit(text.to_string()),
+        };
         if (on_event_commit.borrow_mut())(&plat_event) {
             da_commit.queue_draw();
         }
@@ -7604,7 +8140,12 @@ where
             redraw = true;
         }
 
-        let ime_handled = im_key_press.filter_keypress(event);
+        let command_chord = modifiers.ctrl || modifiers.alt || modifiers.meta;
+        let ime_handled = if command_chord && !ime_composing_press.get() {
+            false
+        } else {
+            im_key_press.filter_keypress(event)
+        };
 
         // If printable character and not handled by IME or Ctrl/Alt/Meta command, emit ReceivedCharacter
         if !ime_handled && !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
@@ -7671,6 +8212,7 @@ where
     // Maximize-state tracking so the UI can swap its maximize / restore affordance.
     let on_event_state = on_event_rc.clone();
     let da_state = drawing_area.clone();
+    let win_maximized_state = win_maximized.clone();
     window.connect_window_state_event(move |_widget, event| {
         let maximized = event
             .new_window_state()
@@ -7679,7 +8221,10 @@ where
             .changed_mask()
             .contains(gtk::gdk::WindowState::MAXIMIZED);
         if changed {
-            IS_MAXIMIZED_TRACKER.with(|t| t.set(maximized));
+            win_maximized_state.set(maximized);
+            if is_primary {
+                IS_MAXIMIZED_TRACKER.with(|t| t.set(maximized));
+            }
             if let Ok(mut cb) = on_event_state.try_borrow_mut() {
                 let _ = cb(&crate::events::PlatformEvent::WindowMaximized(maximized));
             }
@@ -7754,50 +8299,56 @@ where
         }
     }
 
-    fn clear_session_tls() {
-        let _ = IS_CLOSING.try_with(|c| c.set(true));
-        // Destroy all thread-local GPU swapchain & offscreen wgpu renderer state while the
-        // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
-        gtk_destroy_gpu_state();
-        let _ = IS_MAXIMIZED_TRACKER.try_with(|t| t.set(false));
-        let _ = IS_WINDOW_DOCKED.try_with(|d| d.set(false));
-        let _ = DRAG_STATE.try_with(|d| d.set(None));
-        let _ = LAST_SCROLL_POINTER_POS.try_with(|p| p.set(None));
-        let _ = LAST_SCROLL_IS_CONTINUOUS.try_with(|c| c.set(false));
-        let _ = PENDING_SCROLL_BLIT.try_with(|b| b.set(None));
-        let _ = CURR_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
-        let _ = PREV_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
-        let _ = FRAME_CLOCK_EMPIRICAL_SLOW.try_with(|s| s.set(false));
-        let _old_win = CURRENT_GTK_WINDOW
-            .try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let _old_cb = EVENT_DISPATCH_CALLBACK
-            .try_with(|cb| cb.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let _old_da = DRAWING_AREA_HANDLE
-            .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let _old_cur_da = CURRENT_DRAWING_AREA
-            .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let _old_im = CURRENT_IM_CONTEXT
-            .try_with(|im| im.try_borrow_mut().ok().and_then(|mut g| g.take()));
-        let _old_vp3d = VIEWPORT_3D_CACHE
-            .try_with(|c| c.try_borrow_mut().ok().map(|mut g| std::mem::take(&mut *g)));
-    }
+    let on_close_cell: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(on_close));
 
-    struct SessionCleanupGuard;
-    impl Drop for SessionCleanupGuard {
-        fn drop(&mut self) {
-            clear_session_tls();
+    // Per-window teardown. Runs once per window (delete-event followed by destroy). The GTK
+    // main loop and the shared GPU/session state are only torn down when the LAST window closes.
+    let finalize_close = {
+        let win_closing = win_closing.clone();
+        let on_close_cell = on_close_cell.clone();
+        let finalized = std::rc::Rc::new(std::cell::Cell::new(false));
+        move || {
+            // `win_closing` may already be set by `gtk_close_window` to quiesce the tick
+            // scheduler, so teardown is guarded by its own flag.
+            if finalized.replace(true) {
+                return;
+            }
+            win_closing.set(true);
+            let removed = WINDOW_REGISTRY.with(|r| r.borrow_mut().remove(&win_id));
+            drop(removed);
+            let remaining: Vec<crate::window::WindowId> =
+                WINDOW_REGISTRY.with(|r| r.borrow().keys().copied().collect());
+            ACTIVE_WINDOW_ID.with(|a| {
+                if a.get() == Some(win_id) {
+                    a.set(remaining.iter().copied().min());
+                }
+            });
+            if is_primary {
+                let _old_cb = EVENT_DISPATCH_CALLBACK
+                    .try_with(|cb| cb.try_borrow_mut().ok().and_then(|mut g| g.take()));
+                let _old_da = DRAWING_AREA_HANDLE
+                    .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
+            }
+            let cb = on_close_cell.borrow_mut().take();
+            if let Some(cb) = cb {
+                cb();
+            }
+            if remaining.is_empty() {
+                clear_gtk_session_tls();
+                gtk::main_quit();
+            }
         }
-    }
+    };
 
-    window.connect_delete_event(|_, _| {
-        clear_session_tls();
-        gtk::main_quit();
+    let finalize_delete = finalize_close.clone();
+    window.connect_delete_event(move |_, _| {
+        finalize_delete();
         gtk::glib::Propagation::Proceed
     });
 
-    window.connect_destroy(|_| {
-        clear_session_tls();
-        gtk::main_quit();
+    window.connect_destroy(move |_| {
+        finalize_close();
     });
 
     window.add(&drawing_area);
@@ -7808,7 +8359,9 @@ where
         }
     }
     drawing_area.grab_focus();
-    gtk_set_cursor(crate::window::CursorIcon::Default);
+    if is_primary {
+        gtk_set_cursor(crate::window::CursorIcon::Default);
+    }
 
     // Single unified wakeup scheduler: arms one timer for the minimum of any
     // active animation, caret blink, JS/native timer, or periodic on_frame hook.
@@ -7819,14 +8372,8 @@ where
         next_wakeup_rc,
         tick_gen,
         armed_deadline,
+        win_closing,
     );
-
-    let _session_cleanup_guard = SessionCleanupGuard;
-    gtk::main();
-
-    // Guarantee GPU swapchain/surface and GTK TLS handles are destroyed while the
-    // runtime and TLS are still valid, never during process `__call_tls_dtors`.
-    drop(_session_cleanup_guard);
 
     Ok(())
 }

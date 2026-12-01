@@ -1,6 +1,6 @@
 [package]
 name = "strata-ui"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -50,6 +50,8 @@ tailwind = []
 device = ["dep:strata-device"]
 audio-dsp = ["dep:strata-audio"]
 audio = ["audio-dsp", "strata-audio/hardware", "strata-audio/reactive"]
+# Opt-in compressed audio decoders (pulls in MPL-2.0 `symphonia`); intentionally excluded from
+# `full-io` and `full` so those presets remain strictly permissive (MIT/Apache-2.0).
 audio-codecs = ["audio", "strata-audio/codecs"]
 media = ["dep:strata-media"]
 hardware = ["dep:strata-hardware"]
@@ -60,15 +62,16 @@ devtools = ["dep:strata-devtools"]
 hot-reload = ["dep:strata-hot-reload"]
 profiling = []
 a11y = []
+# Permissive-only I/O bundle (strictly MIT / Apache-2.0; add `audio-codecs` explicitly if needed).
 full-io = [
     "device",
     "audio",
-    "audio-codecs",
     "media",
     "hardware",
     "tui",
     "pdf",
 ]
+# Permissive-only full engine bundle (strictly MIT / Apache-2.0).
 full = [
     "tailwind",
     "full-io",

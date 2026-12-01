@@ -349,6 +349,11 @@ pub fn export_display_list_to_pdf(
                     m[0], -m[1], -m[4], m[5], m[12], -m[13]
                 );
             }
+            DrawCommand::DrawCanvas2D { bounds, commands } => {
+                if bounds.width > 0.0 && bounds.height > 0.0 && !commands.is_empty() {
+                    emit_canvas2d_pdf_commands(&mut content, &mut ext_gstates, *bounds, commands);
+                }
+            }
             DrawCommand::PopTransform => {
                 let _ = writeln!(content, "Q");
             }
@@ -761,4 +766,579 @@ fn assemble_pdf_document(
     );
 
     pdf
+}
+
+/// Emits native vector PDF 1.7 operators for [`DrawCommand::DrawCanvas2D`], clipped to `bounds`.
+fn emit_canvas2d_pdf_commands(
+    out: &mut String,
+    ext_gstates: &mut Vec<(String, f32)>,
+    bounds: Rect,
+    commands: &[crate::canvas2d::CanvasCommand],
+) {
+    use crate::canvas2d::{
+        CanvasCommand, CanvasLineCap, CanvasLineJoin, CanvasTextAlign, CanvasTextBaseline,
+    };
+
+    let flip_y = |y: f32| -y;
+    let alpha_f = |a: u8| a as f32 / 255.0;
+    let ox = bounds.x;
+    let oy = bounds.y;
+
+    let _ = writeln!(out, "q");
+    let _ = writeln!(
+        out,
+        "{:.3} {:.3} {:.3} {:.3} re W n",
+        bounds.x,
+        flip_y(bounds.y + bounds.height),
+        bounds.width,
+        bounds.height
+    );
+
+    let mut save_depth: usize = 0;
+
+    for cmd in commands {
+        match cmd {
+            CanvasCommand::Save => {
+                save_depth += 1;
+                let _ = writeln!(out, "q");
+            }
+            CanvasCommand::Restore => {
+                if save_depth > 0 {
+                    save_depth -= 1;
+                    let _ = writeln!(out, "Q");
+                }
+            }
+            CanvasCommand::SetLineCap(cap) => {
+                let code = match cap {
+                    CanvasLineCap::Butt => 0,
+                    CanvasLineCap::Round => 1,
+                    CanvasLineCap::Square => 2,
+                };
+                let _ = writeln!(out, "{code} J");
+            }
+            CanvasCommand::SetLineJoin(join) => {
+                let code = match join {
+                    CanvasLineJoin::Miter => 0,
+                    CanvasLineJoin::Round => 1,
+                    CanvasLineJoin::Bevel => 2,
+                };
+                let _ = writeln!(out, "{code} j");
+            }
+            CanvasCommand::SetLineDash { segments, offset } => {
+                if segments.is_empty() {
+                    let _ = writeln!(out, "[] 0 d");
+                } else {
+                    let parts: Vec<String> =
+                        segments.iter().map(|s| format!("{:.3}", s.max(0.0))).collect();
+                    let _ = writeln!(out, "[{}] {:.3} d", parts.join(" "), offset);
+                }
+            }
+            CanvasCommand::ClipPath { verbs } => {
+                if emit_canvas_verbs_pdf(out, verbs, ox, oy) {
+                    let _ = writeln!(out, "W n");
+                }
+            }
+            CanvasCommand::ClearRect { .. } => {}
+            CanvasCommand::FillRect {
+                bounds: r,
+                color,
+            } => {
+                if color.a == 0 || r.width <= 0.0 || r.height <= 0.0 {
+                    continue;
+                }
+                emit_alpha_state(out, ext_gstates, alpha_f(color.a));
+                emit_fill_rgb(out, *color);
+                let _ = writeln!(
+                    out,
+                    "{:.3} {:.3} {:.3} {:.3} re f",
+                    ox + r.x,
+                    flip_y(oy + r.y + r.height),
+                    r.width,
+                    r.height
+                );
+            }
+            CanvasCommand::StrokeRect {
+                bounds: r,
+                color,
+                line_width,
+            } => {
+                if color.a == 0 || *line_width <= 0.0 || r.width <= 0.0 || r.height <= 0.0 {
+                    continue;
+                }
+                emit_alpha_state(out, ext_gstates, alpha_f(color.a));
+                emit_stroke_rgb(out, *color);
+                let _ = writeln!(out, "{:.3} w", line_width);
+                let _ = writeln!(
+                    out,
+                    "{:.3} {:.3} {:.3} {:.3} re S",
+                    ox + r.x,
+                    flip_y(oy + r.y + r.height),
+                    r.width,
+                    r.height
+                );
+            }
+            CanvasCommand::DrawLine {
+                p0,
+                p1,
+                color,
+                line_width,
+            } => {
+                if color.a == 0 || *line_width <= 0.0 {
+                    continue;
+                }
+                emit_alpha_state(out, ext_gstates, alpha_f(color.a));
+                emit_stroke_rgb(out, *color);
+                let _ = writeln!(out, "{:.3} w", line_width);
+                let _ = writeln!(
+                    out,
+                    "{:.3} {:.3} m {:.3} {:.3} l S",
+                    ox + p0.0,
+                    flip_y(oy + p0.1),
+                    ox + p1.0,
+                    flip_y(oy + p1.1)
+                );
+            }
+            CanvasCommand::DrawCircle {
+                center,
+                radius,
+                fill_color,
+                stroke_color,
+                line_width,
+            } => {
+                if *radius <= 0.0 {
+                    continue;
+                }
+                let do_fill = fill_color.filter(|c| c.a > 0);
+                let do_stroke = stroke_color.filter(|c| c.a > 0 && *line_width > 0.0);
+                if do_fill.is_none() && do_stroke.is_none() {
+                    continue;
+                }
+                let cx = ox + center.0;
+                let cy = flip_y(oy + center.1);
+                let r = *radius;
+                let k = r * 0.552_284_8;
+                let emit_circle = |dst: &mut String| {
+                    let _ = writeln!(dst, "{:.3} {:.3} m", cx + r, cy);
+                    let _ = writeln!(
+                        dst,
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c",
+                        cx + r,
+                        cy + k,
+                        cx + k,
+                        cy + r,
+                        cx,
+                        cy + r
+                    );
+                    let _ = writeln!(
+                        dst,
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c",
+                        cx - k,
+                        cy + r,
+                        cx - r,
+                        cy + k,
+                        cx - r,
+                        cy
+                    );
+                    let _ = writeln!(
+                        dst,
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c",
+                        cx - r,
+                        cy - k,
+                        cx - k,
+                        cy - r,
+                        cx,
+                        cy - r
+                    );
+                    let _ = writeln!(
+                        dst,
+                        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c h",
+                        cx + k,
+                        cy - r,
+                        cx + r,
+                        cy - k,
+                        cx + r,
+                        cy
+                    );
+                };
+                if let Some(fc) = do_fill {
+                    emit_alpha_state(out, ext_gstates, alpha_f(fc.a));
+                    emit_fill_rgb(out, fc);
+                    emit_circle(out);
+                    let _ = writeln!(out, "f");
+                }
+                if let Some(sc) = do_stroke {
+                    emit_alpha_state(out, ext_gstates, alpha_f(sc.a));
+                    emit_stroke_rgb(out, sc);
+                    let _ = writeln!(out, "{:.3} w", line_width);
+                    emit_circle(out);
+                    let _ = writeln!(out, "S");
+                }
+            }
+            CanvasCommand::DrawPath {
+                verbs,
+                fill_color,
+                stroke_color,
+                line_width,
+            } => {
+                if verbs.is_empty() {
+                    continue;
+                }
+                if let Some(fc) = fill_color {
+                    if fc.a > 0 {
+                        emit_alpha_state(out, ext_gstates, alpha_f(fc.a));
+                        emit_fill_rgb(out, *fc);
+                        if emit_canvas_verbs_pdf(out, verbs, ox, oy) {
+                            let _ = writeln!(out, "f");
+                        }
+                    }
+                }
+                if let Some(sc) = stroke_color {
+                    if sc.a > 0 && *line_width > 0.0 {
+                        emit_alpha_state(out, ext_gstates, alpha_f(sc.a));
+                        emit_stroke_rgb(out, *sc);
+                        let _ = writeln!(out, "{:.3} w", line_width);
+                        if emit_canvas_verbs_pdf(out, verbs, ox, oy) {
+                            let _ = writeln!(out, "S");
+                        }
+                    }
+                }
+            }
+            CanvasCommand::FillText {
+                text,
+                x,
+                y,
+                color,
+                font_size,
+                font_family,
+                font_weight,
+                text_align,
+                text_baseline,
+                ..
+            } => {
+                if text.is_empty() || color.a == 0 {
+                    continue;
+                }
+                emit_alpha_state(out, ext_gstates, alpha_f(color.a));
+                emit_fill_rgb(out, *color);
+                let is_mono = font_family.to_ascii_lowercase().contains("mono")
+                    || font_family.to_ascii_lowercase().contains("courier");
+                let font_key = if is_mono {
+                    "/F3"
+                } else if *font_weight >= 600 {
+                    "/F2"
+                } else {
+                    "/F1"
+                };
+                let metrics = crate::canvas2d::measure_canvas_text_metrics(
+                    text,
+                    *font_size,
+                    font_family,
+                    *font_weight,
+                    false,
+                );
+                let aligned_x = match text_align {
+                    CanvasTextAlign::Center => *x - metrics.width * 0.5,
+                    CanvasTextAlign::Right | CanvasTextAlign::End => *x - metrics.width,
+                    CanvasTextAlign::Left | CanvasTextAlign::Start => *x,
+                };
+                let baseline_y_css = match text_baseline {
+                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => {
+                        *y + font_size * 0.82
+                    }
+                    CanvasTextBaseline::Middle => *y + font_size * 0.32,
+                    CanvasTextBaseline::Bottom | CanvasTextBaseline::Ideographic => {
+                        *y - font_size * 0.18
+                    }
+                    CanvasTextBaseline::Alphabetic => *y,
+                };
+                let _ = writeln!(
+                    out,
+                    "BT {font_key} {:.2} Tf 0 Tr 1 0 0 1 {:.3} {:.3} Tm ({}) Tj ET",
+                    font_size.max(1.0),
+                    ox + aligned_x,
+                    flip_y(oy + baseline_y_css),
+                    escape_pdf_string(text)
+                );
+            }
+            CanvasCommand::StrokeText {
+                text,
+                x,
+                y,
+                color,
+                line_width,
+                font_size,
+                font_family,
+                font_weight,
+                text_align,
+                text_baseline,
+                ..
+            } => {
+                if text.is_empty() || color.a == 0 || *line_width <= 0.0 {
+                    continue;
+                }
+                emit_alpha_state(out, ext_gstates, alpha_f(color.a));
+                emit_stroke_rgb(out, *color);
+                let _ = writeln!(out, "{:.3} w", line_width);
+                let is_mono = font_family.to_ascii_lowercase().contains("mono")
+                    || font_family.to_ascii_lowercase().contains("courier");
+                let font_key = if is_mono {
+                    "/F3"
+                } else if *font_weight >= 600 {
+                    "/F2"
+                } else {
+                    "/F1"
+                };
+                let metrics = crate::canvas2d::measure_canvas_text_metrics(
+                    text,
+                    *font_size,
+                    font_family,
+                    *font_weight,
+                    false,
+                );
+                let aligned_x = match text_align {
+                    CanvasTextAlign::Center => *x - metrics.width * 0.5,
+                    CanvasTextAlign::Right | CanvasTextAlign::End => *x - metrics.width,
+                    CanvasTextAlign::Left | CanvasTextAlign::Start => *x,
+                };
+                let baseline_y_css = match text_baseline {
+                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => {
+                        *y + font_size * 0.82
+                    }
+                    CanvasTextBaseline::Middle => *y + font_size * 0.32,
+                    CanvasTextBaseline::Bottom | CanvasTextBaseline::Ideographic => {
+                        *y - font_size * 0.18
+                    }
+                    CanvasTextBaseline::Alphabetic => *y,
+                };
+                let _ = writeln!(
+                    out,
+                    "BT {font_key} {:.2} Tf 1 Tr 1 0 0 1 {:.3} {:.3} Tm ({}) Tj ET",
+                    font_size.max(1.0),
+                    ox + aligned_x,
+                    flip_y(oy + baseline_y_css),
+                    escape_pdf_string(text)
+                );
+            }
+        }
+    }
+
+    while save_depth > 0 {
+        save_depth -= 1;
+        let _ = writeln!(out, "Q");
+    }
+    let _ = writeln!(out, "Q");
+}
+
+fn emit_canvas_verbs_pdf(
+    out: &mut String,
+    verbs: &[crate::canvas2d::CanvasPathVerb],
+    ox: f32,
+    oy: f32,
+) -> bool {
+    use crate::canvas2d::CanvasPathVerb;
+
+    let mut emitted = false;
+    let mut cur_x = 0.0_f32;
+    let mut cur_y = 0.0_f32;
+    let mut has_point = false;
+
+    for verb in verbs {
+        match *verb {
+            CanvasPathVerb::MoveTo(x, y) => {
+                let px = ox + x;
+                let py = -(oy + y);
+                let _ = writeln!(out, "{px:.3} {py:.3} m");
+                cur_x = px;
+                cur_y = py;
+                has_point = true;
+                emitted = true;
+            }
+            CanvasPathVerb::LineTo(x, y) => {
+                let px = ox + x;
+                let py = -(oy + y);
+                if !has_point {
+                    let _ = writeln!(out, "{px:.3} {py:.3} m");
+                } else {
+                    let _ = writeln!(out, "{px:.3} {py:.3} l");
+                }
+                cur_x = px;
+                cur_y = py;
+                has_point = true;
+                emitted = true;
+            }
+            CanvasPathVerb::QuadraticCurveTo { cpx, cpy, x, y } => {
+                let qx = ox + cpx;
+                let qy = -(oy + cpy);
+                let ex = ox + x;
+                let ey = -(oy + y);
+                if !has_point {
+                    cur_x = qx;
+                    cur_y = qy;
+                    let _ = writeln!(out, "{cur_x:.3} {cur_y:.3} m");
+                    has_point = true;
+                }
+                // Exact quadratic-to-cubic Bezier degree elevation.
+                let c1x = cur_x + (2.0 / 3.0) * (qx - cur_x);
+                let c1y = cur_y + (2.0 / 3.0) * (qy - cur_y);
+                let c2x = ex + (2.0 / 3.0) * (qx - ex);
+                let c2y = ey + (2.0 / 3.0) * (qy - ey);
+                let _ = writeln!(
+                    out,
+                    "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c"
+                );
+                cur_x = ex;
+                cur_y = ey;
+                emitted = true;
+            }
+            CanvasPathVerb::BezierCurveTo {
+                cp1x,
+                cp1y,
+                cp2x,
+                cp2y,
+                x,
+                y,
+            } => {
+                let c1x = ox + cp1x;
+                let c1y = -(oy + cp1y);
+                let c2x = ox + cp2x;
+                let c2y = -(oy + cp2y);
+                let ex = ox + x;
+                let ey = -(oy + y);
+                if !has_point {
+                    let _ = writeln!(out, "{c1x:.3} {c1y:.3} m");
+                    has_point = true;
+                }
+                let _ = writeln!(
+                    out,
+                    "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c"
+                );
+                cur_x = ex;
+                cur_y = ey;
+                emitted = true;
+            }
+            CanvasPathVerb::Arc {
+                cx,
+                cy,
+                radius,
+                start_angle,
+                end_angle,
+                counter_clockwise,
+            } => {
+                if radius <= 0.0 {
+                    continue;
+                }
+                let mut sweep = end_angle - start_angle;
+                if counter_clockwise {
+                    while sweep > 0.0 {
+                        sweep -= std::f32::consts::TAU;
+                    }
+                    if sweep < -std::f32::consts::TAU {
+                        sweep = -std::f32::consts::TAU;
+                    }
+                } else {
+                    while sweep < 0.0 {
+                        sweep += std::f32::consts::TAU;
+                    }
+                    if sweep > std::f32::consts::TAU {
+                        sweep = std::f32::consts::TAU;
+                    }
+                }
+                let segs = ((sweep.abs() / std::f32::consts::FRAC_PI_2).ceil() as usize).max(1);
+                let step = sweep / segs as f32;
+                let alpha = (4.0 / 3.0) * (step * 0.25).tan();
+                let sx = ox + cx + radius * start_angle.cos();
+                let sy = -(oy + cy + radius * start_angle.sin());
+                if !has_point {
+                    let _ = writeln!(out, "{sx:.3} {sy:.3} m");
+                    has_point = true;
+                } else {
+                    let _ = writeln!(out, "{sx:.3} {sy:.3} l");
+                }
+                for i in 0..segs {
+                    let a0 = start_angle + step * i as f32;
+                    let a1 = start_angle + step * (i + 1) as f32;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    let p0x = ox + cx + radius * c0;
+                    let p0y = -(oy + cy + radius * s0);
+                    let p1x = ox + cx + radius * c1;
+                    let p1y = -(oy + cy + radius * s1);
+                    let c1x = p0x - alpha * radius * s0;
+                    let c1y = p0y - alpha * radius * c0;
+                    let c2x = p1x + alpha * radius * s1;
+                    let c2y = p1y + alpha * radius * c1;
+                    let _ = writeln!(
+                        out,
+                        "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {p1x:.3} {p1y:.3} c"
+                    );
+                    cur_x = p1x;
+                    cur_y = p1y;
+                }
+                emitted = true;
+            }
+            CanvasPathVerb::Close => {
+                if has_point {
+                    let _ = writeln!(out, "h");
+                }
+            }
+        }
+    }
+
+    emitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas2d::{Canvas2DContext, CanvasLineCap, CanvasLineJoin};
+
+    #[test]
+    fn pdf_export_emits_native_vector_operators_for_draw_canvas2d() {
+        let mut ctx = Canvas2DContext::new(300.0, 200.0);
+        ctx.set_css_var("--trace", "#22c55e");
+        assert!(ctx.set_fill_style_str("var(--trace, #ff0000)"));
+        ctx.fill_rect(10.0, 12.0, 80.0, 40.0);
+
+        ctx.save();
+        ctx.set_line_cap(CanvasLineCap::Round);
+        ctx.set_line_join(CanvasLineJoin::Bevel);
+        ctx.set_line_dash(&[6.0, 3.0]);
+        ctx.set_stroke_style(Color::rgb(56, 189, 248));
+        ctx.set_line_width(2.5);
+        ctx.begin_path();
+        ctx.move_to(20.0, 80.0);
+        ctx.quadratic_curve_to(90.0, 20.0, 160.0, 80.0);
+        ctx.arc(160.0, 110.0, 20.0, 0.0, std::f32::consts::PI, false);
+        ctx.close_path();
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.set_font("bold 14px monospace");
+        ctx.set_fill_style(Color::rgb(255, 255, 255));
+        ctx.fill_text("VECTOR OK", 25.0, 170.0);
+
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawCanvas2D {
+            bounds: Rect::new(15.0, 25.0, 300.0, 200.0),
+            commands: ctx.finish(),
+        });
+
+        let opts = PdfExportOptions {
+            compress_streams: false,
+            ..Default::default()
+        };
+        let pdf_bytes = export_display_list_to_pdf(&dl, 400.0, 300.0, &opts);
+        let text = String::from_utf8_lossy(&pdf_bytes);
+
+        assert!(text.starts_with("%PDF-1.7"));
+        assert!(text.contains("re W n"), "Canvas2D must emit viewport clip");
+        assert!(text.contains("re f"), "Canvas2D FillRect must emit re f");
+        assert!(text.contains("1 J"), "Round line cap must emit 1 J");
+        assert!(text.contains("2 j"), "Bevel line join must emit 2 j");
+        assert!(text.contains("[6.000 3.000] 0.000 d"), "Dash pattern must emit d");
+        assert!(text.contains(" c\n"), "Quadratic/Arc curves must emit cubic c operators");
+        assert!(text.contains("h\n"), "ClosePath must emit h");
+        assert!(text.contains("/F3 14.00 Tf"), "Monospace text must select /F3");
+        assert!(text.contains("(VECTOR OK) Tj ET"), "FillText must emit Tj");
+    }
 }

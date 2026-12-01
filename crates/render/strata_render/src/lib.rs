@@ -29,6 +29,8 @@ pub mod gpu3d;
 pub mod gpu_context;
 pub mod gpu_pipeline;
 #[cfg(feature = "wgpu-backend")]
+pub mod gpu_ext;
+#[cfg(feature = "wgpu-backend")]
 pub mod gpu_wgpu;
 pub mod kinetic_scroll;
 pub mod math3d;
@@ -59,8 +61,8 @@ pub use canvas2d::{
 };
 pub use compositor::{Compositor, DamageTracker, DisplayList, DrawCommand};
 pub use custom_shader::{
-    CustomShaderPipeline, FaceCullMode, GpuRenderCallback, GpuRenderContext, PrimitiveTopology,
-    WgslShaderSource, WGSL_COMPUTE_TELEMETRY_SHADER, WGSL_PBR_3D_SHADER,
+    CustomShaderPipeline, FaceCullMode, GpuRenderCallback, GpuRenderContext, GpuSurfaceCallback,
+    PrimitiveTopology, WgslShaderSource, WGSL_COMPUTE_TELEMETRY_SHADER, WGSL_PBR_3D_SHADER,
 };
 pub use font::{
     get_glyph, get_glyph_or_fallback, map_common_unicode, FontFallbackChain, GenericFontFamily,
@@ -80,7 +82,16 @@ pub use gpu_pipeline::{
     QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
 };
 #[cfg(feature = "wgpu-backend")]
+pub use gpu_ext::{
+    GpuExtensionFrameCtx, GpuExtensionRegistry, GpuExtensionShadowCtx, GpuSceneExtension,
+    SharedGpuExtension,
+};
+#[cfg(feature = "wgpu-backend")]
 pub use gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
+/// Re-export of the exact `wgpu` crate version the renderer links, so extension authors never
+/// face a duplicate-`wgpu` type mismatch.
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu;
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu_2d::{GpuStencilClipPipeline, Wgpu2DRenderer};
 pub use kinetic_scroll::{
@@ -88,11 +99,14 @@ pub use kinetic_scroll::{
     RUBBER_BAND_MAX_LIMIT, SPRING_DAMPING, SPRING_STIFFNESS,
 };
 pub use math3d::{Mat4, Ray3D, Vec3, Vec4};
-pub use orbit_controls::{OrbitControls, OrbitInteractionMode};
+pub use orbit_controls::{OrbitControls, OrbitInteractionMode, OrbitUpAxis};
 #[cfg(feature = "pdf")]
 pub use pdf::{export_display_list_to_pdf, PdfExportOptions, PdfPageSize};
 pub use rasterizer::{sd_rounded_rect, sdf_coverage, FrameBuffer, Rasterizer};
-pub use scene3d::{Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, Scene3D, Transform3D};
+pub use scene3d::{
+    Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, RetainedLineBatch, RetainedLineVertex,
+    Scene3D, Transform3D,
+};
 pub use shared_target::{render_hybrid_frame, SharedRenderTarget};
 pub use shm_compositor::{
     CompositorTelemetry, ShmFrameSlot, ShmRingBuffer, SlotState, ZeroCopyCompositor,

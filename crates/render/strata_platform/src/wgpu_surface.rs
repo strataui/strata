@@ -232,7 +232,10 @@ impl WgpuWindowPresenter {
 
         let dev_arc = Arc::new(device);
         let queue_arc = Arc::new(queue);
-        let renderer = Wgpu3DRenderer::from_device(Arc::clone(&dev_arc), Arc::clone(&queue_arc), format);
+        let msaa4 = Wgpu3DRenderer::adapter_supports_msaa_4x(&adapter, format);
+        let mut renderer =
+            Wgpu3DRenderer::from_device(Arc::clone(&dev_arc), Arc::clone(&queue_arc), format);
+        renderer.set_supports_msaa_4x(msaa4);
         let renderer_2d = Wgpu2DRenderer::from_device(dev_arc, queue_arc, format);
         Ok(Self {
             _instance: instance,
@@ -249,6 +252,16 @@ impl WgpuWindowPresenter {
             scene3d_cache_misses: 0,
             display_offscreen: None,
         })
+    }
+
+    /// Configures 3D MSAA sample count (`1` or `4`), returning the active effective sample count.
+    pub fn set_msaa_samples(&mut self, samples: u32) -> u32 {
+        self.renderer.set_sample_count(samples)
+    }
+
+    /// Returns the active 3D MSAA sample count (`1` or `4`).
+    pub fn msaa_samples(&self) -> u32 {
+        self.renderer.sample_count()
     }
 
     pub fn renderer_mut(&mut self) -> &mut Wgpu3DRenderer {
@@ -365,6 +378,37 @@ impl WgpuWindowPresenter {
     ) -> bool {
         let w = width.max(1);
         let h = height.max(1);
+        // Animated GPU extensions (water, spray, impostors) change every frame, so the offscreen
+        // cache can never hit: skip its write + blit entirely and draw straight to the target.
+        let animated_extensions = viewports.iter().any(|(_, scene)| {
+            scene
+                .retained_handle()
+                .is_some_and(|h| h.gpu_extensions_animating())
+        });
+        if animated_extensions {
+            let ov_bg = if draw_overlay {
+                self.ui_overlay.as_ref().map(|ov| &ov.bind_group)
+            } else {
+                None
+            };
+            if viewports.len() == 1 {
+                let (vp, scene) = viewports[0];
+                self.renderer.render_scene_and_overlay_to_view(
+                    scene,
+                    target_view,
+                    w,
+                    h,
+                    Some(vp),
+                    false,
+                    ov_bg,
+                );
+            } else {
+                self.renderer
+                    .render_viewports_and_overlay_to_view(viewports, target_view, w, h, false, ov_bg);
+            }
+            self.scene3d_cache_misses += 1;
+            return false;
+        }
         let key = compute_viewports_3d_cache_key(viewports, w, h, format);
         let cache_hit = self.scene3d_cache.as_ref().is_some_and(|c| {
             c.width == w && c.height == h && c.format == format && c.cache_key == key
@@ -773,6 +817,22 @@ impl WgpuWindowPresenter {
                         );
                     }
                     has_drawn = true;
+                    idx += 1;
+                }
+                HardwareRenderItem::GpuSurface { bounds, callback } => {
+                    let phys_bounds = strata_layout::Rect {
+                        x: bounds.x * sx,
+                        y: bounds.y * sy,
+                        width: bounds.width * sx,
+                        height: bounds.height * sy,
+                    };
+                    let mut ctx = strata_render::custom_shader::GpuRenderContext {
+                        viewport_bounds: phys_bounds,
+                        delta_time: 0.0,
+                        frame_index: 0,
+                        user_data: Some(&self.renderer as &dyn std::any::Any),
+                    };
+                    callback.invoke(&mut ctx);
                     idx += 1;
                 }
             }

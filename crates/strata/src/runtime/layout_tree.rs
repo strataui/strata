@@ -666,7 +666,7 @@ impl AppRuntime {
                     }
                 }
 
-                // 2D / 3D Canvas Viewport handling: Canvas / Canvas2D / Canvas3D (or any element carrying a Canvas2D ScenePayload)
+                // 2D / 3D / Custom GPU Surface Viewport handling
                 let canvas2d_payload = attributes.iter().find_map(|attr| {
                     if let strata_dom::Attribute::ScenePayload(payload) = attr {
                         if payload
@@ -679,6 +679,9 @@ impl AppRuntime {
                                 .is_some()
                             || payload
                                 .downcast_ref::<strata_render::canvas2d::Canvas2DPaintCallback>()
+                                .is_some()
+                            || payload
+                                .downcast_ref::<strata_render::custom_shader::GpuSurfaceCallback>()
                                 .is_some()
                         {
                             return Some(std::sync::Arc::clone(payload));

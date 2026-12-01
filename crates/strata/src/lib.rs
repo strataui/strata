@@ -90,16 +90,23 @@ pub use runtime::{
 #[cfg(target_os = "linux")]
 pub use runtime::{
     launch_gtk, launch_gtk_with_events, launch_gtk_with_frame, launch_wayland,
-    launch_wayland_with_events, launch_x11, launch_x11_with_events,
+    launch_wayland_with_events, launch_wayland_with_frame, launch_x11, launch_x11_with_events,
+    launch_x11_with_frame,
 };
+pub use runtime::{
+    active_window_id, begin_window_drag, close_window, focus_window, live_window_count,
+    minimize_window, notify_all_windows_dirty, open_window, set_window_title,
+    toggle_maximize_window, toggle_window_fullscreen,
+};
+pub use strata_platform::WindowId;
 #[cfg(target_os = "macos")]
-pub use runtime::{launch_macos, launch_macos_with_events};
+pub use runtime::{launch_macos, launch_macos_with_events, launch_macos_with_frame};
 #[cfg(windows)]
-pub use runtime::{launch_win32, launch_win32_with_events};
-#[cfg(target_os = "linux")]
+pub use runtime::{launch_win32, launch_win32_with_events, launch_win32_with_frame};
 pub use strata_platform::{
-    gtk_begin_window_drag, gtk_close, gtk_current_modifiers, gtk_get_clipboard_text,
-    gtk_is_closing, gtk_is_maximized, gtk_minimize, gtk_set_clipboard_text, gtk_toggle_maximize,
+    current_modifiers, get_clipboard_text, gtk_begin_window_drag, gtk_close,
+    gtk_current_modifiers, gtk_get_clipboard_text, gtk_is_closing, gtk_is_maximized, gtk_minimize,
+    gtk_set_clipboard_text, gtk_toggle_maximize, set_clipboard_text,
 };
 pub use strata_dom::{
     get_scroll_offset, scroll_into_view, scroll_to, scroll_to_bottom, scroll_to_top,
@@ -170,25 +177,27 @@ pub mod prelude {
     };
 
     pub use crate::runtime::{
-        app, launch, launch_auto, launch_headless, launch_headless_pump, launch_window,
-        launch_with_config, launch_with_events, launch_with_frame, queue_edit_command,
-        AppFrameInfo, AppLifecycleHooks, AppRuntime, CapturedAncestorAnchor, DynamicTextBinding,
-        EditCommand, FrameOutcome, KeyDispatchResult, PointerCaptureTarget, PointerDownAction,
-        PointerMoveAction, PointerUpAction, StrataApp, StrataAppBuilder,
+        app, launch, launch_auto, launch_headless, launch_headless_pump,
+        launch_headless_with_frame, launch_window, launch_with_config, launch_with_events,
+        launch_with_frame, queue_edit_command, AppFrameInfo, AppLifecycleHooks, AppRuntime,
+        CapturedAncestorAnchor, DynamicTextBinding, EditCommand, FrameOutcome, KeyDispatchResult,
+        PointerCaptureTarget, PointerDownAction, PointerMoveAction, PointerUpAction, StrataApp,
+        StrataAppBuilder,
     };
     #[cfg(target_os = "linux")]
     pub use crate::runtime::{
         launch_gtk, launch_gtk_with_events, launch_gtk_with_frame, launch_wayland,
-        launch_wayland_with_events, launch_x11, launch_x11_with_events,
+        launch_wayland_with_events, launch_wayland_with_frame, launch_x11, launch_x11_with_events,
+        launch_x11_with_frame,
     };
     #[cfg(target_os = "macos")]
-    pub use crate::runtime::{launch_macos, launch_macos_with_events};
+    pub use crate::runtime::{launch_macos, launch_macos_with_events, launch_macos_with_frame};
     #[cfg(windows)]
-    pub use crate::runtime::{launch_win32, launch_win32_with_events};
-    #[cfg(target_os = "linux")]
+    pub use crate::runtime::{launch_win32, launch_win32_with_events, launch_win32_with_frame};
     pub use strata_platform::{
-        gtk_begin_window_drag, gtk_close, gtk_get_clipboard_text, gtk_is_maximized, gtk_minimize,
-        gtk_set_clipboard_text, gtk_toggle_maximize,
+        current_modifiers, get_clipboard_text, gtk_begin_window_drag, gtk_close,
+        gtk_get_clipboard_text, gtk_is_maximized, gtk_minimize, gtk_set_clipboard_text,
+        gtk_toggle_maximize, set_clipboard_text,
     };
     pub use strata_platform::{HoverTooltipStyle, WindowAnchor, WindowConfig};
 }

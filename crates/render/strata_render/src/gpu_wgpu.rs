@@ -3,9 +3,10 @@
 
 use crate::scene3d::{
     Background3D, Camera3D, Geometry3D, Light3D, Material3D, RetainedCameraUniforms,
-    RetainedEnvironmentAssets, RetainedGeoInstance, RetainedMeshAsset, RetainedOceanSurface,
-    RetainedParticleBillboard, RetainedParticleLayer, RetainedParticleSprite, RetainedStar,
-    RetainedTerrainFrame, RetainedTileMesh, RetainedTileTexture, RteTileVertex, Scene3D, TileKeyId,
+    RetainedEnvironmentAssets, RetainedGeoInstance, RetainedLineBatch, RetainedLineVertex,
+    RetainedMeshAsset, RetainedOceanSurface, RetainedParticleBillboard, RetainedParticleLayer,
+    RetainedParticleSprite, RetainedStar, RetainedTerrainFrame, RetainedTileMesh,
+    RetainedTileTexture, RteTileVertex, Scene3D, ShaderSource, TileKeyId,
 };
 use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -281,7 +282,9 @@ fn compute_shadow_light_vp_rte(
             true,
         )
     } else {
-        ([0.0, 1.0, 0.0], eye[1].abs().max(eye_r * 0.5).max(15.0), false)
+        // Local scene: derive altitude strictly from vertical elevation rather than radial distance
+        // from world origin so translating horizontally across a large local scene keeps crisp shadows.
+        ([0.0, 1.0, 0.0], eye[1].abs().max(15.0), false)
     };
 
     let sun_elev = dot3_f64(sun, eye_up);
@@ -290,7 +293,10 @@ fn compute_shadow_light_vp_rte(
     }
 
     // Clamp grazing light angle slightly when constructing the shadow ortho box so distant peaks still fit cleanly.
-    let radius = if is_planet {
+    let radius = if cam.shadow_radius_override_m.is_finite() && cam.shadow_radius_override_m > 0.0
+    {
+        (cam.shadow_radius_override_m as f64).clamp(1.0, 100_000.0)
+    } else if is_planet {
         (eye_alt * 3.8).clamp(380.0, 28_000.0)
     } else {
         (eye_alt * 3.0).clamp(40.0, 1_000.0)
@@ -1380,157 +1386,7 @@ fn vnoise2(x: vec2<f32>) -> f32 {
 const OCEAN_NOISE_PERIOD_M: f32 = 65536.0;
 
 // Wraps global Mercator noise offset seamlessly into [0, 65536) m for bit-exact pan/zoom stability.
-fn ocean_noise_wrap(p_m: vec2<f32>) -> vec2<f32> {
-    return fract(p_m * (1.0 / OCEAN_NOISE_PERIOD_M)) * OCEAN_NOISE_PERIOD_M;
-}
-
-// Maps local ENU metres near `ocean.origin` to invariant global Mercator delta metres
-// so crossing quantized origin cells or 3D<->2.5D morph bands produces zero wave phase jumps.
-fn ocean_merc_from_en(pos_en: vec2<f32>, blend_25d: f32) -> vec2<f32> {
-    if (ocean.world_meta.w < 0.0) {
-        return pos_en;
-    }
-    let orig_lat_rad = ocean.world_meta.z;
-    let east_scale_25d = ocean.world_meta.w;
-    let dlat_est = clamp(pos_en.y * (1.0 / 6378137.0), -0.4, 0.4);
-    let cos_curved = max(cos(clamp(orig_lat_rad + dlat_est, -1.483, 1.483)), 0.15);
-    let cos_eff_e = max(mix(cos_curved, east_scale_25d, blend_25d), 0.15);
-    let cos_eff_n = max(cos(clamp(orig_lat_rad + 0.5 * dlat_est, -1.483, 1.483)), 0.15);
-    return vec2<f32>(pos_en.x / cos_eff_e, pos_en.y / cos_eff_n);
-}
-
-// Full-entropy 24-bit integer hash in [0, 1) avoiding f32 precision striping at large torus periods.
-fn hash21_u32(p: vec2<u32>, seed: u32) -> f32 {
-    var h = p.x * 374761393u + p.y * 668265263u + seed * 1442695041u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    h = h ^ (h >> 16u);
-    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
-}
-
-// Wraps a rotated integer lattice vertex `i` modulo the exact world torus `R * (period_q Z^2)`
-// by projecting back via `R^T` and wrapping mod `period_q * (rx^2 + ry^2)`.
-// Preserves the full 65,536 m repeat period without the `1 / |rot|` period shrinkage.
-fn hash_rot_torus(i: vec2<i32>, ri: vec2<i32>, period_u: i32, seed: u32) -> f32 {
-    let u = vec2<i32>(ri.x * i.x + ri.y * i.y, -ri.y * i.x + ri.x * i.y);
-    let um = ((u % period_u) + vec2<i32>(period_u)) % period_u;
-    return hash21_u32(vec2<u32>(um), seed);
-}
-
-// C2 quintic periodic 2D Perlin gradient noise rotated by integer Pythagorean pair `rot = (rx, ry)`
-// where `OCEAN_NOISE_PERIOD_M * inv_cell` is an integer, giving seamless 65,536 m periodicity
-// with physical cell size `1.0 / (inv_cell * length(rot))` metres.
-// Returns vec3(value in [0,1], grad_x, grad_y) with normalized dimensionless gradient.
-fn pgrad2_periodic_rot(
-    p_mod: vec2<f32>,
-    inv_cell: f32,
-    rot: vec2<f32>,
-    seed: u32,
-) -> vec3<f32> {
-    let q = p_mod * inv_cell;
-    let x = vec2<f32>(rot.x * q.x - rot.y * q.y, rot.y * q.x + rot.x * q.y);
-    let i0_f = floor(x);
-    let i0 = vec2<i32>(i0_f);
-    let f = fract(x);
-    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let one_minus_f = 1.0 - f;
-    let du = 30.0 * f * f * one_minus_f * one_minus_f;
-
-    let ri = vec2<i32>(i32(round(rot.x)), i32(round(rot.y)));
-    let c_sq = max(ri.x * ri.x + ri.y * ri.y, 1);
-    let period_q = max(i32(round(OCEAN_NOISE_PERIOD_M * inv_cell)), 1);
-    let period_u = period_q * c_sq;
-
-    let ang00 = 6.2831853 * hash_rot_torus(i0, ri, period_u, seed);
-    let ang10 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(1, 0), ri, period_u, seed);
-    let ang01 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(0, 1), ri, period_u, seed);
-    let ang11 = 6.2831853 * hash_rot_torus(i0 + vec2<i32>(1, 1), ri, period_u, seed);
-
-    let g00 = vec2<f32>(cos(ang00), sin(ang00));
-    let g10 = vec2<f32>(cos(ang10), sin(ang10));
-    let g01 = vec2<f32>(cos(ang01), sin(ang01));
-    let g11 = vec2<f32>(cos(ang11), sin(ang11));
-
-    let v00 = dot(g00, f);
-    let v10 = dot(g10, f - vec2<f32>(1.0, 0.0));
-    let v01 = dot(g01, f - vec2<f32>(0.0, 1.0));
-    let v11 = dot(g11, f - vec2<f32>(1.0, 1.0));
-
-    let k1 = v10 - v00;
-    let k2 = v01 - v00;
-    let k3 = v00 - v10 - v01 + v11;
-    let h = v00 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
-    let val01 = clamp(h * 0.70 + 0.5, 0.0, 1.0);
-
-    let gx_u = mix(mix(g00.x, g10.x, u.x), mix(g01.x, g11.x, u.x), u.y);
-    let gy_u = mix(mix(g00.y, g10.y, u.x), mix(g01.y, g11.y, u.x), u.y);
-    let dh_dx = gx_u + du.x * (k1 + k3 * u.y);
-    let dh_dy = gy_u + du.y * (k2 + k3 * u.x);
-
-    let inv_rlen = 1.0 / max(length(rot), 1.0);
-    let grad_norm = vec2<f32>(rot.x * dh_dx + rot.y * dh_dy, -rot.y * dh_dx + rot.x * dh_dy) * inv_rlen;
-    return vec3<f32>(val01, grad_norm.x, grad_norm.y);
-}
-
-// Returns Gerstner trochoidal wave displacement vec3(disp_east_m, disp_north_m, disp_up_m)
-// for the 4 primary macro swells using world-locked phases and short-crested wave-group envelopes.
-fn eval_ocean_vertex_train(
-    d_merc: vec2<f32>,
-    p_noise_base: vec2<f32>,
-    wind_dir: vec2<f32>,
-    wind_speed: f32,
-    t: f32,
-    wave_scale: f32,
-    sample_scale_m: f32,
-    sea_exposure: f32,
-    phases0: vec4<f32>,
-) -> vec3<f32> {
-    let dir0 = normalize(wind_dir);
-    let perp0 = vec2<f32>(-dir0.y, dir0.x);
-
-    let drift_slick = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.18));
-    let drift_m = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.42));
-    let n_slick = pgrad2_periodic_rot(drift_slick, 1.0 / 8192.0, vec2<f32>(8.0, 15.0), 101u).x;
-    let n_warp1 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 11u).x;
-    let n_warp2 = pgrad2_periodic_rot(drift_m, 1.0 / 512.0, vec2<f32>(8.0, 15.0), 53u).x;
-    let warp_vec = vec2<f32>(
-        (n_warp1 - 0.5) + (n_slick - 0.5) * 0.65,
-        (n_warp2 - 0.5) - (n_slick - 0.5) * 0.45,
-    );
-    let packet_macro = smoothstep(0.16, 0.86, 0.52 * n_warp1 + 0.28 * n_warp2 + 0.20 * n_slick);
-    let group_macro = 0.24 + 1.34 * packet_macro;
-
-    // Physical Beaufort saturation curve: calm light air -> smooth ~1.38 asymptote at strong wind.
-    let beaufort = clamp(1.38 * (1.0 - exp(-max(wind_speed, 0.3) / 10.5)), 0.10, 1.38);
-    let len_wind = mix(0.48, 1.72, clamp(wind_speed / 18.0, 0.0, 1.3));
-
-    var angs = array<f32, 4>(0.04, -0.26, 0.42, -0.58);
-    var wls = array<f32, 4>(151.0, 97.0, 61.0, 38.0);
-    var amps = array<f32, 4>(0.025, 0.023, 0.020, 0.017);
-    var base_ph = array<f32, 4>(phases0.x, phases0.y, phases0.z, phases0.w);
-
-    var disp = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < 4u; i = i + 1u) {
-        let wl = max((wls[i] * len_wind) / max(wave_scale, 0.15), 4.0);
-        let aa_vs = 1.0 - smoothstep(wl * 0.32, wl * 1.05, sample_scale_m);
-        if (aa_vs > 0.008) {
-            let ca = cos(angs[i]);
-            let sa = sin(angs[i]);
-            let d = dir0 * ca + perp0 * sa;
-            let k = 6.2831853 / wl;
-            let p_eff = d_merc + warp_vec * min(wl * 0.72, 78.0);
-            let ph = base_ph[i] + dot(d, p_eff) * k;
-            let env_alt = 0.24 + 1.34 * smoothstep(0.18, 0.84, select(n_warp1, n_warp2, (i & 1u) == 1u));
-            let env_shift = mix(group_macro, env_alt, select(0.25, 0.62, (i & 1u) == 1u));
-            let steep = amps[i] * beaufort * sea_exposure * aa_vs * env_shift;
-            let amp_m = (steep / k) * 0.56;
-            let q_m = amp_m * 0.48;
-            disp.x += d.x * (cos(ph) * q_m);
-            disp.y += d.y * (cos(ph) * q_m);
-            disp.z += sin(ph) * amp_m;
-        }
-    }
-    return disp;
-}
+// Legacy vertex Gerstner waves removed: low-altitude ocean renders via GpuSceneExtension.
 
 @vertex
 fn vs_terrain(
@@ -1547,94 +1403,7 @@ fn vs_terrain(
     let dv = normalize(ecef_p);
     let land_uv = dir_to_equirect_uv(dv);
 
-    let map_2d = clamp(cam.view_flags.x, 0.0, 1.0);
-    let ocean_on = ocean.origin_high.w * ocean.origin_low.w * (1.0 - map_2d);
-    if (ocean_on > 0.002 && inst.tile_meta.z == 0u) {
-        let cam_minus_orig = (cam.eye_high.xyz - ocean.origin_high.xyz)
-                           + (cam.eye_low.xyz - ocean.origin_low.xyz);
-        let p_rel_orig = world_rel + cam_minus_orig;
-        let east_v = ocean.basis_east.xyz;
-        let north_v = ocean.basis_north.xyz;
-        let up_v = ocean.basis_up.xyz;
-        let pos_en = vec2<f32>(dot(p_rel_orig, east_v), dot(p_rel_orig, north_v));
-        let rel_h = dot(p_rel_orig, up_v);
-        let eye_pos = cam.eye_high.xyz + cam.eye_low.xyz;
-        let eye_r = length(eye_pos);
-        let blend_25d = clamp(cam.env_params.z, 0.0, 1.0) * (1.0 - map_2d);
-        let curve_sag = select(0.0, 1.0, eye_r > 1000000.0)
-            * (1.0 - blend_25d)
-            * dot(pos_en, pos_en)
-            / (2.0 * 6378137.0);
-        let sea_elev = rel_h + curve_sag;
-        let elev_water = 1.0 - smoothstep(-0.25, 2.2, sea_elev);
-        let env_mask_vs = textureSampleLevel(land_mask_tex, env_wrap_sampler, land_uv, 0.0).r;
-        let open_ocean_vs = 1.0 - smoothstep(0.04, 0.52, env_mask_vs);
-
-        let half_span = max(ocean.coastal_params.y, 50.0);
-        let sdf_uv = (pos_en - ocean.coastal_params.zw) / (2.0 * half_span) + vec2<f32>(0.5);
-        let in_sdf = smoothstep(0.01, 0.09, sdf_uv.x) * (1.0 - smoothstep(0.91, 0.99, sdf_uv.x))
-                   * smoothstep(0.01, 0.09, sdf_uv.y) * (1.0 - smoothstep(0.91, 0.99, sdf_uv.y));
-        let sdf_s = textureSampleLevel(
-            coastal_sdf_tex,
-            coastal_sdf_sampler,
-            clamp(sdf_uv, vec2<f32>(0.002), vec2<f32>(0.998)),
-            0.0,
-        );
-        let use_sdf = ocean.blend_params.w * in_sdf;
-        let shore_dist_norm = mix(1.0, sdf_s.g, use_sdf);
-        let shore_taper = mix(1.0, smoothstep(0.02, 0.16, shore_dist_norm), use_sdf);
-        let near_exp_vs = mix(0.32, 0.78, smoothstep(0.06, 0.88, shore_dist_norm));
-        let open_exp_vs = mix(0.38, 1.0, smoothstep(0.05, 0.92, open_ocean_vs));
-        let sea_exposure_vs = mix(
-            1.0,
-            max(near_exp_vs, open_exp_vs),
-            clamp(use_sdf + (1.0 - open_ocean_vs) * 0.65, 0.0, 1.0),
-        );
-        let water_vs = clamp(mix(open_ocean_vs, sdf_s.r, use_sdf) * elev_water * shore_taper, 0.0, 1.0);
-
-        if (water_vs > 0.005) {
-            let view_dist = length(world_rel);
-            let sample_scale_m = max(view_dist * 0.032, 4.0);
-            let wave_strength = ocean.basis_east.w;
-            let wave_scale = ocean.basis_north.w;
-            let d_merc = ocean_merc_from_en(pos_en, blend_25d);
-            let p_noise_base = ocean_noise_wrap(ocean.world_meta.xy + d_merc);
-            let wa = ocean.blend_params.x;
-            let wb = ocean.blend_params.y;
-            let w_sum = max(wa + wb, 1e-4);
-            var disp_enu = vec3<f32>(0.0);
-            if (wa > 0.002) {
-                disp_enu += eval_ocean_vertex_train(
-                    d_merc,
-                    p_noise_base,
-                    ocean.train_a.xy,
-                    ocean.train_a.z,
-                    ocean.train_a.w,
-                    wave_scale,
-                    sample_scale_m,
-                    sea_exposure_vs,
-                    ocean.train_a_phases0,
-                ) * wa;
-            }
-            if (wb > 0.002) {
-                disp_enu += eval_ocean_vertex_train(
-                    d_merc,
-                    p_noise_base,
-                    ocean.train_b.xy,
-                    ocean.train_b.z,
-                    ocean.train_b.w,
-                    wave_scale,
-                    sample_scale_m,
-                    sea_exposure_vs,
-                    ocean.train_b_phases0,
-                ) * wb;
-            }
-            disp_enu = (disp_enu / w_sum) * wave_strength * water_vs * ocean_on * ocean.blend_params.z;
-            let disp_world = east_v * disp_enu.x + north_v * disp_enu.y + up_v * disp_enu.z;
-            world_rel += disp_world;
-            ecef_p += disp_world;
-        }
-    }
+    let _unused_land_uv = land_uv;
 
     let mod_base = floor(inst.center_high.xyz * (1.0 / 256.0)) * 256.0;
     var out: TerrainVsOut;
@@ -1714,177 +1483,6 @@ fn eval_sky_reflection(
 
     let classic = mix(vec3<f32>(0.68, 0.82, 0.95), vec3<f32>(0.14, 0.34, 0.66), pow(h, 0.55));
     return mix(classic, phys, real_sky_w);
-}
-
-// Evaluates 8 directional Nyquist band-limited short-crested Gerstner swells plus a 3-octave
-// macro 500 m – 4.5 km wind-slick roughness cascade and 6 octaves of rotated-torus C2 periodic
-// Perlin gradient wavelets & capillary slopes (true 65,536 m non-repeating period).
-// Uses world-fixed Mercator deltas (`d_merc`) and pre-reduced CPU f64 base phases (`phases0/1`) so
-// ocean waves never jump or alter pattern across camera pan, zoom, or 3D<->2.5D morph transitions.
-// Returns vec4(slope_east, slope_north, crest_steepness, subpixel_aa_and_slick_roughness).
-fn eval_ocean_train(
-    d_merc: vec2<f32>,
-    p_noise_base: vec2<f32>,
-    wind_dir: vec2<f32>,
-    wind_speed: f32,
-    t: f32,
-    wave_scale: f32,
-    px_m: f32,
-    sea_exposure: f32,
-    phases0: vec4<f32>,
-    phases1: vec4<f32>,
-) -> vec4<f32> {
-    let dir0 = normalize(wind_dir);
-    let perp0 = vec2<f32>(-dir0.y, dir0.x);
-
-    // Macro 500 m – 4.5 km wind-slick / cat's-paw cascade for 1–15 km oblique views (65.54 km period).
-    let drift_slick_slow = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.14));
-    let drift_slick_mid = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.18) + perp0 * (t * 0.06));
-    let gm_4km = pgrad2_periodic_rot(drift_slick_slow, 1.0 / 16384.0, vec2<f32>(3.0, 4.0), 211u);
-    let gm_1km = pgrad2_periodic_rot(drift_slick_mid, 1.0 / 16384.0, vec2<f32>(5.0, 12.0), 223u);
-    let gm_500m = pgrad2_periodic_rot(drift_slick_mid, 1.0 / 8192.0, vec2<f32>(8.0, 15.0), 101u);
-    let slick_raw = clamp(0.42 * gm_4km.x + 0.34 * gm_1km.x + 0.24 * gm_500m.x, 0.0, 1.0);
-    let slick_shaped = smoothstep(0.18, 0.82, slick_raw);
-    let slick_energy = mix(0.74, 1.26, slick_shaped);
-
-    // Multi-scale advected Perlin gradient noise drives deep wave packets ("sets"), domain warp, and gusts.
-    let drift_macro = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.42));
-    let drift_cross = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.65) + perp0 * (t * 0.22));
-    let gw1 = pgrad2_periodic_rot(drift_macro, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 11u);
-    let gw2 = pgrad2_periodic_rot(drift_cross, 1.0 / 512.0, vec2<f32>(8.0, 15.0), 53u);
-    let n_warp1 = gw1.x;
-    let n_warp2 = gw2.x;
-    let warp_vec = vec2<f32>(
-        (n_warp1 - 0.5) + (gm_500m.x - 0.5) * 0.65,
-        (n_warp2 - 0.5) - (gm_500m.x - 0.5) * 0.45,
-    );
-    let packet_macro = smoothstep(0.16, 0.86, 0.52 * n_warp1 + 0.28 * n_warp2 + 0.20 * gm_500m.x);
-    let group_macro = (0.24 + 1.34 * packet_macro) * slick_energy;
-
-    let drift_mid = ocean_noise_wrap(p_noise_base - dir0 * (t * 0.85) - perp0 * (t * 0.18));
-    let gc = pgrad2_periodic_rot(drift_mid, 1.0 / 256.0, vec2<f32>(5.0, 12.0), 103u);
-    let drift_b = ocean_noise_wrap(p_noise_base - dir0 * (t * 1.15) + perp0 * (t * 0.31) + vec2<f32>(317.0, 911.0));
-    let gd = pgrad2_periodic_rot(drift_b, 1.0 / 128.0, vec2<f32>(15.0, 8.0), 19u);
-    let n_gust = 0.44 * gc.x + 0.32 * n_warp2 + 0.24 * slick_shaped;
-    let packet_chop = smoothstep(0.14, 0.86, 0.55 * gc.x + 0.45 * gd.x);
-    let group_chop = (0.20 + 1.42 * packet_chop) * slick_energy;
-
-    // Physical Beaufort asymptote: calm light ripples at 2 m/s, rolling swells at 7-12 m/s,
-    // smoothly saturating toward 1.38 in gale winds instead of scaling linearly to extremes.
-    let beaufort = clamp(1.38 * (1.0 - exp(-max(wind_speed, 0.3) / 10.5)), 0.10, 1.38);
-    let len_wind = mix(0.48, 1.72, clamp(wind_speed / 18.0, 0.0, 1.3));
-
-    // 8 incommensurable directional swells localized into short-crested wave packets so no grid stripes form.
-    var angs = array<f32, 8>(0.04, -0.26, 0.42, -0.58, 0.77, -0.86, 0.21, -0.41);
-    var wls = array<f32, 8>(151.0, 97.0, 61.0, 38.0, 23.5, 13.7, 7.9, 4.3);
-    var amps = array<f32, 8>(0.025, 0.023, 0.020, 0.017, 0.014, 0.011, 0.0085, 0.006);
-    var base_ph = array<f32, 8>(
-        phases0.x, phases0.y, phases0.z, phases0.w,
-        phases1.x, phases1.y, phases1.z, phases1.w,
-    );
-
-    var slope = vec2<f32>(0.0);
-    var crest_acc = 0.0;
-    var aa_rough = 0.0;
-    let warp_mid = vec2<f32>(gc.x - 0.5, gd.x - 0.5);
-
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let wl = max((wls[i] * len_wind) / max(wave_scale, 0.15), 1.4);
-        let aa_w = 1.0 - smoothstep(wl * 0.22, wl * 0.58, px_m);
-        if (aa_w > 0.008) {
-            // Exact half-wavelength Nyquist band-limit for the 2nd harmonic (`cos(ph) * sharp`).
-            let aa_h2 = 1.0 - smoothstep(wl * 0.11, wl * 0.29, px_m);
-            let ca = cos(angs[i]);
-            let sa = sin(angs[i]);
-            let d = dir0 * ca + perp0 * sa;
-            let k = 6.2831853 / wl;
-            let w_m = select(min(wl * 0.42, 11.5), min(wl * 0.72, 78.0), i < 4u);
-            let p_eff = d_merc + warp_vec * w_m + warp_mid * min(wl * 0.30, 15.0);
-            let ph = base_ph[i] + dot(d, p_eff) * k;
-            let s = sin(ph);
-            let c = cos(ph);
-            let sharp = 0.5 + 0.5 * s;
-            let sharp_bl = mix(0.5, sharp, aa_h2);
-            let env_src = select(
-                select(n_warp1, n_warp2, (i & 1u) == 1u),
-                select(gd.x, gc.x, (i & 1u) == 1u),
-                i >= 4u,
-            );
-            let env_alt = (0.22 + 1.38 * smoothstep(0.16, 0.84, env_src)) * slick_energy;
-            let env_base = select(group_chop, group_macro, i < 4u);
-            let env = mix(env_base, env_alt, select(0.28, 0.58, (i & 1u) == 1u));
-            let steep = amps[i] * beaufort * sea_exposure * aa_w * env;
-            let d_wave = c * (0.72 + 0.56 * sharp_bl);
-            slope += d * (d_wave * steep);
-            crest_acc += pow(sharp_bl, 2.4) * steep * 4.2 * (0.35 + 0.65 * aa_h2);
-            aa_rough += (1.0 - aa_h2) * aa_w * amps[i] * 0.45;
-        }
-    }
-
-    // 6 isotropic rotated-torus Perlin gradient wavelets (~102m down to ~0.94m) plus gentle
-    // AA-guarded 500 m – 1.3 km macro swell slopes for organic 1–15 km oblique sea texture.
-    var noise_slope = vec2<f32>(0.0);
-    let noise_strength = beaufort * sea_exposure * (0.55 + 0.82 * n_gust) * slick_energy;
-
-    let aa_m1 = 1.0 - smoothstep(320.0, 1100.0, px_m);
-    if (aa_m1 > 0.008) {
-        noise_slope += gm_1km.yz * (0.0055 * beaufort * sea_exposure * slick_energy * aa_m1);
-    }
-    let aa_m5 = 1.0 - smoothstep(120.0, 440.0, px_m);
-    if (aa_m5 > 0.008) {
-        noise_slope += gm_500m.yz * (0.0095 * beaufort * sea_exposure * slick_energy * aa_m5);
-    }
-
-    let cell_a = (512.0 / 5.0) / max(wave_scale, 0.25);
-    let aa_a = 1.0 - smoothstep(cell_a * 0.25, cell_a * 0.85, px_m);
-    if (aa_a > 0.008) {
-        noise_slope += gw1.yz * (0.018 * noise_strength * aa_a);
-    }
-
-    let cell_b = (512.0 / 17.0) / max(wave_scale, 0.25);
-    let aa_b = 1.0 - smoothstep(cell_b * 0.25, cell_b * 0.85, px_m);
-    if (aa_b > 0.008) {
-        noise_slope += gw2.yz * (0.021 * noise_strength * aa_b);
-    }
-
-    let cell_c = (256.0 / 13.0) / max(wave_scale, 0.25);
-    let aa_c = 1.0 - smoothstep(cell_c * 0.25, cell_c * 0.85, px_m);
-    if (aa_c > 0.008) {
-        noise_slope += gc.yz * (0.022 * noise_strength * aa_c);
-    }
-
-    let cell_d = (128.0 / 17.0) / max(wave_scale, 0.25);
-    let aa_d = 1.0 - smoothstep(cell_d * 0.25, cell_d * 0.85, px_m);
-    if (aa_d > 0.008) {
-        noise_slope += gd.yz * (0.020 * noise_strength * aa_d);
-    }
-    aa_rough += (1.0 - aa_d) * 0.028;
-
-    let cell_e = (32.0 / 13.0) / max(wave_scale, 0.25);
-    let aa_e = 1.0 - smoothstep(cell_e * 0.25, cell_e * 0.85, px_m);
-    if (aa_e > 0.008) {
-        let ge = pgrad2_periodic_rot(drift_mid, 1.0 / 32.0, vec2<f32>(12.0, 5.0), 61u).yz;
-        noise_slope += ge * (0.017 * noise_strength * aa_e);
-    }
-    aa_rough += (1.0 - aa_e) * 0.042;
-
-    let cell_f = (16.0 / 17.0) / max(wave_scale, 0.25);
-    let aa_f = 1.0 - smoothstep(cell_f * 0.25, cell_f * 0.85, px_m);
-    if (aa_f > 0.008) {
-        let gf = pgrad2_periodic_rot(drift_b, 1.0 / 16.0, vec2<f32>(8.0, 15.0), 149u).yz;
-        noise_slope += gf * (0.013 * noise_strength * aa_f);
-    }
-    aa_rough += (1.0 - aa_f) * 0.036;
-
-    // Modulate distant/oblique micro-roughness by 500 m – 4.5 km wind-slick lanes & gust bands.
-    let macro_vis = smoothstep(0.5, 3.0, px_m) * (1.0 - smoothstep(220.0, 1100.0, px_m));
-    let slick_rough_delta = (slick_shaped - 0.48) * (0.042 + 0.088 * macro_vis);
-    let rough_out = aa_rough * clamp(sea_exposure * beaufort, 0.15, 1.2)
-                  + slick_rough_delta * clamp(sea_exposure * (0.45 + 0.55 * beaufort), 0.15, 1.2);
-
-    slope += noise_slope;
-    crest_acc += clamp(length(noise_slope) * 1.45, 0.0, 0.36);
-    return vec4<f32>(slope.x, slope.y, crest_acc, rough_out);
 }
 
 fn hash31(p: vec3<f32>) -> f32 {
@@ -2049,290 +1647,20 @@ fn shade_terrain(in: TerrainVsOut, base: vec4<f32>) -> vec4<f32> {
 
     var rgb = base_micro_rgb * lit + atmo_rim * dn_strength;
 
-    // --- GPU-Native Directional Ocean Waves + Optional Coastal Periodic Surf ---
-    let ocean_on = ocean.origin_high.w * ocean.origin_low.w * (1.0 - map_2d);
-    if (ocean_on > 0.002) {
-        // Compute high-precision RTE local tangent coordinates relative to ocean origin.
-        let cam_minus_orig = (cam.eye_high.xyz - ocean.origin_high.xyz)
-                           + (cam.eye_low.xyz - ocean.origin_low.xyz);
-        let p_rel_orig = in.view_rel + cam_minus_orig;
-        let east_v = ocean.basis_east.xyz;
-        let north_v = ocean.basis_north.xyz;
-        let up_v = ocean.basis_up.xyz;
-        let pos_en = vec2<f32>(dot(p_rel_orig, east_v), dot(p_rel_orig, north_v));
-        let rel_h = dot(p_rel_orig, up_v);
-
-        // 5-tap C1-smooth coastal SDF sample eliminates 128x128 u8 bilinear facets along coastlines.
-        let half_span = max(ocean.coastal_params.y, 50.0);
-        let sdf_uv = (pos_en - ocean.coastal_params.zw) / (2.0 * half_span) + vec2<f32>(0.5);
-        let in_sdf = smoothstep(0.01, 0.09, sdf_uv.x) * (1.0 - smoothstep(0.91, 0.99, sdf_uv.x))
-                   * smoothstep(0.01, 0.09, sdf_uv.y) * (1.0 - smoothstep(0.91, 0.99, sdf_uv.y));
-        let sdf_texel = 1.0 / max(vec2<f32>(textureDimensions(coastal_sdf_tex)), vec2<f32>(8.0));
-        let sdf_d = sdf_texel * 0.70;
-        let uv_c = clamp(sdf_uv, vec2<f32>(0.002), vec2<f32>(0.998));
-        let sdf_c0 = textureSampleLevel(coastal_sdf_tex, coastal_sdf_sampler, uv_c, 0.0);
-        let sdf_c1 = textureSampleLevel(coastal_sdf_tex, coastal_sdf_sampler, clamp(uv_c + vec2<f32>(sdf_d.x, sdf_d.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
-        let sdf_c2 = textureSampleLevel(coastal_sdf_tex, coastal_sdf_sampler, clamp(uv_c + vec2<f32>(-sdf_d.x, sdf_d.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
-        let sdf_c3 = textureSampleLevel(coastal_sdf_tex, coastal_sdf_sampler, clamp(uv_c + vec2<f32>(sdf_d.x, -sdf_d.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
-        let sdf_c4 = textureSampleLevel(coastal_sdf_tex, coastal_sdf_sampler, clamp(uv_c + vec2<f32>(-sdf_d.x, -sdf_d.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0);
-        let sdf_s = sdf_c0 * 0.50 + (sdf_c1 + sdf_c2 + sdf_c3 + sdf_c4) * 0.125;
-
-        let use_sdf = ocean.blend_params.w * in_sdf;
-        let curve_sag = select(0.0, 1.0, eye_r > 1000000.0)
-            * (1.0 - blend_25d)
-            * dot(pos_en, pos_en)
-            / (2.0 * 6378137.0);
-        let sea_elev = rel_h + curve_sag;
-        let elev_water = 1.0 - smoothstep(0.6, 5.5, sea_elev);
-
-        // Pixel-sharp water classification from satellite imagery & elevation; SDF fills bright foam holes only.
-        let max_c = max(base.r, max(base.g, base.b));
-        let min_c = min(base.r, min(base.g, base.b));
-        let cool_px = select(0.0, 1.0, (base.b >= base.r - 0.010) && (base.b + 0.030 >= base.g) && ((base.b - base.r >= 0.012) || max_c < 0.42));
-        let emerald_px = select(0.0, 1.0, (base.b >= base.r + 0.014) && (base.g >= base.r + 0.016) && base.r < 0.46);
-        let surf_foam_px = select(0.0, 1.0, (min_c > 0.56) && (base.b >= base.r - 0.012) && (sea_elev < 0.90) && (env_mask.r < 0.72));
-        let warm_land = select(0.0, 1.0, (base.r - base.b >= 0.022) || ((min_c > 0.64) && (base.r > base.b + 0.008)));
-        let img_water = clamp((cool_px + emerald_px + surf_foam_px) * (1.0 - warm_land), 0.0, 1.0);
-
-        let open_ocean_mask = 1.0 - smoothstep(0.04, 0.52, env_mask.r);
-        let gpu_water = clamp(mix(img_water, 1.0, open_ocean_mask) * (1.0 - smoothstep(0.75, 0.96, env_mask.r) * (1.0 - img_water)) * elev_water, 0.0, 1.0);
-        let sdf_surf_fill = clamp((sdf_s.r - 0.55) * 2.2, 0.0, 1.0)
-                          * (1.0 - smoothstep(0.3, 2.0, sea_elev))
-                          * (1.0 - warm_land);
-        let water_mask = clamp(max(gpu_water, sdf_surf_fill * use_sdf), 0.0, 1.0);
-
-        let swash_margin = use_sdf * (1.0 - smoothstep(36.0, 58.0, sdf_s.g * ocean.coastal_params.x))
-                         * (1.0 - smoothstep(0.20, 1.55, sea_elev));
-
-        if (water_mask > 0.01 || swash_margin > 0.01) {
-            let shore_dist_norm = mix(1.0, sdf_s.g, use_sdf);
-            let raw_sdir = sdf_s.ba * 2.0 - vec2<f32>(1.0);
-            let sdir_len = length(raw_sdir);
-            let shore_dir = select(vec2<f32>(1.0, 0.0), raw_sdir / max(sdir_len, 1e-4), sdir_len > 0.05);
-
-            let shoal_boost = use_sdf * (1.0 - smoothstep(0.04, 0.45, shore_dist_norm));
-
-            let wave_strength = ocean.basis_east.w;
-            let wave_scale = ocean.basis_north.w;
-            let glint_scale = ocean.basis_up.w;
-            let d_merc = ocean_merc_from_en(pos_en, blend_25d);
-            let p_noise_base = ocean_noise_wrap(ocean.world_meta.xy + d_merc);
-
-            // Smooth noise-warped open-ocean fetch: calm in sheltered coves (~0.34x), gradually building
-            // seaward to full capped open-sea swells (~1.0x) without shoreline-parallel contour bands.
-            let d_m_raw = shore_dist_norm * ocean.coastal_params.x;
-            let n_cw1 = pgrad2_periodic_rot(p_noise_base, 1.0 / 512.0, vec2<f32>(3.0, 4.0), 71u).x;
-            let n_cw2 = pgrad2_periodic_rot(p_noise_base, 1.0 / 256.0, vec2<f32>(5.0, 12.0), 29u).x;
-            let warp_fetch = (n_cw1 - 0.5) * 110.0 + (n_cw2 - 0.5) * 42.0;
-            let d_fetch = max(d_m_raw + warp_fetch, 0.0);
-            let open_fetch = 1.0 - smoothstep(0.02, 0.54, clamp(env_mask.r + (n_cw1 - 0.5) * 0.18, 0.0, 1.0));
-            let near_fetch = mix(0.32, 0.78, smoothstep(24.0, 320.0, d_fetch));
-            let far_fetch = mix(0.38, 1.0, smoothstep(0.05, 0.92, open_fetch));
-            let sea_exposure = mix(1.0, max(near_fetch, far_fetch), clamp(use_sdf + (1.0 - open_ocean_mask) * 0.65, 0.0, 1.0));
-
-            // Dual-state smooth wind cross-fade (zero phase-spin glitch on wind angle/speed change!).
-            let wa = ocean.blend_params.x;
-            let wb = ocean.blend_params.y;
-            let w_sum = max(wa + wb, 1e-4);
-            var wave_res = vec4<f32>(0.0);
-            if (wa > 0.002) {
-                wave_res += eval_ocean_train(
-                    d_merc,
-                    p_noise_base,
-                    ocean.train_a.xy,
-                    ocean.train_a.z,
-                    ocean.train_a.w,
-                    wave_scale,
-                    px_m,
-                    sea_exposure,
-                    ocean.train_a_phases0,
-                    ocean.train_a_phases1,
-                ) * (wa / w_sum);
-            }
-            if (wb > 0.002) {
-                wave_res += eval_ocean_train(
-                    d_merc,
-                    p_noise_base,
-                    ocean.train_b.xy,
-                    ocean.train_b.z,
-                    ocean.train_b.w,
-                    wave_scale,
-                    px_m,
-                    sea_exposure,
-                    ocean.train_b_phases0,
-                    ocean.train_b_phases1,
-                ) * (wb / w_sum);
-            }
-
-            let eff_wind_speed = (ocean.train_a.z * wa + ocean.train_b.z * wb) / w_sum;
-            let eff_t = (ocean.train_a.w * wa + ocean.train_b.w * wb) / w_sum;
-
-            // Optional Coastal Refracted Breaking Surf & Rhythmic Come-and-Go Beach Swash!
-            var coastal_foam = 0.0;
-            var surf_slope = vec2<f32>(0.0);
-            var swash_cov = 0.0;
-            var wet_darken = 0.0;
-            if (use_sdf > 0.01 && shore_dist_norm < 0.96) {
-                let warp_surf = (n_cw1 - 0.5) * 58.0 + (n_cw2 - 0.5) * 24.0;
-                let d_eff = max(d_m_raw + warp_surf, 0.0);
-                let surf_wl = clamp(mix(28.0, 48.0, clamp(eff_wind_speed / 16.0, 0.0, 1.0)), 24.0, 52.0);
-                let k_surf = 6.2831853 / surf_wl;
-                // Period ~8-11 s real ocean surf period; +omega*t moves crests INWARD toward the beach.
-                let omega_surf = sqrt(9.81 * k_surf) * 0.58;
-
-                // Blend wave propagation direction toward shoreline only close inside <125m (Snell refraction)
-                let refract_w = 1.0 - smoothstep(15.0, 125.0, d_eff);
-                let inc_dir = normalize((ocean.train_a.xy * wa + ocean.train_b.xy * wb) / w_sum + vec2<f32>(1e-4, 0.0));
-                let prop_to_shore = normalize(mix(inc_dir, shore_dir, clamp(0.35 + 0.65 * refract_w, 0.0, 1.0)));
-
-                // Along-shore broken wave-packet envelope breaks continuous rings into organic surf arcs.
-                let p_along = ocean_noise_wrap(p_noise_base - prop_to_shore * (eff_t * 1.4));
-                let n_along = pgrad2_periodic_rot(p_along, 1.0 / 256.0, vec2<f32>(15.0, 8.0), 83u).x;
-                let crest_patch = smoothstep(0.24, 0.76, n_along);
-                let set_group = (0.55 + 0.45 * sin(0.22 * k_surf * d_eff + 0.18 * omega_surf * eff_t + n_cw1 * 3.1))
-                              * (0.45 + 0.90 * crest_patch);
-                let phase_var = k_surf * d_eff + omega_surf * eff_t + (n_cw1 - 0.5) * 2.4;
-                let surf_aa = 1.0 - smoothstep(surf_wl * 0.16, surf_wl * 0.55, px_m);
-
-                // Subtle refracting shoaling swells & broken whitewater crests inside [10m .. 125m] (no 320m rings).
-                let shoal_swell_zone = smoothstep(8.0, 24.0, d_m_raw) * (1.0 - smoothstep(65.0, 130.0, d_m_raw));
-                let breaker_zone = smoothstep(10.0, 26.0, d_m_raw) * (1.0 - smoothstep(55.0, 115.0, d_m_raw));
-                let s_wave = 0.5 + 0.5 * sin(phase_var);
-                let crest_line = pow(s_wave, 5.2) * breaker_zone * set_group * surf_aa;
-                let n_foam = pgrad2_periodic_rot(
-                    ocean_noise_wrap(p_noise_base + prop_to_shore * (eff_t * 1.1)),
-                    1.0 / 32.0,
-                    vec2<f32>(12.0, 5.0),
-                    119u,
-                ).x;
-                let foam_noise = 0.42 + 0.58 * n_foam;
-                let wake_trail = pow(0.5 + 0.5 * sin(phase_var - 0.70), 2.8) * breaker_zone * set_group * 0.24 * surf_aa;
-                coastal_foam += (crest_line * 0.72 + wake_trail) * foam_noise * use_sdf * water_mask;
-                surf_slope += prop_to_shore * (cos(phase_var) * shoal_swell_zone * set_group * 0.042 * surf_aa * use_sdf);
-
-                // Rhythmic Come-and-Go Shoreline Swash: washes UP onto wet beach margin (-8.5m) and slides BACK (+34m).
-                if (swash_margin > 0.01) {
-                    let swash_ph = omega_surf * 0.76 * eff_t + (n_cw1 - 0.5) * 4.8 + (n_along - 0.5) * 2.6;
-                    let rush_raw = 0.5 + 0.5 * sin(swash_ph);
-                    let surge = pow(rush_raw, 0.72);
-                    let surge_vel = cos(swash_ph);
-                    let beach_s = d_m_raw - max(sea_elev, -0.25) * 10.0;
-                    let front_s = mix(34.0, -8.5, surge * clamp(0.68 + 0.52 * n_along, 0.48, 1.22));
-                    let swash_sheet = smoothstep(front_s - 2.5, front_s + 8.5, beach_s)
-                                    * (1.0 - smoothstep(34.0, 54.0, d_m_raw))
-                                    * swash_margin;
-                    let swash_lip = exp(-pow((beach_s - front_s) / 4.2, 2.0))
-                                  * (0.58 + 0.42 * max(surge_vel, 0.0))
-                                  * swash_margin;
-                    let n_lace = pgrad2_periodic_rot(
-                        ocean_noise_wrap(p_noise_base - shore_dir * (eff_t * 0.75)),
-                        1.0 / 16.0,
-                        vec2<f32>(8.0, 15.0),
-                        137u,
-                    ).x;
-                    let lace = smoothstep(0.26, 0.74, n_lace);
-                    let foam_amt = (swash_sheet * 0.44 * lace + swash_lip * 0.84) * surf_aa * use_sdf;
-                    coastal_foam += foam_amt;
-                    let wet_zone = (1.0 - smoothstep(-8.0, 6.0, -beach_s)) * (1.0 - smoothstep(14.0, 34.0, d_m_raw));
-                    wet_darken = wet_zone * swash_margin * 0.24 * use_sdf;
-                    swash_cov = clamp(swash_sheet * 0.62 + swash_lip * 0.90, 0.0, 0.94) * use_sdf;
-                }
-            }
-
-            let cov_eff = clamp(max(water_mask, swash_cov), 0.0, 1.0);
-            var raw_slope = (wave_res.xy * wave_strength + surf_slope) * cov_eff;
-            // Miche breaking-steepness soft limiter caps surface slope cleanly at ~0.40 without flat clipping.
-            let slope_len = length(raw_slope);
-            if (slope_len > 0.16) {
-                let over = slope_len - 0.16;
-                let capped = 0.16 + 0.24 * (over / (0.24 + over));
-                raw_slope *= capped / slope_len;
-            }
-            let n_water = normalize(up_v - east_v * raw_slope.x - north_v * raw_slope.y);
-
-            // Physically based Fresnel sky reflection + grazing-scaled deep pelagic water absorption.
-            let ndotv = max(dot(n_water, view_dir), 0.04);
-            let f_schlick = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
-            let grazing_t = smoothstep(0.92, 0.28, ndotv);
-            var refl_dir = reflect(-view_dir, n_water);
-            let refl_up = dot(refl_dir, local_up);
-            if (refl_up < 0.045) {
-                refl_dir = normalize(refl_dir + local_up * (0.045 - refl_up));
-            }
-            let sky_refl = eval_sky_reflection(refl_dir, local_up, sun_dir, real_sky_w, weather_dark, cloud_cov);
-
-            let sun_elev = dot(local_up, sun_dir);
-            let day_t = smoothstep(-0.08, 0.24, sun_elev);
-            let base_water = base.rgb * lit * (1.0 - wet_darken);
-            let pelagic_col = mix(
-                vec3<f32>(0.024, 0.096, 0.185),
-                vec3<f32>(0.038, 0.168, 0.248),
-                shoal_boost,
-            ) * max(lit, vec3<f32>(0.10));
-            // Scale pelagic absorption with grazing angle so steep top-down zooms below 520 km
-            // preserve orbital ocean tone instead of darkening when Fresnel reflection is minimal.
-            let pelagic_weight = mix(0.08, mix(0.24, 0.40, water_mask), grazing_t);
-            let pelagic_blended = mix(base_water, pelagic_col, pelagic_weight);
-            let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
-            let base_luma = dot(base_water, luma_w);
-            let blended_luma = dot(pelagic_blended, luma_w);
-            let steep_floor_scale = select(
-                1.0,
-                clamp(base_luma / max(blended_luma, 1e-4), 1.0, 1.35),
-                blended_luma < base_luma,
-            );
-            let water_albedo = mix(pelagic_blended * steep_floor_scale, pelagic_blended, grazing_t);
-
-            // Subsurface turquoise glow through sunlit wave crests & shallow coastal water.
-            let sss = pow(clamp(wave_res.z * 0.72, 0.0, 1.0), 1.4) * smoothstep(-0.04, 0.30, sun_elev)
-                    * (0.35 + 0.65 * shoal_boost) * shadow_factor * (1.0 - weather_dark * 0.72);
-            let sss_col = vec3<f32>(0.04, 0.32, 0.36) * sss * 0.38;
-
-            // Crisp GGX-like solar specular glitter path modulated by AA + 500 m – 4.5 km wind-slick roughness.
-            let half_s = normalize(sun_dir + view_dir);
-            let ndoth_s = max(dot(n_water, half_s), 0.0);
-            let rough = clamp(mix(0.065, 0.21, clamp(eff_wind_speed / 22.0, 0.0, 1.0)) + wave_res.w, 0.032, 0.36);
-            let spec_exp = mix(420.0, 32.0, min(rough * 2.9, 1.0));
-            let sun_vis_w = smoothstep(-0.03, 0.12, sun_elev) * (1.0 - clamp(weather_dark * 0.85 + cloud_cov * 0.45, 0.0, 0.96));
-            let sun_spec_col = mix(vec3<f32>(1.0, 0.56, 0.22), vec3<f32>(1.0, 0.97, 0.90), smoothstep(0.0, 0.28, sun_elev));
-            let sun_glint = sun_spec_col * (pow(ndoth_s, spec_exp) * 2.3 + pow(ndoth_s, 22.0) * 0.15)
-                          * sun_vis_w * shadow_factor * glint_scale * cov_eff;
-
-            var moon_glint = vec3<f32>(0.0);
-            if (cam.moon_dir.w > 0.5 && sun_elev < 0.02) {
-                let m_dir = normalize(cam.moon_dir.xyz);
-                let m_elev = dot(local_up, m_dir);
-                if (m_elev > 0.02) {
-                    let half_m = normalize(m_dir + view_dir);
-                    let ndoth_m = max(dot(n_water, half_m), 0.0);
-                    let night_w = (1.0 - smoothstep(-0.10, 0.02, sun_elev)) * (1.0 - cloud_cov * 0.75);
-                    moon_glint = vec3<f32>(0.62, 0.74, 0.92) * pow(ndoth_m, 96.0) * 0.45 * night_w * glint_scale * cov_eff;
-                }
-            }
-
-            // Open-sea whitecap foam gated by fetch & capped Beaufort curve + coastal surf foam.
-            let wind_foam_thresh = clamp((eff_wind_speed - 8.0) / 13.0, 0.0, 0.85) * smoothstep(0.25, 0.85, sea_exposure);
-            let chop_noise = pgrad2_periodic_rot(
-                ocean_noise_wrap(p_noise_base - ocean.train_a.xy * (eff_t * 1.1)),
-                1.0 / 32.0,
-                vec2<f32>(5.0, 12.0),
-                173u,
-            ).x;
-            let whitecap = smoothstep(0.62, 1.12, wave_res.z * wave_strength * (0.72 + 0.56 * chop_noise))
-                         * wind_foam_thresh * 0.52 * water_mask;
-            let total_foam = clamp(whitecap + coastal_foam, 0.0, 0.86);
-            let foam_sun_tint = mix(vec3<f32>(0.98, 0.78, 0.62), vec3<f32>(0.94, 0.97, 1.0), smoothstep(0.02, 0.28, sun_elev));
-            let foam_col = mix(vec3<f32>(0.16, 0.20, 0.28), foam_sun_tint, clamp(day_t * 0.9 + 0.12, 0.12, 1.0))
-                         * mix(1.0, 0.68, weather_dark);
-
-            let refl_w = clamp(f_schlick * 0.86 + mix(0.06, 0.10, grazing_t), 0.0, 0.90);
-            var ocean_rgb = mix(water_albedo + sss_col, sky_refl, refl_w)
-                          + sun_glint + moon_glint;
-            ocean_rgb = mix(ocean_rgb, foam_col, total_foam);
-
-            let dry_wet_rgb = mix(rgb, rgb * (1.0 - wet_darken), step(0.001, wet_darken));
-            let ocean_blend = clamp(cov_eff * ocean.blend_params.z * ocean_on, 0.0, 1.0);
-            rgb = mix(dry_wet_rgb, ocean_rgb, ocean_blend);
+    // --- Lightweight Space-Altitude Orbital Specular Fallback ---
+    // Low/mid-altitude oceans render via the native WGPU compute FFT + CDLOD GpuSceneExtension.
+    let orbital_alt_m = max(eye_r - 6378137.0, 0.0);
+    let orbital_ocean_w = smoothstep(110000.0, 185000.0, orbital_alt_m) * (1.0 - map_2d);
+    if (orbital_ocean_w > 0.002) {
+        let open_ocean = 1.0 - smoothstep(0.08, 0.56, env_mask.r);
+        if (open_ocean > 0.01) {
+            let sun_elev_o = dot(local_up, sun_dir);
+            let sun_vis_o = smoothstep(-0.02, 0.14, sun_elev_o) * (1.0 - weather_dark * 0.8);
+            let half_o = normalize(sun_dir + view_dir);
+            let ndoth_o = max(dot(local_up, half_o), 0.0);
+            let spec_o = pow(ndoth_o, 42.0) * 0.42 * sun_vis_o * open_ocean * orbital_ocean_w;
+            let glint_col = mix(vec3<f32>(1.0, 0.62, 0.30), vec3<f32>(1.0, 0.96, 0.88), smoothstep(0.0, 0.25, sun_elev_o));
+            rgb += glint_col * spec_o * max(ocean.basis_up.w, 0.4);
         }
     }
 
@@ -3086,8 +2414,18 @@ fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
     let ndotv = max(dot(n, view_dir), 0.0);
     let hemi = 0.5 + 0.5 * dot(n, view_dir);
 
+    let world_pos = cam.eye_high.xyz + cam.eye_low.xyz + in.world_rel;
+    let local_up = select(vec3<f32>(0.0, 0.0, 1.0), normalize(world_pos), dot(world_pos, world_pos) > 1e-6);
+    let sun_elev = dot(local_up, sun_dir);
+    let day_t = smoothstep(-0.08, 0.24, sun_elev);
+    let sky_hemi = 0.5 + 0.5 * dot(n, local_up);
+    let day_sky_amb = mix(vec3<f32>(0.30, 0.36, 0.46), vec3<f32>(0.50, 0.56, 0.66), sky_hemi)
+        * mix(1.0, 0.70, cam.weather_opt_params.x);
+    let day_amb = max(cam.ambient_color.rgb * (0.85 + 0.45 * hemi), day_sky_amb * day_t);
+    let sun_scale = mix(1.0, 1.18, day_t) * (1.0 - cam.weather_opt_params.x * 0.55);
+
     let studio_lit = vec3<f32>(0.42 + 0.24 * hemi) * ao + vec3<f32>(0.52) * max(ndotl_sun, ndotv * 0.65);
-    let day_lit = cam.ambient_color.rgb * (0.75 + 0.45 * hemi) * ao + cam.sun_color.rgb * ndotl_sun * (1.0 - cam.weather_opt_params.x * 0.55);
+    let day_lit = day_amb * ao + cam.sun_color.rgb * (ndotl_sun * sun_scale);
     let diffuse_light = mix(studio_lit, day_lit, dn);
 
     let half_vec = select(view_dir, normalize(sun_dir + view_dir), dot(sun_dir + view_dir, sun_dir + view_dir) > 1e-6);
@@ -3101,7 +2439,7 @@ fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
     let cc_fresnel = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
     let cc_spec = vec3<f32>(1.0) * pow(ndoth, 180.0) * clearcoat * (0.35 + 0.65 * cc_fresnel) * max(ndotl_sun, 1.0 - dn);
 
-    let diffuse_albedo = albedo * (1.0 - metalness * 0.65);
+    let diffuse_albedo = albedo * (1.0 - metalness * 0.45);
     let color = clamp(diffuse_albedo * diffuse_light + spec + cc_spec + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(color, tinted.a);
 }
@@ -3480,6 +2818,113 @@ fn fs_overlay(in: OverlayOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     return c;
+}
+"#;
+
+const RETAINED_LINE_WGSL: &str = r#"
+struct GpuLineCamera {
+    view_proj_rte: mat4x4<f32>,
+};
+
+struct GpuLineUniforms {
+    anchor_rel_eye: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: GpuLineCamera;
+@group(0) @binding(1) var<uniform> line_u: GpuLineUniforms;
+
+struct LineIn {
+    @location(0) pos_rel: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct LineOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_line(in: LineIn) -> LineOut {
+    var out: LineOut;
+    let rel = line_u.anchor_rel_eye.xyz + in.pos_rel;
+    out.clip_pos = cam.view_proj_rte * vec4<f32>(rel, 1.0);
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    if (in.color.a <= 0.001) {
+        discard;
+    }
+    return in.color;
+}
+"#;
+
+const MSAA_DEPTH_RESOLVE_WGSL: &str = r#"
+@group(0) @binding(0) var msaa_depth: texture_depth_multisampled_2d;
+
+@vertex
+fn vs_resolve_depth(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    return vec4<f32>(positions[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_resolve_depth(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let dims = textureDimensions(msaa_depth);
+    let max_coord = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let coord = clamp(vec2<i32>(pos.xy), vec2<i32>(0, 0), max_coord);
+    return textureLoad(msaa_depth, coord, 0);
+}
+"#;
+
+const CUSTOM_SHADER_WGSL_VS_PRELUDE: &str = r#"
+struct CustomShaderUniforms {
+    view_proj_rte: mat4x4<f32>,
+    model_col0: vec4<f32>,
+    model_col1: vec4<f32>,
+    model_col2: vec4<f32>,
+    eye_time: vec4<f32>,
+    sun_dir: vec4<f32>,
+    custom_f32: array<vec4<f32>, 16>,
+};
+
+@group(0) @binding(0) var<uniform> u_shader: CustomShaderUniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    let rel_origin = vec3<f32>(u_shader.model_col0.w, u_shader.model_col1.w, u_shader.model_col2.w);
+    let local_tf = u_shader.model_col0.xyz * in.position.x
+        + u_shader.model_col1.xyz * in.position.y
+        + u_shader.model_col2.xyz * in.position.z;
+    let rel_pos = rel_origin + local_tf;
+    out.clip_position = u_shader.view_proj_rte * vec4<f32>(rel_pos, 1.0);
+    out.world_pos = u_shader.eye_time.xyz + rel_pos;
+    let n_tf = u_shader.model_col0.xyz * in.normal.x
+        + u_shader.model_col1.xyz * in.normal.y
+        + u_shader.model_col2.xyz * in.normal.z;
+    out.world_normal = normalize(n_tf + vec3<f32>(0.0, 0.0, 1e-6));
+    out.uv = in.uv;
+    return out;
 }
 "#;
 
@@ -4194,10 +3639,56 @@ struct OffscreenTarget {
     format: wgpu::TextureFormat,
     color: wgpu::Texture,
     color_view: wgpu::TextureView,
-    _depth: wgpu::Texture,
-    depth_view: wgpu::TextureView,
     readback: wgpu::Buffer,
     padded_bytes_per_row: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLineUniforms {
+    anchor_rel_eye: [f32; 4],
+}
+
+struct CachedLineBatch {
+    revision: u64,
+    vbuf: wgpu::Buffer,
+    vertex_count: u32,
+    last_used_seq: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuCustomShaderVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuCustomShaderUniforms {
+    view_proj_rte: [[f32; 4]; 4],
+    model_col0: [f32; 4],
+    model_col1: [f32; 4],
+    model_col2: [f32; 4],
+    eye_time: [f32; 4],
+    sun_dir: [f32; 4],
+    custom_f32: [[f32; 4]; 16],
+}
+
+struct CachedCustomShaderMesh {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    last_used_seq: u64,
+}
+
+struct CachedSceneOverlay3D {
+    width: u32,
+    height: u32,
+    fingerprint: u64,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
 }
 
 struct GpuEnvironmentState {
@@ -5236,6 +4727,8 @@ pub struct Wgpu3DRenderer {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     color_format: wgpu::TextureFormat,
+    sample_count: u32,
+    supports_msaa_4x: bool,
     camera_buffer: wgpu::Buffer,
     sky_pipeline: wgpu::RenderPipeline,
     sky_opaque_pipeline: wgpu::RenderPipeline,
@@ -5305,6 +4798,22 @@ pub struct Wgpu3DRenderer {
     geo_meshes: HashMap<u64, CachedGeoGpuMesh>,
     geo_textures: HashMap<u64, CachedGeoTexture>,
     geo_material_bgs: HashMap<GeoMaterialTexKey, (u64, wgpu::BindGroup)>,
+    line_opaque_depth_pipeline: wgpu::RenderPipeline,
+    line_alpha_depth_pipeline: wgpu::RenderPipeline,
+    line_overlay_no_depth_pipeline: wgpu::RenderPipeline,
+    line_bind_group_layout: wgpu::BindGroupLayout,
+    line_uniform_buffer: wgpu::Buffer,
+    line_uniform_capacity: usize,
+    line_uniform_stride: u32,
+    line_bind_group: wgpu::BindGroup,
+    line_batches: HashMap<u64, CachedLineBatch>,
+    custom_shader_bgl: wgpu::BindGroupLayout,
+    custom_shader_uniform_buffer: wgpu::Buffer,
+    custom_shader_uniform_capacity: usize,
+    custom_shader_uniform_stride: u32,
+    custom_shader_bind_group: wgpu::BindGroup,
+    custom_shader_pipelines: HashMap<(u64, u32), Option<wgpu::RenderPipeline>>,
+    custom_shader_meshes: HashMap<u64, CachedCustomShaderMesh>,
     particle_pipeline: wgpu::RenderPipeline,
     particle_common_bgl: wgpu::BindGroupLayout,
     particle_tex_bgl: wgpu::BindGroupLayout,
@@ -5320,7 +4829,19 @@ pub struct Wgpu3DRenderer {
     scene_blit_pipeline: wgpu::RenderPipeline,
     overlay_bind_group_layout: wgpu::BindGroupLayout,
     overlay_sampler: wgpu::Sampler,
-    depth_target: Option<(u32, u32, wgpu::TextureView)>,
+    scene_overlay_cache: Option<CachedSceneOverlay3D>,
+    depth_resolve_bgl: wgpu::BindGroupLayout,
+    depth_resolve_pipeline: wgpu::RenderPipeline,
+    depth_resolve_bg: Option<(u32, u32, wgpu::BindGroup)>,
+    msaa_color_target: Option<(u32, u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    depth_target: Option<(u32, u32, u32, wgpu::TextureView)>,
+    /// Backing texture of `depth_target` (copy/resolve source for the readable opaque-depth snapshot).
+    depth_texture: Option<wgpu::Texture>,
+    /// Readable `Depth32Float` snapshot of the opaque pass depth handed to GPU extensions.
+    scene_depth_copy: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    ext_last_instant: Option<std::time::Instant>,
+    /// Signature of the last rendered shadow map; an identical signature skips the shadow pass.
+    shadow_cache_sig: Option<u64>,
     offscreen: Option<OffscreenTarget>,
     timestamp_profiler: Option<GpuTimestampProfiler>,
     frame_index: u64,
@@ -5480,14 +5001,29 @@ pub fn request_working_adapter_and_device(
 }
 
 impl Wgpu3DRenderer {
+    /// Returns `true` when `adapter` supports 4x MSAA on both `color_format` and `Depth32Float`.
+    pub fn adapter_supports_msaa_4x(
+        adapter: &wgpu::Adapter,
+        color_format: wgpu::TextureFormat,
+    ) -> bool {
+        let color_flags = adapter.get_texture_format_features(color_format).flags;
+        let depth_flags = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
+            .flags;
+        color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+            && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+    }
+
     /// Creates a headless `Wgpu3DRenderer` using any available hardware or software Vulkan/GL adapter.
     pub fn new_headless(color_format: wgpu::TextureFormat) -> Result<Self, String> {
         let instance = wgpu::Instance::default();
         let (adapter, device, queue) =
             request_working_adapter_and_device(&instance, None, "strata_render_wgpu_device")?;
         let is_software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let msaa4 = Self::adapter_supports_msaa_4x(&adapter, color_format);
         let mut renderer = Self::from_device(Arc::new(device), Arc::new(queue), color_format);
         renderer.is_software_adapter = is_software;
+        renderer.supports_msaa_4x = msaa4;
         Ok(renderer)
     }
 
@@ -7061,6 +6597,158 @@ impl Wgpu3DRenderer {
                 multiview: None,
                 cache: None,
             });
+        // Retained LineList pipeline (opaque depth-tested, alpha depth-tested, and overlay no-depth)
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_retained_line_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(RETAINED_LINE_WGSL.into()),
+        });
+        let line_u_size = std::mem::size_of::<GpuLineUniforms>() as u32;
+        let line_uniform_stride = line_u_size.div_ceil(ubo_align) * ubo_align;
+        let line_uniform_capacity = 64usize;
+        let line_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("strata_3d_line_uniforms"),
+            size: (line_uniform_capacity * line_uniform_stride as usize) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let line_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("strata_3d_line_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: std::num::NonZeroU64::new(line_u_size as u64),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let line_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("strata_3d_line_bg"),
+            layout: &line_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &line_uniform_buffer,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(line_u_size as u64),
+                    }),
+                },
+            ],
+        });
+        let (line_opaque_depth_pipeline, line_alpha_depth_pipeline, line_overlay_no_depth_pipeline) =
+            Self::build_line_pipelines(&device, &line_shader, &line_bind_group_layout, color_format, 1);
+
+        // Custom Material3D::Shader uniform buffer & bind group layout
+        let custom_u_size = std::mem::size_of::<GpuCustomShaderUniforms>() as u32;
+        let custom_shader_uniform_stride = custom_u_size.div_ceil(ubo_align) * ubo_align;
+        let custom_shader_uniform_capacity = 32usize;
+        let custom_shader_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("strata_3d_custom_shader_uniforms"),
+            size: (custom_shader_uniform_capacity * custom_shader_uniform_stride as usize) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let custom_shader_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("strata_3d_custom_shader_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(custom_u_size as u64),
+                    },
+                    count: None,
+                }],
+            });
+        let custom_shader_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("strata_3d_custom_shader_bg"),
+            layout: &custom_shader_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &custom_shader_uniform_buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(custom_u_size as u64),
+                }),
+            }],
+        });
+
+        // MSAA depth-to-single-sample depth resolve pipeline (for scene_depth_copy when sample_count == 4)
+        let depth_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_msaa_depth_resolve_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH_RESOLVE_WGSL.into()),
+        });
+        let depth_resolve_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("strata_3d_msaa_depth_resolve_bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: true,
+                    },
+                    count: None,
+                }],
+            });
+        let depth_resolve_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("strata_3d_msaa_depth_resolve_pl"),
+                bind_group_layouts: &[&depth_resolve_bgl],
+                push_constant_ranges: &[],
+            });
+        let depth_resolve_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_3d_msaa_depth_resolve_pipeline"),
+                layout: Some(&depth_resolve_layout),
+                vertex: wgpu::VertexState {
+                    module: &depth_resolve_shader,
+                    entry_point: Some("vs_resolve_depth"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &depth_resolve_shader,
+                    entry_point: Some("fs_resolve_depth"),
+                    targets: &[],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
         let timestamp_profiler = if device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -7074,6 +6762,8 @@ impl Wgpu3DRenderer {
             device,
             queue,
             color_format,
+            sample_count: 1,
+            supports_msaa_4x: true,
             camera_buffer,
             sky_pipeline,
             sky_opaque_pipeline,
@@ -7143,6 +6833,22 @@ impl Wgpu3DRenderer {
             geo_meshes: HashMap::new(),
             geo_textures: HashMap::new(),
             geo_material_bgs: HashMap::new(),
+            line_opaque_depth_pipeline,
+            line_alpha_depth_pipeline,
+            line_overlay_no_depth_pipeline,
+            line_bind_group_layout,
+            line_uniform_buffer,
+            line_uniform_capacity,
+            line_uniform_stride,
+            line_bind_group,
+            line_batches: HashMap::new(),
+            custom_shader_bgl,
+            custom_shader_uniform_buffer,
+            custom_shader_uniform_capacity,
+            custom_shader_uniform_stride,
+            custom_shader_bind_group,
+            custom_shader_pipelines: HashMap::new(),
+            custom_shader_meshes: HashMap::new(),
             particle_pipeline,
             particle_common_bgl,
             particle_tex_bgl,
@@ -7158,7 +6864,16 @@ impl Wgpu3DRenderer {
             scene_blit_pipeline,
             overlay_bind_group_layout,
             overlay_sampler,
+            scene_overlay_cache: None,
+            depth_resolve_bgl,
+            depth_resolve_pipeline,
+            depth_resolve_bg: None,
+            msaa_color_target: None,
             depth_target: None,
+            depth_texture: None,
+            scene_depth_copy: None,
+            ext_last_instant: None,
+            shadow_cache_sig: None,
             offscreen: None,
             timestamp_profiler,
             frame_index: 0,
@@ -7167,6 +6882,682 @@ impl Wgpu3DRenderer {
             cached_fallback_frames: HashMap::new(),
             is_software_adapter: false,
         }
+    }
+
+    fn build_line_pipelines(
+        device: &wgpu::Device,
+        line_shader: &wgpu::ShaderModule,
+        line_bind_group_layout: &wgpu::BindGroupLayout,
+        color_format: wgpu::TextureFormat,
+        sample_count: u32,
+    ) -> (
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    ) {
+        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_line_pl"),
+            bind_group_layouts: &[line_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let msaa = wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+        let make = |label: &str,
+                    blend: Option<wgpu::BlendState>,
+                    depth_write_enabled: bool,
+                    depth_compare: wgpu::CompareFunction| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&line_layout),
+                vertex: wgpu::VertexState {
+                    module: line_shader,
+                    entry_point: Some("vs_line"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<RetainedLineVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: line_shader,
+                    entry_point: Some("fs_line"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::LineList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled,
+                    depth_compare,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            })
+        };
+        (
+            make(
+                "strata_3d_line_opaque_depth_pipeline",
+                None,
+                true,
+                wgpu::CompareFunction::LessEqual,
+            ),
+            make(
+                "strata_3d_line_alpha_depth_pipeline",
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                false,
+                wgpu::CompareFunction::LessEqual,
+            ),
+            make(
+                "strata_3d_line_overlay_no_depth_pipeline",
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                false,
+                wgpu::CompareFunction::Always,
+            ),
+        )
+    }
+
+    /// Configures hardware MSAA (`1` = disabled, `4` = 4x MSAA) for both swapchain and
+    /// `render_offscreen` passes. Gracefully falls back to `1` when the adapter does not
+    /// advertise 4x MSAA support on the active color/depth formats.
+    ///
+    /// Returns the effective active sample count (`1` or `4`).
+    pub fn set_sample_count(&mut self, samples: u32) -> u32 {
+        let desired = if samples >= 4 && self.supports_msaa_4x {
+            4
+        } else {
+            1
+        };
+        if desired == self.sample_count {
+            return self.sample_count;
+        }
+        self.sample_count = desired;
+        self.depth_target = None;
+        self.depth_texture = None;
+        self.depth_resolve_bg = None;
+        self.msaa_color_target = None;
+        self.rebuild_main_pass_pipelines();
+        self.sample_count
+    }
+
+    /// Returns the active MSAA sample count (`1` or `4`).
+    #[inline]
+    pub fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Updates adapter 4x MSAA capability flag (used by window surface presenters that inspect
+    /// the adapter prior to calling [`Self::from_device`]).
+    pub fn set_supports_msaa_4x(&mut self, supported: bool) {
+        self.supports_msaa_4x = supported;
+        if !supported && self.sample_count > 1 {
+            self.set_sample_count(1);
+        }
+    }
+
+    fn rebuild_main_pass_pipelines(&mut self) {
+        let device = &self.device;
+        let color_format = self.color_format;
+        let msaa = wgpu::MultisampleState {
+            count: self.sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_sky_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SKY_WGSL.into()),
+        });
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_sky_pl"),
+            bind_group_layouts: &[&self.sky_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let make_sky = |label: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&sky_layout),
+                vertex: wgpu::VertexState {
+                    module: &sky_shader,
+                    entry_point: Some("vs_sky"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sky_shader,
+                    entry_point: Some("fs_sky"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            })
+        };
+        self.sky_pipeline =
+            make_sky("strata_3d_sky_pipeline", Some(wgpu::BlendState::ALPHA_BLENDING));
+        self.sky_opaque_pipeline = make_sky("strata_3d_sky_opaque_pipeline", None);
+
+        let star_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_stars_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(STARS_WGSL.into()),
+        });
+        let star_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_stars_pl"),
+            bind_group_layouts: &[&self.star_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        self.star_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("strata_3d_star_pipeline"),
+            layout: Some(&star_layout),
+            vertex: wgpu::VertexState {
+                module: &star_shader,
+                entry_point: Some("vs_star"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &star_shader,
+                entry_point: Some("fs_star"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa,
+            multiview: None,
+            cache: None,
+        });
+
+        let cloud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_cloud_shell_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CLOUD_SHELL_WGSL.into()),
+        });
+        let cloud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_cloud_pl"),
+            bind_group_layouts: &[&self.cloud_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let make_cloud = |label: &str, cull_mode: Option<wgpu::Face>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&cloud_layout),
+                vertex: wgpu::VertexState {
+                    module: &cloud_shader,
+                    entry_point: Some("vs_cloud"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<RteTileVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 16,
+                                shader_location: 1,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &cloud_shader,
+                    entry_point: Some("fs_cloud"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            })
+        };
+        self.cloud_pipeline = make_cloud("strata_3d_cloud_pipeline", Some(wgpu::Face::Back));
+        self.cloud_inside_pipeline =
+            make_cloud("strata_3d_cloud_inside_pipeline", Some(wgpu::Face::Front));
+        self.cloud_twosided_pipeline = make_cloud("strata_3d_cloud_twosided_pipeline", None);
+
+        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_terrain_pull_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_PULL_WGSL.into()),
+        });
+        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_terrain_pl"),
+            bind_group_layouts: &[&self.terrain_bind_group_layout, &self.shadow_ocean_bgl],
+            push_constant_ranges: &[],
+        });
+        let make_terrain = |label: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&terrain_layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_shader,
+                    entry_point: Some(if blend.is_none() {
+                        "fs_terrain_opaque"
+                    } else {
+                        "fs_terrain"
+                    }),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            })
+        };
+        self.terrain_pipeline = make_terrain(
+            "strata_3d_terrain_pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
+        self.terrain_opaque_pipeline = make_terrain("strata_3d_terrain_opaque_pipeline", None);
+
+        let dynamic_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_dynamic_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DYNAMIC_MESH_WGSL.into()),
+        });
+        let dynamic_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_dynamic_pl"),
+            bind_group_layouts: &[&self.dynamic_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        self.dynamic_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("strata_3d_dynamic_pipeline"),
+            layout: Some(&dynamic_layout),
+            vertex: wgpu::VertexState {
+                module: &dynamic_shader,
+                entry_point: Some("vs_dynamic"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<RteTileVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &dynamic_shader,
+                entry_point: Some("fs_dynamic"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa,
+            multiview: None,
+            cache: None,
+        });
+
+        let geo_object_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_geo_object_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GEO_OBJECT_WGSL.into()),
+        });
+        let geo_object_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_geo_object_pl"),
+            bind_group_layouts: &[
+                &self.geo_object_bind_group_layout,
+                &self.shadow_ocean_bgl,
+                &self.geo_tex_bgl,
+            ],
+            push_constant_ranges: &[],
+        });
+        let make_geo = |label: &str,
+                        depth_write_enabled: bool,
+                        blend: Option<wgpu::BlendState>,
+                        cull_mode: Option<wgpu::Face>,
+                        polygon_mode: wgpu::PolygonMode| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&geo_object_layout),
+                vertex: wgpu::VertexState {
+                    module: &geo_object_shader,
+                    entry_point: Some("vs_geo_object"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuGeoVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 16,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 32,
+                                shader_location: 2,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &geo_object_shader,
+                    entry_point: Some("fs_geo_object"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode,
+                    front_face: wgpu::FrontFace::Ccw,
+                    polygon_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            })
+        };
+        self.geo_object_pipeline = make_geo(
+            "strata_3d_geo_object_pipeline",
+            true,
+            None,
+            None,
+            wgpu::PolygonMode::Fill,
+        );
+        self.geo_object_cull_pipeline = make_geo(
+            "strata_3d_geo_object_cull_pipeline",
+            true,
+            None,
+            Some(wgpu::Face::Back),
+            wgpu::PolygonMode::Fill,
+        );
+        self.geo_object_transparent_pipeline = make_geo(
+            "strata_3d_geo_object_transparent_pipeline",
+            false,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+            wgpu::PolygonMode::Fill,
+        );
+        self.geo_object_transparent_cull_pipeline = make_geo(
+            "strata_3d_geo_object_transparent_cull_pipeline",
+            false,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(wgpu::Face::Back),
+            wgpu::PolygonMode::Fill,
+        );
+        let supports_wireframe = device
+            .features()
+            .contains(wgpu::Features::POLYGON_MODE_LINE);
+        self.geo_object_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo(
+                "strata_3d_geo_object_wireframe_pipeline",
+                true,
+                None,
+                None,
+                wgpu::PolygonMode::Line,
+            )
+        });
+        self.geo_object_cull_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo(
+                "strata_3d_geo_object_cull_wireframe_pipeline",
+                true,
+                None,
+                Some(wgpu::Face::Back),
+                wgpu::PolygonMode::Line,
+            )
+        });
+        self.geo_object_transparent_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo(
+                "strata_3d_geo_object_transparent_wireframe_pipeline",
+                false,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                None,
+                wgpu::PolygonMode::Line,
+            )
+        });
+        self.geo_object_transparent_cull_wireframe_pipeline = supports_wireframe.then(|| {
+            make_geo(
+                "strata_3d_geo_object_transparent_cull_wireframe_pipeline",
+                false,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                Some(wgpu::Face::Back),
+                wgpu::PolygonMode::Line,
+            )
+        });
+
+        let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_retained_line_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(RETAINED_LINE_WGSL.into()),
+        });
+        let (l_opaque, l_alpha, l_overlay) = Self::build_line_pipelines(
+            device,
+            &line_shader,
+            &self.line_bind_group_layout,
+            color_format,
+            self.sample_count,
+        );
+        self.line_opaque_depth_pipeline = l_opaque;
+        self.line_alpha_depth_pipeline = l_alpha;
+        self.line_overlay_no_depth_pipeline = l_overlay;
+
+        let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_particle_volume_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(PARTICLE_VOLUME_WGSL.into()),
+        });
+        let particle_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_particle_pl"),
+            bind_group_layouts: &[&self.particle_common_bgl, &self.particle_tex_bgl],
+            push_constant_ranges: &[],
+        });
+        self.particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("strata_3d_particle_pipeline"),
+            layout: Some(&particle_layout),
+            vertex: wgpu::VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_particle"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_shader,
+                entry_point: Some("fs_particle"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: msaa,
+            multiview: None,
+            cache: None,
+        });
+
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_2d_overlay_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_COMPOSITE_WGSL.into()),
+        });
+        let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_2d_overlay_pl"),
+            bind_group_layouts: &[&self.overlay_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        self.overlay_main_pass_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_2d_overlay_main_pass_pipeline"),
+                layout: Some(&overlay_layout),
+                vertex: wgpu::VertexState {
+                    module: &overlay_shader,
+                    entry_point: Some("vs_overlay"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &overlay_shader,
+                    entry_point: Some("fs_overlay"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: wgpu::CompareFunction::Always,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: msaa,
+                multiview: None,
+                cache: None,
+            });
     }
 
     pub fn device(&self) -> &Arc<wgpu::Device> {
@@ -7245,11 +7636,14 @@ impl Wgpu3DRenderer {
         if let Some((_, _, w, h, _, _)) = self.coastal_sdf_cached {
             bytes += (w as u64) * (h as u64) * 4;
         }
-        if let Some((w, h, _)) = self.depth_target {
-            bytes += (w as u64) * (h as u64) * 4;
+        if let Some((w, h, sc, _)) = self.depth_target {
+            bytes += (w as u64) * (h as u64) * 4 * (sc.max(1) as u64);
+        }
+        if let Some((w, h, sc, _, _)) = self.msaa_color_target {
+            bytes += (w as u64) * (h as u64) * 4 * (sc.max(1) as u64);
         }
         if let Some(ref off) = self.offscreen {
-            bytes += (off.width as u64) * (off.height as u64) * 8
+            bytes += (off.width as u64) * (off.height as u64) * 4
                 + (off.padded_bytes_per_row as u64) * (off.height as u64);
         }
         bytes
@@ -7613,6 +8007,7 @@ impl Wgpu3DRenderer {
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 self.shadow_target = Some((clamped_shadow, tex, view));
+                self.shadow_cache_sig = None;
                 need_rebind = true;
             }
         }
@@ -7991,28 +8386,336 @@ impl Wgpu3DRenderer {
     }
 
     fn ensure_depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
-        if let Some((w, h, view)) = &self.depth_target {
-            if *w == width && *h == height {
+        let w = width.max(1);
+        let h = height.max(1);
+        let sc = self.sample_count;
+        if let Some((cw, ch, csc, view)) = &self.depth_target {
+            if *cw == w && *ch == h && *csc == sc {
+                return view.clone();
+            }
+        }
+        let usage = if sc > 1 {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+        };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("strata_3d_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: sc,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        self.depth_target = Some((w, h, sc, view.clone()));
+        self.depth_texture = Some(tex);
+        self.depth_resolve_bg = None;
+        view
+    }
+
+    fn ensure_msaa_color_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
+        let w = width.max(1);
+        let h = height.max(1);
+        let sc = self.sample_count.max(1);
+        if let Some((cw, ch, csc, _, view)) = &self.msaa_color_target {
+            if *cw == w && *ch == h && *csc == sc {
                 return view.clone();
             }
         }
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("strata_3d_depth"),
+            label: Some("strata_3d_msaa_color"),
             size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: sc,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        self.msaa_color_target = Some((w, h, sc, tex, view.clone()));
+        view
+    }
+
+    /// (Re)allocates the readable single-sample `Depth32Float` snapshot target used by GPU extensions.
+    fn ensure_scene_depth_copy(&mut self, width: u32, height: u32) {
+        let (w, h) = (width.max(1), height.max(1));
+        if self
+            .scene_depth_copy
+            .as_ref()
+            .is_some_and(|(cw, ch, _, _)| *cw == w && *ch == h)
+        {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("strata_3d_scene_depth_copy"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
-        self.depth_target = Some((width, height, view.clone()));
-        view
+        self.scene_depth_copy = Some((w, h, tex, view));
+    }
+
+    fn ensure_depth_resolve_bg(
+        &mut self,
+        width: u32,
+        height: u32,
+        msaa_depth_view: &wgpu::TextureView,
+    ) {
+        let (w, h) = (width.max(1), height.max(1));
+        if self
+            .depth_resolve_bg
+            .as_ref()
+            .is_some_and(|(cw, ch, _)| *cw == w && *ch == h)
+        {
+            return;
+        }
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("strata_3d_msaa_depth_resolve_bg"),
+            layout: &self.depth_resolve_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(msaa_depth_view),
+            }],
+        });
+        self.depth_resolve_bg = Some((w, h, bg));
+    }
+
+    fn extract_wgsl_entry_point(source: &str, stage_attr: &str, default_name: &str) -> String {
+        if let Some(pos) = source.find(stage_attr) {
+            let tail = &source[pos + stage_attr.len()..];
+            if let Some(fn_pos) = tail.find("fn ") {
+                let after_fn = tail[fn_pos + 3..].trim_start();
+                let name: String = after_fn
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        default_name.to_string()
+    }
+
+    /// Compiles and caches a custom `Material3D::Shader` WGSL pipeline for `(source_hash, self.sample_count)`.
+    /// Invalid WGSL is caught cleanly via a `wgpu` validation error scope so the caller can fall back to PBR.
+    fn ensure_custom_shader_pipeline(&mut self, source_hash: u64, combined_wgsl: &str) -> bool {
+        let key = (source_hash, self.sample_count);
+        if let Some(entry) = self.custom_shader_pipelines.get(&key) {
+            return entry.is_some();
+        }
+        let vs_entry = Self::extract_wgsl_entry_point(combined_wgsl, "@vertex", "vs_main");
+        let fs_entry = Self::extract_wgsl_entry_point(combined_wgsl, "@fragment", "fs_main");
+
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_3d_custom_material_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(combined_wgsl.into()),
+        });
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("strata_3d_custom_material_pl"),
+                bind_group_layouts: &[&self.custom_shader_bgl],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_3d_custom_material_pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(&vs_entry),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuCustomShaderVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 24,
+                                shader_location: 2,
+                            },
+                        ],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(&fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+        let err = pollster::block_on(self.device.pop_error_scope());
+        if let Some(e) = err {
+            eprintln!("[strata-render] Material3D::Shader WGSL validation failed, falling back to PBR: {e}");
+            self.custom_shader_pipelines.insert(key, None);
+            return false;
+        }
+        self.custom_shader_pipelines.insert(key, Some(pipeline));
+        true
+    }
+
+    /// Rasterizes `scene.overlay()` into a cached GPU RGBA texture bind group for viewport compositing.
+    fn prepare_scene_overlay_3d(
+        &mut self,
+        scene: &Scene3D,
+        vp_w: u32,
+        vp_h: u32,
+    ) -> Option<wgpu::BindGroup> {
+        let overlay = scene.overlay()?;
+        if overlay.is_empty() || vp_w == 0 || vp_h == 0 {
+            return None;
+        }
+        let fp = scene.cache_fingerprint();
+        if let Some(ref cached) = self.scene_overlay_cache {
+            if cached.width == vp_w && cached.height == vp_h && cached.fingerprint == fp {
+                return Some(cached.bind_group.clone());
+            }
+        }
+        let mut fb = crate::rasterizer::FrameBuffer::new(vp_w as usize, vp_h as usize);
+        let vp_rect = strata_layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: vp_w as f32,
+            height: vp_h as f32,
+        };
+        let frame = crate::rasterizer3d::overlay_frame(scene, vp_rect);
+        if let Some(rasterizer) = crate::scene3d::overlay_text_rasterizer() {
+            overlay.render_with(&mut fb, vp_rect, &frame, rasterizer);
+        } else {
+            overlay.render(&mut fb, vp_rect, &frame);
+        }
+        // Premultiply straight RGBA pixels for `PREMULTIPLIED_ALPHA_BLENDING` in `overlay_main_pass_pipeline`.
+        for px in fb.pixels.chunks_exact_mut(4) {
+            let a = px[3] as u16;
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+            }
+        }
+        let format = if self.color_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let recreate = self
+            .scene_overlay_cache
+            .as_ref()
+            .map(|c| c.width != vp_w || c.height != vp_h)
+            .unwrap_or(true);
+        if recreate {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("strata_3d_scene_overlay_tex"),
+                size: wgpu::Extent3d {
+                    width: vp_w,
+                    height: vp_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let bind_group = self.create_overlay_bind_group(&view);
+            self.scene_overlay_cache = Some(CachedSceneOverlay3D {
+                width: vp_w,
+                height: vp_h,
+                fingerprint: fp,
+                texture,
+                bind_group,
+            });
+        }
+        if let Some(ref mut cached) = self.scene_overlay_cache {
+            cached.fingerprint = fp;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &cached.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &fb.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(vp_w * 4),
+                    rows_per_image: Some(vp_h),
+                },
+                wgpu::Extent3d {
+                    width: vp_w,
+                    height: vp_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Some(cached.bind_group.clone());
+        }
+        None
     }
 
     /// Creates an RGBA `wgpu::BindGroup` for compositing a 2D UI HUD texture over a 3D frame.
@@ -8154,6 +8857,9 @@ impl Wgpu3DRenderer {
         multi_viewport_mode: bool,
         overlay_bind_group: Option<&wgpu::BindGroup>,
     ) {
+        if scene.msaa_samples() > 0 && scene.msaa_samples() != self.sample_count {
+            self.set_sample_count(scene.msaa_samples());
+        }
         let perf = gpu_perf_logging_enabled();
         let t_start = std::time::Instant::now();
         let mut t_env = 0.0f64;
@@ -8239,6 +8945,7 @@ impl Wgpu3DRenderer {
         let mut geo_opaque_batches: Vec<(GeoBatchKey, std::ops::Range<u32>)> = Vec::new();
         let mut geo_transparent_batches: Vec<(GeoBatchKey, std::ops::Range<u32>)> = Vec::new();
         let mut staged_geo_instances: Vec<GpuGeoInstance> = Vec::new();
+        let mut terrain_inst_sig: u64 = 0;
 
         if let Some(frame) = terrain_frame_opt.as_ref() {
             let frame_changed = frame.geometry_revision != self.last_geometry_rev
@@ -8359,6 +9066,9 @@ impl Wgpu3DRenderer {
                 terrain_batches.push((topo, idx..(idx + 1)));
             }
 
+            if shadows_active {
+                terrain_inst_sig = hash_bytes64(bytemuck::cast_slice(&instances_gpu));
+            }
             let mut instance_resized = false;
             if instances_gpu.len() > self.instance_capacity {
                 let new_cap = instances_gpu
@@ -9013,6 +9723,286 @@ impl Wgpu3DRenderer {
             }
         }
 
+        // 2b. Upload retained `PrimitiveTopology::LineList` batches and stage RTE anchor offsets.
+        let mut line_opaque_draws: Vec<(u64, u32)> = Vec::new();
+        let mut line_alpha_draws: Vec<(u64, u32)> = Vec::new();
+        let mut line_overlay_draws: Vec<(u64, u32)> = Vec::new();
+        if let Some(frame) = terrain_frame_opt.as_ref() {
+            if !frame.line_batches.is_empty() {
+                let mut active_lines: Vec<(&RetainedLineBatch, u32)> = Vec::new();
+                for batch in frame.line_batches.iter() {
+                    if batch.vertices.len() < 2 {
+                        continue;
+                    }
+                    let usable_verts = (batch.vertices.len() & !1) as u32;
+                    let needs_upload = self
+                        .line_batches
+                        .get(&batch.id)
+                        .map(|c| c.revision != batch.revision || c.vertex_count != usable_verts)
+                        .unwrap_or(true);
+                    if needs_upload {
+                        let byte_len =
+                            (usable_verts as usize * std::mem::size_of::<RetainedLineVertex>())
+                                as u64;
+                        let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("strata_3d_line_batch_vb"),
+                            size: byte_len.max(4),
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        self.queue.write_buffer(
+                            &vbuf,
+                            0,
+                            bytemuck::cast_slice(&batch.vertices[..usable_verts as usize]),
+                        );
+                        self.line_batches.insert(
+                            batch.id,
+                            CachedLineBatch {
+                                revision: batch.revision,
+                                vbuf,
+                                vertex_count: usable_verts,
+                                last_used_seq: frame_idx,
+                            },
+                        );
+                    } else if let Some(cached) = self.line_batches.get_mut(&batch.id) {
+                        cached.last_used_seq = frame_idx;
+                    }
+                    active_lines.push((batch, usable_verts));
+                }
+                if !active_lines.is_empty() {
+                    let stride = self.line_uniform_stride as usize;
+                    if active_lines.len() > self.line_uniform_capacity {
+                        self.line_uniform_capacity = active_lines.len().next_power_of_two();
+                        self.line_uniform_buffer =
+                            self.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("strata_3d_line_uniforms_grown"),
+                                size: (self.line_uniform_capacity * stride) as u64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                        self.line_bind_group =
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("strata_3d_line_bg_grown"),
+                                layout: &self.line_bind_group_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: self.camera_buffer.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: &self.line_uniform_buffer,
+                                                offset: 0,
+                                                size: std::num::NonZeroU64::new(
+                                                    std::mem::size_of::<GpuLineUniforms>() as u64,
+                                                ),
+                                            },
+                                        ),
+                                    },
+                                ],
+                            });
+                    }
+                    let mut staged = vec![0u8; active_lines.len() * stride];
+                    for (i, (batch, _)) in active_lines.iter().enumerate() {
+                        let u = GpuLineUniforms {
+                            anchor_rel_eye: [
+                                (batch.anchor_ecef[0] - cam.eye_ecef[0]) as f32,
+                                (batch.anchor_ecef[1] - cam.eye_ecef[1]) as f32,
+                                (batch.anchor_ecef[2] - cam.eye_ecef[2]) as f32,
+                                0.0,
+                            ],
+                        };
+                        let bytes = bytemuck::bytes_of(&u);
+                        staged[i * stride..i * stride + bytes.len()].copy_from_slice(bytes);
+                        let offset = (i as u32) * self.line_uniform_stride;
+                        if !batch.depth_test {
+                            line_overlay_draws.push((batch.id, offset));
+                        } else if batch.opaque {
+                            line_opaque_draws.push((batch.id, offset));
+                        } else {
+                            line_alpha_draws.push((batch.id, offset));
+                        }
+                    }
+                    self.queue
+                        .write_buffer(&self.line_uniform_buffer, 0, &staged);
+                }
+            }
+            if frame_idx.is_multiple_of(256) && self.line_batches.len() > 64 {
+                self.line_batches
+                    .retain(|_, v| frame_idx.saturating_sub(v.last_used_seq) < 256);
+            }
+        }
+
+        // 2c. Compile & stage custom `Material3D::Shader` WGSL draws (graceful PBR fallback on failure).
+        let mut custom_shader_draws: Vec<(u64, u64, u32)> = Vec::new();
+        let mut custom_shader_handled_mesh_ids: HashSet<u64> = HashSet::new();
+        if scene.retained_handle().is_none() && scene.retained_terrain().is_none() {
+            let mut staged_uniforms: Vec<(u64, u64, GpuCustomShaderUniforms)> = Vec::new();
+            for (mesh_idx, mesh) in scene.meshes.iter().enumerate() {
+                let Material3D::Shader {
+                    vertex_shader,
+                    fragment_shader,
+                    uniforms,
+                    ..
+                } = &mesh.material
+                else {
+                    continue;
+                };
+                let vs_wgsl = match vertex_shader {
+                    Some(ShaderSource::Wgsl(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                let fs_wgsl = match fragment_shader {
+                    Some(ShaderSource::Wgsl(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                let combined_wgsl = match (vs_wgsl, fs_wgsl) {
+                    (Some(vs), Some(fs)) if vs == fs => vs.to_string(),
+                    (Some(vs), Some(fs)) => format!("{vs}\n{fs}"),
+                    (Some(vs), None) if vs.contains("@fragment") => vs.to_string(),
+                    (None, Some(fs)) if fs.contains("@vertex") => fs.to_string(),
+                    (None, Some(fs)) => format!("{CUSTOM_SHADER_WGSL_VS_PRELUDE}\n{fs}"),
+                    _ => continue,
+                };
+                let source_hash = hash_bytes64(combined_wgsl.as_bytes());
+                if !self.ensure_custom_shader_pipeline(source_hash, &combined_wgsl) {
+                    continue;
+                }
+                let mesh_key = hash_mesh_geometry(
+                    &mesh.geometry,
+                    crate::texture3d::UvTransform::IDENTITY,
+                );
+                if !self.custom_shader_meshes.contains_key(&mesh_key) {
+                    let Some((rte_verts, inds)) = mesh3d_geometry_to_rte(
+                        &mesh.geometry,
+                        crate::texture3d::UvTransform::IDENTITY,
+                    ) else {
+                        continue;
+                    };
+                    if inds.is_empty() {
+                        continue;
+                    }
+                    let cverts: Vec<GpuCustomShaderVertex> = rte_verts
+                        .iter()
+                        .map(|v| GpuCustomShaderVertex {
+                            position: v.position(),
+                            normal: v.normal(),
+                            uv: v.uv(),
+                        })
+                        .collect();
+                    let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("strata_3d_custom_shader_vb"),
+                        size: (cverts.len() * std::mem::size_of::<GpuCustomShaderVertex>()) as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue
+                        .write_buffer(&vbuf, 0, bytemuck::cast_slice(&cverts));
+                    let ibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("strata_3d_custom_shader_ib"),
+                        size: (inds.len() * 4) as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue
+                        .write_buffer(&ibuf, 0, bytemuck::cast_slice(&inds));
+                    self.custom_shader_meshes.insert(
+                        mesh_key,
+                        CachedCustomShaderMesh {
+                            vbuf,
+                            ibuf,
+                            index_count: inds.len() as u32,
+                            last_used_seq: frame_idx,
+                        },
+                    );
+                } else if let Some(cached) = self.custom_shader_meshes.get_mut(&mesh_key) {
+                    cached.last_used_seq = frame_idx;
+                }
+                let model_cols =
+                    transform3d_model_cols(mesh.transform.rotation, mesh.transform.scale);
+                let rel_x = (mesh.transform.position[0] as f64 - cam.eye_ecef[0]) as f32;
+                let rel_y = (mesh.transform.position[1] as f64 - cam.eye_ecef[1]) as f32;
+                let rel_z = (mesh.transform.position[2] as f64 - cam.eye_ecef[2]) as f32;
+                let mut custom_f32 = [[0.0f32; 4]; 16];
+                for (ui, (_, &val)) in uniforms.iter().take(64).enumerate() {
+                    custom_f32[ui / 4][ui % 4] = val;
+                }
+                let gpu_u = GpuCustomShaderUniforms {
+                    view_proj_rte: cam.view_proj_rte,
+                    model_col0: [model_cols[0][0], model_cols[0][1], model_cols[0][2], rel_x],
+                    model_col1: [model_cols[1][0], model_cols[1][1], model_cols[1][2], rel_y],
+                    model_col2: [model_cols[2][0], model_cols[2][1], model_cols[2][2], rel_z],
+                    eye_time: [
+                        cam.eye_ecef[0] as f32,
+                        cam.eye_ecef[1] as f32,
+                        cam.eye_ecef[2] as f32,
+                        cam.time_s,
+                    ],
+                    sun_dir: [
+                        cam.sun_dir[0],
+                        cam.sun_dir[1],
+                        cam.sun_dir[2],
+                        uniforms.len().min(64) as f32,
+                    ],
+                    custom_f32,
+                };
+                staged_uniforms.push((source_hash, mesh_key, gpu_u));
+                custom_shader_handled_mesh_ids.insert(0xD800_0000_0000_0000u64 | (mesh_idx as u64 + 1));
+            }
+            if !staged_uniforms.is_empty() {
+                let stride = self.custom_shader_uniform_stride as usize;
+                if staged_uniforms.len() > self.custom_shader_uniform_capacity {
+                    self.custom_shader_uniform_capacity =
+                        staged_uniforms.len().next_power_of_two();
+                    self.custom_shader_uniform_buffer =
+                        self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("strata_3d_custom_shader_uniforms_grown"),
+                            size: (self.custom_shader_uniform_capacity * stride) as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                    self.custom_shader_bind_group =
+                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("strata_3d_custom_shader_bg_grown"),
+                            layout: &self.custom_shader_bgl,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.custom_shader_uniform_buffer,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(std::mem::size_of::<
+                                        GpuCustomShaderUniforms,
+                                    >(
+                                    )
+                                        as u64),
+                                }),
+                            }],
+                        });
+                }
+                let mut staged = vec![0u8; staged_uniforms.len() * stride];
+                for (i, (sh_hash, mesh_key, u)) in staged_uniforms.iter().enumerate() {
+                    let bytes = bytemuck::bytes_of(u);
+                    staged[i * stride..i * stride + bytes.len()].copy_from_slice(bytes);
+                    custom_shader_draws.push((
+                        *sh_hash,
+                        *mesh_key,
+                        (i as u32) * self.custom_shader_uniform_stride,
+                    ));
+                }
+                self.queue
+                    .write_buffer(&self.custom_shader_uniform_buffer, 0, &staged);
+            }
+            if frame_idx.is_multiple_of(256) && self.custom_shader_meshes.len() > 64 {
+                self.custom_shader_meshes
+                    .retain(|_, v| frame_idx.saturating_sub(v.last_used_seq) < 256);
+            }
+        }
+
+        // 2d. Rasterize `Scene3D::overlay` (if present) into a cached GPU RGBA texture bind group.
+        let scene_overlay_bg = self.prepare_scene_overlay_3d(scene, vp_w_u32, vp_h_u32);
+
         let ocean_opt = terrain_frame_opt.as_ref().and_then(|f| f.ocean.as_deref());
         self.sync_shadow_and_ocean_resources(shadows_active, cam.shadow_map_size, ocean_opt);
 
@@ -9039,7 +10029,35 @@ impl Wgpu3DRenderer {
                     }
                 })
                 .collect();
-        let depth_view = self.ensure_depth_view(target_width.max(1), target_height.max(1));
+        let tw_safe = target_width.max(1);
+        let th_safe = target_height.max(1);
+        let depth_view = self.ensure_depth_view(tw_safe, th_safe);
+        let msaa_color_view = if self.sample_count > 1 {
+            Some(self.ensure_msaa_color_view(tw_safe, th_safe))
+        } else {
+            None
+        };
+
+        // Low-level GPU extensions (compute + shadow/opaque/water/transparent draws) attached to the scene.
+        let gpu_extensions: Vec<crate::gpu_ext::SharedGpuExtension> = scene
+            .retained_handle()
+            .map(|h| h.gpu_extensions())
+            .unwrap_or_default();
+        let ext_active = !gpu_extensions.is_empty() && self.depth_texture.is_some();
+        let mut ext_dt_s = 0.0f32;
+        if ext_active {
+            self.ensure_scene_depth_copy(tw_safe, th_safe);
+            if self.sample_count > 1 {
+                self.ensure_depth_resolve_bg(tw_safe, th_safe, &depth_view);
+            }
+            let now = std::time::Instant::now();
+            ext_dt_s = self
+                .ext_last_instant
+                .map(|l| now.duration_since(l).as_secs_f32())
+                .unwrap_or(0.0)
+                .clamp(0.0, 0.25);
+            self.ext_last_instant = Some(now);
+        }
 
         let clear_op = if !clear_color_target {
             wgpu::LoadOp::Load
@@ -9069,10 +10087,114 @@ impl Wgpu3DRenderer {
                 label: Some("strata_3d_render_encoder"),
             });
 
-        // Opt-in directional shadow map pass for 2.5D mountains & opaque 3D objects (0.00 ms when off).
+        let ext_ctx = if ext_active {
+            Some(crate::gpu_ext::GpuExtensionFrameCtx {
+                device: &self.device,
+                queue: &self.queue,
+                color_format: self.color_format,
+                depth_format: wgpu::TextureFormat::Depth32Float,
+                sample_count: self.sample_count,
+                camera_buffer: &self.camera_buffer,
+                camera: &cam,
+                viewport_size: [vp_w, vp_h],
+                target_size: [tw_safe, th_safe],
+                frame_index: frame_idx,
+                dt_s: ext_dt_s,
+                scene_depth_view: self.scene_depth_copy.as_ref().map(|(_, _, _, v)| v),
+                shadow_map_view: if shadows_active {
+                    self.shadow_target.as_ref().map(|(_, _, v)| v)
+                } else {
+                    None
+                },
+                shadow_sampler: &self.shadow_sampler,
+                land_mask_view: &self.env_state.land_mask_view,
+            })
+        } else {
+            None
+        };
+        let ext_opaque_ctx = if ext_active {
+            Some(crate::gpu_ext::GpuExtensionFrameCtx {
+                device: &self.device,
+                queue: &self.queue,
+                color_format: self.color_format,
+                depth_format: wgpu::TextureFormat::Depth32Float,
+                sample_count: self.sample_count,
+                camera_buffer: &self.camera_buffer,
+                camera: &cam,
+                viewport_size: [vp_w, vp_h],
+                target_size: [tw_safe, th_safe],
+                frame_index: frame_idx,
+                dt_s: ext_dt_s,
+                scene_depth_view: None,
+                shadow_map_view: if shadows_active {
+                    self.shadow_target.as_ref().map(|(_, _, v)| v)
+                } else {
+                    None
+                },
+                shadow_sampler: &self.shadow_sampler,
+                land_mask_view: &self.env_state.land_mask_view,
+            })
+        } else {
+            None
+        };
+        if let Some(ref ctx) = ext_ctx {
+            for ext in &gpu_extensions {
+                if let Ok(mut g) = ext.lock() {
+                    g.encode_compute(ctx, &mut encoder);
+                }
+            }
+        }
+
+        // Opt-in directional shadow map pass for 2.5D mountains, opaque 3D objects, & shadow extensions.
         let mut wrote_shadow_ts = false;
         let has_geo_shadow_casters = geo_opaque_batches.iter().any(|(k, _)| k.cast_shadows);
-        if shadows_active && (draw_count > 0 || has_geo_shadow_casters) {
+        let has_ext_shadow_casters = gpu_extensions
+            .iter()
+            .any(|e| e.lock().map(|g| g.casts_shadows()).unwrap_or(false));
+        let any_ext_animating = gpu_extensions
+            .iter()
+            .any(|e| e.lock().map(|g| g.is_animating()).unwrap_or(false));
+        // A shadow map is a pure function of the light frustum and the caster set. When the
+        // camera, sun, tiles and shadow-casting objects are bit-identical to the previous
+        // frame (and no animated extension casts shadows), reuse the stored depth map (0.00 ms).
+        let shadow_sig = if shadows_active && !(has_ext_shadow_casters && any_ext_animating) {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            terrain_inst_sig.hash(&mut h);
+            has_ext_shadow_casters.hash(&mut h);
+            for col in shadow_frustum.light_vp_rte.iter() {
+                for v in col.iter() {
+                    v.to_bits().hash(&mut h);
+                }
+            }
+            shadow_frustum.shadow_radius_m.to_bits().hash(&mut h);
+            cam.shadow_map_size.hash(&mut h);
+            for (key, range) in &geo_opaque_batches {
+                if !key.cast_shadows {
+                    continue;
+                }
+                key.mesh_id.hash(&mut h);
+                range.start.hash(&mut h);
+                range.end.hash(&mut h);
+                if let Some(slice) = staged_geo_instances.get(range.start as usize..range.end as usize)
+                {
+                    hash_bytes64(bytemuck::cast_slice(slice)).hash(&mut h);
+                }
+                self.geo_meshes
+                    .get(&key.mesh_id)
+                    .map(|m| m.revision)
+                    .hash(&mut h);
+            }
+            Some(h.finish())
+        } else {
+            None
+        };
+        let shadow_cached = shadow_sig.is_some() && self.shadow_cache_sig == shadow_sig;
+        if shadows_active
+            && !shadow_cached
+            && (draw_count > 0 || has_geo_shadow_casters || has_ext_shadow_casters)
+        {
+            self.shadow_cache_sig = shadow_sig;
             if let Some((_, _, ref shadow_view)) = self.shadow_target {
                 let shadow_ts = ts_slot.and_then(|slot_idx| {
                     self.timestamp_profiler.as_ref().map(|p| {
@@ -9121,6 +10243,26 @@ impl Wgpu3DRenderer {
                         spass.draw_indexed(0..gpu_mesh.index_count, 0, range.clone());
                     }
                 }
+                if has_ext_shadow_casters {
+                    let shadow_ctx = crate::gpu_ext::GpuExtensionShadowCtx {
+                        device: &self.device,
+                        queue: &self.queue,
+                        depth_format: wgpu::TextureFormat::Depth32Float,
+                        shadow_map_size: cam.shadow_map_size.clamp(512, 4096),
+                        light_view_proj_rte: shadow_frustum.light_vp_rte,
+                        shadow_radius_m: shadow_frustum.shadow_radius_m,
+                        camera_buffer: &self.camera_buffer,
+                        camera: &cam,
+                        frame_index: frame_idx,
+                    };
+                    for ext in &gpu_extensions {
+                        if let Ok(mut g) = ext.lock() {
+                            if g.casts_shadows() {
+                                g.render_shadow(&shadow_ctx, &mut spass);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -9130,15 +10272,21 @@ impl Wgpu3DRenderer {
                     wgpu::RenderPassTimestampWrites {
                         query_set: &p.slots[slot_idx].query_set,
                         beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: Some(3),
+                        end_of_pass_write_index: if ext_active { None } else { Some(3) },
                     }
                 })
             });
+            let active_color_view = msaa_color_view.as_ref().unwrap_or(target_view);
+            let main_resolve_target = if self.sample_count > 1 && !ext_active {
+                Some(target_view)
+            } else {
+                None
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("strata_3d_main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
+                    view: active_color_view,
+                    resolve_target: main_resolve_target,
                     ops: wgpu::Operations {
                         load: clear_op,
                         store: wgpu::StoreOp::Store,
@@ -9148,7 +10296,11 @@ impl Wgpu3DRenderer {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if ext_active {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -9156,24 +10308,27 @@ impl Wgpu3DRenderer {
                 occlusion_query_set: None,
             });
 
-            if let Some([vx, vy, vw, vh]) = viewport {
-                let x = vx.max(0.0).min((target_width.saturating_sub(1)) as f32);
-                let y = vy.max(0.0).min((target_height.saturating_sub(1)) as f32);
-                let max_w = (target_width as f32 - x).max(1.0);
-                let max_h = (target_height as f32 - y).max(1.0);
-                let w = vw.max(1.0).min(max_w);
-                let h = vh.max(1.0).min(max_h);
-                let xi = (x.floor() as u32).min(target_width.saturating_sub(1));
-                let yi = (y.floor() as u32).min(target_height.saturating_sub(1));
-                let wi = (w.round() as u32)
-                    .max(1)
-                    .min(target_width.saturating_sub(xi).max(1));
-                let hi = (h.round() as u32)
-                    .max(1)
-                    .min(target_height.saturating_sub(yi).max(1));
-                pass.set_viewport(x, y, w, h, 0.0, 1.0);
-                pass.set_scissor_rect(xi, yi, wi, hi);
-            }
+            let apply_viewport = |pass: &mut wgpu::RenderPass<'_>| {
+                if let Some([vx, vy, vw, vh]) = viewport {
+                    let x = vx.max(0.0).min((target_width.saturating_sub(1)) as f32);
+                    let y = vy.max(0.0).min((target_height.saturating_sub(1)) as f32);
+                    let max_w = (target_width as f32 - x).max(1.0);
+                    let max_h = (target_height as f32 - y).max(1.0);
+                    let w = vw.max(1.0).min(max_w);
+                    let h = vh.max(1.0).min(max_h);
+                    let xi = (x.floor() as u32).min(target_width.saturating_sub(1));
+                    let yi = (y.floor() as u32).min(target_height.saturating_sub(1));
+                    let wi = (w.round() as u32)
+                        .max(1)
+                        .min(target_width.saturating_sub(xi).max(1));
+                    let hi = (h.round() as u32)
+                        .max(1)
+                        .min(target_height.saturating_sub(yi).max(1));
+                    pass.set_viewport(x, y, w, h, 0.0, 1.0);
+                    pass.set_scissor_rect(xi, yi, wi, hi);
+                }
+            };
+            apply_viewport(&mut pass);
 
             let terrain_first = draw_count > 0
                 && all_terrain_opaque
@@ -9245,6 +10400,9 @@ impl Wgpu3DRenderer {
                 pass.set_bind_group(0, &self.geo_object_bind_group, &[]);
                 pass.set_bind_group(1, &self.shadow_ocean_bind_group, &[]);
                 for (key, range) in &geo_opaque_batches {
+                    if custom_shader_handled_mesh_ids.contains(&key.mesh_id) {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.geo_meshes.get(&key.mesh_id) else {
                         continue;
                     };
@@ -9257,6 +10415,137 @@ impl Wgpu3DRenderer {
                     pass.set_vertex_buffer(0, gpu_mesh.vbuf.slice(..));
                     pass.set_index_buffer(gpu_mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gpu_mesh.index_count, 0, range.clone());
+                }
+            }
+
+            if !custom_shader_draws.is_empty() {
+                for &(sh_hash, mesh_key, dyn_offset) in &custom_shader_draws {
+                    let Some(Some(pipeline)) =
+                        self.custom_shader_pipelines.get(&(sh_hash, self.sample_count))
+                    else {
+                        continue;
+                    };
+                    let Some(mesh) = self.custom_shader_meshes.get(&mesh_key) else {
+                        continue;
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &self.custom_shader_bind_group, &[dyn_offset]);
+                    pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                    pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
+
+            if !line_opaque_draws.is_empty() {
+                pass.set_pipeline(&self.line_opaque_depth_pipeline);
+                for &(batch_id, dyn_offset) in &line_opaque_draws {
+                    let Some(batch) = self.line_batches.get(&batch_id) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, &self.line_bind_group, &[dyn_offset]);
+                    pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                    pass.draw(0..batch.vertex_count, 0..1);
+                }
+            }
+
+            // Extension opaque geometry writes into the opaque depth buffer BEFORE the depth snapshot copy.
+            if let Some(ref octx) = ext_opaque_ctx {
+                for ext in &gpu_extensions {
+                    if let Ok(mut g) = ext.lock() {
+                        g.render_opaque(octx, &mut pass);
+                    }
+                }
+            }
+
+            if let Some(ref ctx) = ext_ctx {
+                // End the opaque pass, snapshot (or MSAA-resolve) its depth so water can read the
+                // true seabed / hull / custom-opaque distance, then continue drawing with `LoadOp::Load`.
+                drop(pass);
+                if self.sample_count > 1 {
+                    if let (Some((_, _, _, dst_view)), Some((_, _, resolve_bg))) =
+                        (self.scene_depth_copy.as_ref(), self.depth_resolve_bg.as_ref())
+                    {
+                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("strata_3d_msaa_depth_resolve_pass"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: dst_view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                        });
+                        rpass.set_pipeline(&self.depth_resolve_pipeline);
+                        rpass.set_bind_group(0, resolve_bg, &[]);
+                        rpass.draw(0..3, 0..1);
+                    }
+                } else if let (Some(src), Some((cw, ch, dst, _))) =
+                    (self.depth_texture.as_ref(), self.scene_depth_copy.as_ref())
+                {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::DepthOnly,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: dst,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::DepthOnly,
+                        },
+                        wgpu::Extent3d {
+                            width: *cw,
+                            height: *ch,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                let water_ts = ts_slot.and_then(|slot_idx| {
+                    self.timestamp_profiler.as_ref().map(|p| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set: &p.slots[slot_idx].query_set,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(3),
+                        }
+                    })
+                });
+                let water_resolve_target = if self.sample_count > 1 {
+                    Some(target_view)
+                } else {
+                    None
+                };
+                pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("strata_3d_water_transparent_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: active_color_view,
+                        resolve_target: water_resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: water_ts,
+                    occlusion_query_set: None,
+                });
+                apply_viewport(&mut pass);
+                for ext in &gpu_extensions {
+                    if let Ok(mut g) = ext.lock() {
+                        g.render_water(ctx, &mut pass);
+                    }
                 }
             }
 
@@ -9298,6 +10587,9 @@ impl Wgpu3DRenderer {
                 pass.set_bind_group(0, &self.geo_object_bind_group, &[]);
                 pass.set_bind_group(1, &self.shadow_ocean_bind_group, &[]);
                 for (key, range) in &geo_transparent_batches {
+                    if custom_shader_handled_mesh_ids.contains(&key.mesh_id) {
+                        continue;
+                    }
                     let Some(gpu_mesh) = self.geo_meshes.get(&key.mesh_id) else {
                         continue;
                     };
@@ -9313,6 +10605,38 @@ impl Wgpu3DRenderer {
                 }
             }
 
+            if let Some(ref ctx) = ext_ctx {
+                for ext in &gpu_extensions {
+                    if let Ok(mut g) = ext.lock() {
+                        g.render_transparent(ctx, &mut pass);
+                    }
+                }
+            }
+
+            if !line_alpha_draws.is_empty() {
+                pass.set_pipeline(&self.line_alpha_depth_pipeline);
+                for &(batch_id, dyn_offset) in &line_alpha_draws {
+                    let Some(batch) = self.line_batches.get(&batch_id) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, &self.line_bind_group, &[dyn_offset]);
+                    pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                    pass.draw(0..batch.vertex_count, 0..1);
+                }
+            }
+
+            if !line_overlay_draws.is_empty() {
+                pass.set_pipeline(&self.line_overlay_no_depth_pipeline);
+                for &(batch_id, dyn_offset) in &line_overlay_draws {
+                    let Some(batch) = self.line_batches.get(&batch_id) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, &self.line_bind_group, &[dyn_offset]);
+                    pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                    pass.draw(0..batch.vertex_count, 0..1);
+                }
+            }
+
             if !particle_draws.is_empty() {
                 pass.set_pipeline(&self.particle_pipeline);
                 for (i, (count, tex_id_opt)) in particle_draws.iter().enumerate() {
@@ -9325,6 +10649,13 @@ impl Wgpu3DRenderer {
                     pass.set_bind_group(1, tex_bg, &[]);
                     pass.draw(0..6, 0..*count);
                 }
+            }
+
+            // Viewport-scoped `Scene3D::overlay` (`Overlay3D`: polylines, markers, circles, labels).
+            if let Some(ref sc_ov_bg) = scene_overlay_bg {
+                pass.set_pipeline(&self.overlay_main_pass_pipeline);
+                pass.set_bind_group(0, sc_ov_bg, &[]);
+                pass.draw(0..3, 0..1);
             }
 
             if let Some(ov_bg) = overlay_bind_group {
@@ -9508,21 +10839,6 @@ impl Wgpu3DRenderer {
                 view_formats: &[],
             });
             let color_view = color.create_view(&Default::default());
-            let depth = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("strata_3d_offscreen_depth"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let depth_view = depth.create_view(&Default::default());
             let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("strata_3d_offscreen_readback"),
                 size: (padded * h) as u64,
@@ -9535,15 +10851,12 @@ impl Wgpu3DRenderer {
                 format: self.color_format,
                 color,
                 color_view,
-                _depth: depth,
-                depth_view,
                 readback: rb,
                 padded_bytes_per_row: padded,
             });
         }
 
         let target_view = self.offscreen.as_ref().unwrap().color_view.clone();
-        self.depth_target = Some((w, h, self.offscreen.as_ref().unwrap().depth_view.clone()));
         self.render_scene_to_view(scene, &target_view, w, h, None, unlimited_upload_budget);
 
         if !readback {
@@ -9687,6 +11000,14 @@ fn hash_mesh_geometry(geom: &Geometry3D, uv_tf: crate::texture3d::UvTransform) -
     h.max(1)
 }
 
+/// Fast 64-bit content hash used for render-cache signatures.
+fn hash_bytes64(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(bytes);
+    h.finish()
+}
+
 fn scene_texture_to_retained(
     scene: &Scene3D,
     tex_id: crate::texture3d::TextureId,
@@ -9723,7 +11044,7 @@ pub fn fallback_frame_from_scene3d(
     let mut geo_instances: Vec<RetainedGeoInstance> = Vec::with_capacity(scene.meshes.len());
     let mut next_asset_slot: u64 = 1;
 
-    for mesh in &scene.meshes {
+    for (mesh_idx, mesh) in scene.meshes.iter().enumerate() {
         let anchor_ecef = [
             mesh.transform.position[0] as f64,
             mesh.transform.position[1] as f64,
@@ -9796,8 +11117,13 @@ pub fn fallback_frame_from_scene3d(
         let Some((verts, inds)) = mesh3d_geometry_to_rte(&mesh.geometry, uv_tf) else {
             continue;
         };
-        let asset_id = 0xD000_0000_0000_0000u64 | next_asset_slot;
-        next_asset_slot += 1;
+        let asset_id = if matches!(mesh.material, Material3D::Shader { .. }) {
+            0xD800_0000_0000_0000u64 | (mesh_idx as u64 + 1)
+        } else {
+            let id = 0xD000_0000_0000_0000u64 | next_asset_slot;
+            next_asset_slot += 1;
+            id
+        };
         let rev = hash_mesh_geometry(&mesh.geometry, uv_tf);
         geo_mesh_assets.push(Arc::new(RetainedMeshAsset {
             id: asset_id,
@@ -10497,6 +11823,36 @@ mod slab_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_scene_shadow_frustum_stays_tight_far_from_origin_and_honors_override() {
+        let mut cam = RetainedCameraUniforms::default();
+        // Low-altitude local camera translated 7 km horizontally from (0, 0, 0).
+        cam.eye_ecef = [5_000.0, 20.0, 5_000.0];
+        cam.sun_dir = [0.4, 0.8, 0.447_213_6];
+        cam.local_25d_blend = 1.0;
+        cam.terrain_25d_shadows = 1.0;
+        cam.shadow_map_size = 2048;
+
+        let frustum = compute_shadow_light_vp_rte(&cam, cam.shadow_map_size);
+        assert!(frustum.active);
+        // Previously `eye_r * 0.5` ballooned this to 1000.0 m! Now it stays tight at 20 * 3 = 60 m.
+        assert!(
+            (frustum.shadow_radius_m - 60.0).abs() < 1e-3,
+            "expected tight 60m local shadow radius at y=20m far from origin, got {}",
+            frustum.shadow_radius_m
+        );
+
+        // Explicit shadow_radius_override_m must override automatic sizing cleanly.
+        cam.shadow_radius_override_m = 25.0;
+        let overridden = compute_shadow_light_vp_rte(&cam, cam.shadow_map_size);
+        assert!(overridden.active);
+        assert!(
+            (overridden.shadow_radius_m - 25.0).abs() < 1e-3,
+            "expected overridden 25m shadow radius, got {}",
+            overridden.shadow_radius_m
+        );
     }
 }
 

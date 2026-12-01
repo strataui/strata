@@ -932,6 +932,10 @@ pub struct RetainedCameraUniforms {
     pub cloud_25d_cover_boost: f32,
     /// Flat 2D map morph factor (`0.0` = 3D/2.5D perspective scene, `1.0` = flat 2D map imagery).
     pub map_2d_morph: f32,
+    /// Optional explicit directional shadow orthographic half-extent in metres (`0.0` = automatic).
+    /// When `> 0.0`, overrides the camera-altitude-derived shadow radius so local CAD/robotics
+    /// scenes maintain crisp shadow texel density regardless of world position.
+    pub shadow_radius_override_m: f32,
 }
 
 impl Default for RetainedCameraUniforms {
@@ -980,12 +984,65 @@ impl Default for RetainedCameraUniforms {
             cloud_tint_rgb: [1.0, 1.0, 1.0],
             cloud_25d_cover_boost: 0.0,
             map_2d_morph: 0.0,
+            shadow_radius_override_m: 0.0,
+        }
+    }
+}
+
+/// Vertex for native hardware `PrimitiveTopology::LineList` retained batches.
+///
+/// `pos_rel` is relative to [`RetainedLineBatch::anchor_ecef`] in metres (`f32`), while
+/// `color` is straight RGBA `[r, g, b, a]` in `0.0..=1.0`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "wgpu-backend", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct RetainedLineVertex {
+    pub pos_rel: [f32; 3],
+    pub color: [f32; 4],
+}
+
+impl RetainedLineVertex {
+    #[inline]
+    pub const fn new(pos_rel: [f32; 3], color: [f32; 4]) -> Self {
+        Self { pos_rel, color }
+    }
+}
+
+/// First-class retained `PrimitiveTopology::LineList` batch uploaded to GPU VRAM and cached by
+/// `(id, revision)` alongside [`RetainedMeshAsset`].
+///
+/// Every consecutive pair of vertices `(vertices[2*i], vertices[2*i + 1])` renders one hardware
+/// line segment anchored at `anchor_ecef` with double-precision RTE subtraction against `eye_ecef`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetainedLineBatch {
+    pub id: u64,
+    pub revision: u64,
+    pub anchor_ecef: [f64; 3],
+    pub vertices: std::sync::Arc<Vec<RetainedLineVertex>>,
+    /// When `true` (default), tests against the scene depth buffer; when `false`, draws on top
+    /// (useful for gizmos, wireframes, and selection overlays).
+    pub depth_test: bool,
+    /// When `true`, draws during the opaque pass (writing depth if `depth_test` is enabled);
+    /// when `false` (default), draws alpha-blended during the transparent pass.
+    pub opaque: bool,
+}
+
+impl Default for RetainedLineBatch {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            revision: 0,
+            anchor_ecef: [0.0; 3],
+            vertices: std::sync::Arc::default(),
+            depth_test: true,
+            opaque: false,
         }
     }
 }
 
 /// Snapshot of retained terrain tiles, textures, dynamic meshes, instanced geo objects,
-/// GPU-instanced 2D camera-local particle volumes, GPU ocean surface, and camera parameters.
+/// GPU-instanced 2D camera-local particle volumes, GPU ocean surface, retained line batches,
+/// and camera parameters.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RetainedTerrainFrame {
     pub camera: RetainedCameraUniforms,
@@ -999,6 +1056,7 @@ pub struct RetainedTerrainFrame {
     pub dynamic_meshes: Vec<RetainedDynamicMesh>,
     pub geo_mesh_assets: std::sync::Arc<Vec<std::sync::Arc<RetainedMeshAsset>>>,
     pub geo_instances: std::sync::Arc<Vec<RetainedGeoInstance>>,
+    pub line_batches: std::sync::Arc<Vec<RetainedLineBatch>>,
     pub particle_layers: std::sync::Arc<Vec<RetainedParticleLayer>>,
     pub particle_textures: std::sync::Arc<Vec<std::sync::Arc<RetainedTileTexture>>>,
     pub ocean: Option<std::sync::Arc<RetainedOceanSurface>>,
@@ -1023,6 +1081,8 @@ struct RetainedScene3DInner {
     overlay_generation: std::sync::atomic::AtomicU64,
     geo_revision: std::sync::atomic::AtomicU64,
     state: std::sync::RwLock<RetainedSceneState>,
+    #[cfg(feature = "wgpu-backend")]
+    extensions: crate::gpu_ext::GpuExtensionRegistry,
 }
 
 /// Thread-safe retained 3D scene handle shared between host state (camera/worker) and `Canvas3D`.
@@ -1075,8 +1135,44 @@ impl RetainedScene3D {
                     fallback_scene: None,
                     cached_canvas_scene: None,
                 }),
+                #[cfg(feature = "wgpu-backend")]
+                extensions: crate::gpu_ext::GpuExtensionRegistry::default(),
             }),
         }
+    }
+
+    /// Attaches a low-level [`crate::GpuSceneExtension`] that runs inside this scene's renderer
+    /// frame (compute before passes; water / transparent draws after the opaque depth snapshot).
+    #[cfg(feature = "wgpu-backend")]
+    pub fn attach_gpu_extension(&self, ext: crate::gpu_ext::SharedGpuExtension) {
+        self.inner.extensions.attach(ext);
+        self.request_gpu_continuation();
+    }
+
+    /// Detaches every attached GPU extension.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn clear_gpu_extensions(&self) {
+        self.inner.extensions.clear();
+        self.request_gpu_continuation();
+    }
+
+    /// Snapshot of the currently attached GPU extensions.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn gpu_extensions(&self) -> Vec<crate::gpu_ext::SharedGpuExtension> {
+        self.inner.extensions.snapshot()
+    }
+
+    /// `true` when at least one GPU extension is attached.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn has_gpu_extensions(&self) -> bool {
+        !self.inner.extensions.is_empty()
+    }
+
+    /// `true` while any attached extension animates every frame (the presenter must not reuse
+    /// a cached offscreen 3D frame while this holds).
+    #[cfg(feature = "wgpu-backend")]
+    pub fn gpu_extensions_animating(&self) -> bool {
+        self.inner.extensions.any_animating()
     }
 
     /// Monotonic revision of the latest published `geo_mesh_assets` / `geo_instances`.
@@ -1122,9 +1218,11 @@ impl RetainedScene3D {
                 let keep_particles =
                     terrain.particle_layers.is_empty() && !existing.particle_layers.is_empty();
                 let keep_ocean = terrain.ocean.is_none() && existing.ocean.is_some();
+                let keep_lines =
+                    terrain.line_batches.is_empty() && !existing.line_batches.is_empty();
                 let keep_geo =
                     existing.geo_revision > 0 && terrain.geo_revision < existing.geo_revision;
-                if keep_particles || keep_ocean || keep_geo {
+                if keep_particles || keep_ocean || keep_geo || keep_lines {
                     let mut merged = (*terrain).clone();
                     if keep_particles {
                         merged.particle_layers = existing.particle_layers.clone();
@@ -1132,6 +1230,9 @@ impl RetainedScene3D {
                     }
                     if keep_ocean {
                         merged.ocean = existing.ocean.clone();
+                    }
+                    if keep_lines {
+                        merged.line_batches = existing.line_batches.clone();
                     }
                     if keep_geo {
                         merged.geo_revision = existing.geo_revision;
@@ -1179,9 +1280,11 @@ impl RetainedScene3D {
                 let keep_particles =
                     terrain.particle_layers.is_empty() && !existing.particle_layers.is_empty();
                 let keep_ocean = terrain.ocean.is_none() && existing.ocean.is_some();
+                let keep_lines =
+                    terrain.line_batches.is_empty() && !existing.line_batches.is_empty();
                 let keep_geo =
                     existing.geo_revision > 0 && terrain.geo_revision < existing.geo_revision;
-                if keep_particles || keep_ocean || keep_geo {
+                if keep_particles || keep_ocean || keep_geo || keep_lines {
                     let mut merged = (*terrain).clone();
                     if keep_particles {
                         merged.particle_layers = existing.particle_layers.clone();
@@ -1189,6 +1292,9 @@ impl RetainedScene3D {
                     }
                     if keep_ocean {
                         merged.ocean = existing.ocean.clone();
+                    }
+                    if keep_lines {
+                        merged.line_batches = existing.line_batches.clone();
                     }
                     if keep_geo {
                         merged.geo_revision = existing.geo_revision;
@@ -1250,10 +1356,89 @@ impl RetainedScene3D {
                     dynamic_meshes,
                     geo_mesh_assets: existing.geo_mesh_assets.clone(),
                     geo_instances: existing.geo_instances.clone(),
+                    line_batches: existing.line_batches.clone(),
                     particle_layers: existing.particle_layers.clone(),
                     particle_textures: existing.particle_textures.clone(),
                     ocean: existing.ocean.clone(),
                     environment: existing.environment.clone(),
+                }));
+            }
+        }
+        self.inner
+            .camera_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Updates retained `PrimitiveTopology::LineList` batches in O(1) without touching terrain,
+    /// geodetic objects, particles, ocean, or environment assets.
+    pub fn update_line_batches(&self, line_batches: std::sync::Arc<Vec<RetainedLineBatch>>) {
+        if let Ok(mut guard) = self.inner.state.write() {
+            let camera = guard.camera;
+            if let Some(ref existing) = guard.terrain {
+                guard.terrain = Some(std::sync::Arc::new(RetainedTerrainFrame {
+                    camera,
+                    geometry_revision: existing.geometry_revision,
+                    geo_revision: existing.geo_revision,
+                    meshes: existing.meshes.clone(),
+                    instances: existing.instances.clone(),
+                    textures: existing.textures.clone(),
+                    dynamic_meshes: existing.dynamic_meshes.clone(),
+                    geo_mesh_assets: existing.geo_mesh_assets.clone(),
+                    geo_instances: existing.geo_instances.clone(),
+                    line_batches,
+                    particle_layers: existing.particle_layers.clone(),
+                    particle_textures: existing.particle_textures.clone(),
+                    ocean: existing.ocean.clone(),
+                    environment: existing.environment.clone(),
+                }));
+            } else if !line_batches.is_empty() {
+                guard.terrain = Some(std::sync::Arc::new(RetainedTerrainFrame {
+                    camera,
+                    geometry_revision: 1,
+                    line_batches,
+                    ..Default::default()
+                }));
+            }
+        }
+        self.inner
+            .geometry_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner
+            .camera_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Updates camera uniforms and retained `PrimitiveTopology::LineList` batches atomically in O(1).
+    pub fn update_camera_and_line_batches(
+        &self,
+        camera: RetainedCameraUniforms,
+        line_batches: std::sync::Arc<Vec<RetainedLineBatch>>,
+    ) {
+        if let Ok(mut guard) = self.inner.state.write() {
+            guard.camera = camera;
+            if let Some(ref existing) = guard.terrain {
+                guard.terrain = Some(std::sync::Arc::new(RetainedTerrainFrame {
+                    camera,
+                    geometry_revision: existing.geometry_revision,
+                    geo_revision: existing.geo_revision,
+                    meshes: existing.meshes.clone(),
+                    instances: existing.instances.clone(),
+                    textures: existing.textures.clone(),
+                    dynamic_meshes: existing.dynamic_meshes.clone(),
+                    geo_mesh_assets: existing.geo_mesh_assets.clone(),
+                    geo_instances: existing.geo_instances.clone(),
+                    line_batches,
+                    particle_layers: existing.particle_layers.clone(),
+                    particle_textures: existing.particle_textures.clone(),
+                    ocean: existing.ocean.clone(),
+                    environment: existing.environment.clone(),
+                }));
+            } else if !line_batches.is_empty() {
+                guard.terrain = Some(std::sync::Arc::new(RetainedTerrainFrame {
+                    camera,
+                    geometry_revision: 1,
+                    line_batches,
+                    ..Default::default()
                 }));
             }
         }
@@ -1288,6 +1473,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers: existing.particle_layers.clone(),
                     particle_textures: existing.particle_textures.clone(),
                     ocean: existing.ocean.clone(),
@@ -1339,6 +1525,7 @@ impl RetainedScene3D {
                     dynamic_meshes,
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers: existing.particle_layers.clone(),
                     particle_textures: existing.particle_textures.clone(),
                     ocean: existing.ocean.clone(),
@@ -1388,6 +1575,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers: existing.particle_layers.clone(),
                     particle_textures: existing.particle_textures.clone(),
                     ocean: existing.ocean.clone(),
@@ -1429,6 +1617,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets: existing.geo_mesh_assets.clone(),
                     geo_instances: existing.geo_instances.clone(),
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean: existing.ocean.clone(),
@@ -1469,6 +1658,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets: existing.geo_mesh_assets.clone(),
                     geo_instances: existing.geo_instances.clone(),
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean: existing.ocean.clone(),
@@ -1508,6 +1698,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets: existing.geo_mesh_assets.clone(),
                     geo_instances: existing.geo_instances.clone(),
+                    line_batches: existing.line_batches.clone(),
                     particle_layers: existing.particle_layers.clone(),
                     particle_textures: existing.particle_textures.clone(),
                     ocean,
@@ -1548,6 +1739,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets: existing.geo_mesh_assets.clone(),
                     geo_instances: existing.geo_instances.clone(),
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean,
@@ -1597,6 +1789,7 @@ impl RetainedScene3D {
                     dynamic_meshes: existing.dynamic_meshes.clone(),
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean: existing.ocean.clone(),
@@ -1649,6 +1842,7 @@ impl RetainedScene3D {
                     dynamic_meshes,
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean: existing.ocean.clone(),
@@ -1706,6 +1900,7 @@ impl RetainedScene3D {
                     dynamic_meshes,
                     geo_mesh_assets,
                     geo_instances,
+                    line_batches: existing.line_batches.clone(),
                     particle_layers,
                     particle_textures,
                     ocean,
@@ -1867,11 +2062,38 @@ pub struct Scene3D {
     retained_terrain: Option<std::sync::Arc<RetainedTerrainFrame>>,
     /// Optional retained scene handle allowing out-of-band O(1) camera/worker updates.
     retained_handle: Option<RetainedScene3D>,
+    /// Requested MSAA sample count for hardware wgpu rendering (`0` = inherit renderer default, `1` = off, `4` = 4x MSAA).
+    msaa_samples: u32,
 }
 
 impl Scene3D {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Requests a specific MSAA sample count (`1` or `4`) when rendered via `Wgpu3DRenderer`.
+    /// Passing `0` inherits the renderer's configured sample count.
+    pub fn with_msaa_samples(mut self, samples: u32) -> Self {
+        self.msaa_samples = match samples {
+            0 => 0,
+            1..=3 => 1,
+            _ => 4,
+        };
+        self
+    }
+
+    pub fn set_msaa_samples(&mut self, samples: u32) {
+        self.msaa_samples = match samples {
+            0 => 0,
+            1..=3 => 1,
+            _ => 4,
+        };
+    }
+
+    /// Returns the requested MSAA sample count (`0` = inherit renderer setting, `1` or `4`).
+    #[inline]
+    pub fn msaa_samples(&self) -> u32 {
+        self.msaa_samples
     }
 
     pub fn with_retained_terrain(mut self, terrain: std::sync::Arc<RetainedTerrainFrame>) -> Self {
@@ -1914,6 +2136,7 @@ impl Scene3D {
         let mix_color = |acc: &mut u64, c: Color| {
             mix_u64(acc, u32::from_le_bytes([c.r, c.g, c.b, c.a]) as u64);
         };
+        mix_u64(&mut h, self.msaa_samples as u64);
 
         if let Some(ref handle) = self.retained_handle {
             mix_u64(&mut h, 0x5245_5441_494e_4544);
@@ -1943,9 +2166,13 @@ impl Scene3D {
             mix_f32(&mut h, cam.local_cloud_opacity);
             mix_f32(&mut h, cam.time_s);
             mix_f32(&mut h, cam.realistic_25d_sky);
+            mix_f32(&mut h, cam.shadow_radius_override_m);
             mix_u64(&mut h, cam.stars_visible as u64);
             mix_u64(&mut h, cam.sun_visible as u64);
             mix_u64(&mut h, cam.moon_visible as u64);
+            if let Some(ref ov) = self.overlay {
+                mix_u64(&mut h, ov.primitives.len() as u64);
+            }
             return h;
         }
 
@@ -2013,7 +2240,9 @@ impl Scene3D {
             mix_u64(&mut h, terrain.geometry_revision);
             mix_u64(&mut h, terrain.geo_revision);
             mix_u64(&mut h, terrain.instances.len() as u64);
+            mix_u64(&mut h, terrain.line_batches.len() as u64);
             mix_f32(&mut h, terrain.camera.time_s);
+            mix_f32(&mut h, terrain.camera.shadow_radius_override_m);
         }
         if let Some(ref tex) = self.textures {
             mix_u64(&mut h, std::sync::Arc::as_ptr(tex) as usize as u64);
@@ -2181,8 +2410,40 @@ impl Scene3D {
                         mix_f32(&mut h, d.material.opacity);
                     }
                 }
-                Material3D::Shader { uniforms, .. } => {
+                Material3D::Shader {
+                    vertex_shader,
+                    fragment_shader,
+                    glsl_fragment,
+                    uniforms,
+                } => {
                     mix_u64(&mut h, 106);
+                    for src in [vertex_shader.as_ref(), fragment_shader.as_ref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        match src {
+                            ShaderSource::Wgsl(s)
+                            | ShaderSource::Glsl(s)
+                            | ShaderSource::Msl(s) => {
+                                mix_u64(&mut h, s.len() as u64);
+                                for b in s.as_bytes() {
+                                    mix_u64(&mut h, *b as u64);
+                                }
+                            }
+                            ShaderSource::SpirV(words) => {
+                                mix_u64(&mut h, words.len() as u64);
+                                for &w in words {
+                                    mix_u64(&mut h, w as u64);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(g) = glsl_fragment {
+                        mix_u64(&mut h, g.len() as u64);
+                        for b in g.as_bytes() {
+                            mix_u64(&mut h, *b as u64);
+                        }
+                    }
                     mix_u64(&mut h, uniforms.len() as u64);
                     for (k, &v) in uniforms {
                         for b in k.as_bytes() {
@@ -2202,7 +2463,83 @@ impl Scene3D {
         }
         mix_u64(&mut h, self.celestial.len() as u64);
         mix_u64(&mut h, self.cloud_shells.len() as u64);
-        mix_u64(&mut h, self.overlay.is_some() as u64);
+        if let Some(ref ov) = self.overlay {
+            mix_u64(&mut h, 1);
+            mix_u64(&mut h, ov.primitives.len() as u64);
+            for p in &ov.primitives {
+                match p {
+                    crate::overlay3d::OverlayPrimitive::Polyline {
+                        points,
+                        color,
+                        width,
+                    } => {
+                        mix_u64(&mut h, 1);
+                        mix_u64(&mut h, points.len() as u64);
+                        mix_color(&mut h, *color);
+                        mix_f32(&mut h, *width);
+                        for pt in points.iter().take(4) {
+                            mix_f64(&mut h, pt.x);
+                            mix_f64(&mut h, pt.y);
+                            mix_f64(&mut h, pt.z);
+                        }
+                    }
+                    crate::overlay3d::OverlayPrimitive::Circle {
+                        centre,
+                        radius,
+                        color,
+                        width,
+                    } => {
+                        mix_u64(&mut h, 2);
+                        mix_f64(&mut h, centre.x);
+                        mix_f64(&mut h, centre.y);
+                        mix_f64(&mut h, centre.z);
+                        mix_f64(&mut h, *radius);
+                        mix_color(&mut h, *color);
+                        mix_f32(&mut h, *width);
+                    }
+                    crate::overlay3d::OverlayPrimitive::Marker {
+                        anchor,
+                        color,
+                        size,
+                        ..
+                    } => {
+                        mix_u64(&mut h, 3);
+                        mix_f64(&mut h, anchor.x);
+                        mix_f64(&mut h, anchor.y);
+                        mix_f64(&mut h, anchor.z);
+                        mix_color(&mut h, *color);
+                        mix_f32(&mut h, *size);
+                    }
+                    crate::overlay3d::OverlayPrimitive::Label {
+                        anchor,
+                        text,
+                        style,
+                        leader,
+                        ..
+                    } => {
+                        mix_u64(&mut h, 4);
+                        mix_f64(&mut h, anchor.x);
+                        mix_f64(&mut h, anchor.y);
+                        mix_f64(&mut h, anchor.z);
+                        mix_color(&mut h, style.color);
+                        mix_u64(&mut h, style.scale as u64);
+                        mix_u64(&mut h, u64::from(*leader));
+                        for b in text.as_bytes() {
+                            mix_u64(&mut h, *b as u64);
+                        }
+                    }
+                    crate::overlay3d::OverlayPrimitive::Line { a, b, color, width } => {
+                        mix_u64(&mut h, 5);
+                        for v in [a[0], a[1], b[0], b[1], *width] {
+                            mix_f32(&mut h, v);
+                        }
+                        mix_color(&mut h, *color);
+                    }
+                }
+            }
+        } else {
+            mix_u64(&mut h, 0);
+        }
         h
     }
 
@@ -2282,6 +2619,11 @@ impl Scene3D {
     pub fn with_camera_up(mut self, up: [f64; 3]) -> Self {
         self.camera_up = Some(up);
         self
+    }
+
+    /// Mutably sets or clears the camera's world up hint.
+    pub fn set_camera_up(&mut self, up: Option<[f64; 3]>) {
+        self.camera_up = up;
     }
 
     pub fn camera_up(&self) -> Option<[f64; 3]> {
@@ -2426,6 +2768,10 @@ impl<F: Fn(&crate::orbit_controls::OrbitControls) + 'static> IntoCameraChangePro
 
 /// Attaches built-in `OrbitControls` pointer drag (orbit/pan) and wheel (zoom) listeners
 /// to a 3D canvas attribute list, invoking `cb` whenever the camera state changes.
+///
+/// When called inside an active Strata component render scope (such as [`Canvas3DBuilder::build`]
+/// or `<SceneViewport>`), the controller is persisted via [`strata_dom::use_ref`] so sibling
+/// reactive DOM rebuilds never drop active drag, pan, zoom, or damping state.
 pub fn attach_orbit_controls_listeners(
     attrs: &mut Vec<Attribute>,
     scene: Option<&Scene3D>,
@@ -2435,13 +2781,39 @@ pub fn attach_orbit_controls_listeners(
 ) {
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    let slot = strata_dom::use_ref::<Option<Rc<RefCell<crate::orbit_controls::OrbitControls>>>>(None);
+    let controls = {
+        let mut guard = slot.borrow_mut();
+        if let Some(existing) = guard.as_ref() {
+            Rc::clone(existing)
+        } else {
+            let mut initial_controls = match scene {
+                Some(s) => crate::orbit_controls::OrbitControls::from_scene(s),
+                None => crate::orbit_controls::OrbitControls::default(),
+            };
+            initial_controls.enable_damping = false;
+            let rc = Rc::new(RefCell::new(initial_controls));
+            *guard = Some(Rc::clone(&rc));
+            rc
+        }
+    };
+    attach_orbit_controls_listeners_with(attrs, scene, width, height, controls, cb);
+}
+
+/// Attaches built-in `OrbitControls` pointer drag (orbit/pan) and wheel (zoom) listeners backed
+/// by an explicit shared `Rc<RefCell<OrbitControls>>` controller.
+pub fn attach_orbit_controls_listeners_with(
+    attrs: &mut Vec<Attribute>,
+    scene: Option<&Scene3D>,
+    width: Option<f32>,
+    height: Option<f32>,
+    controls: std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>,
+    cb: std::rc::Rc<dyn Fn(&crate::orbit_controls::OrbitControls)>,
+) {
+    use std::rc::Rc;
     use strata_dom::{Event, EventType};
 
-    let mut initial_controls = match scene {
-        Some(s) => crate::orbit_controls::OrbitControls::from_camera(&s.camera),
-        None => crate::orbit_controls::OrbitControls::default(),
-    };
-    initial_controls.enable_damping = false;
     let fov_deg = match scene.map(|s| &s.camera) {
         Some(Camera3D::Perspective {
             fov_horizontal_deg, ..
@@ -2450,7 +2822,6 @@ pub fn attach_orbit_controls_listeners(
     };
     let fallback_vw = width.unwrap_or(800.0).max(1.0);
     let fallback_vh = height.unwrap_or(600.0).max(1.0);
-    let controls = Rc::new(RefCell::new(initial_controls));
 
     let ctrl_down = Rc::clone(&controls);
     attrs.push(Attribute::event_listener(
@@ -2540,6 +2911,7 @@ pub struct Canvas3DBuilder {
     pub __strata_key: Option<String>,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub orbit_controls: Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
     pub on_camera_change: Option<std::rc::Rc<dyn Fn(&crate::orbit_controls::OrbitControls)>>,
     pub events: Vec<Attribute>,
     pub children: Option<Vec<NodeBlueprint>>,
@@ -2590,6 +2962,18 @@ impl Canvas3DBuilder {
     /// (`w-full h-full`, `flex-1`, split panes) control the resolved viewport size.
     pub fn responsive(mut self, responsive: bool) -> Self {
         self.responsive = responsive;
+        self
+    }
+
+    /// Supplies a caller-managed shared [`crate::orbit_controls::OrbitControls`] handle so
+    /// camera interaction state is owned externally and survives arbitrary DOM rebuilds.
+    pub fn orbit_controls(
+        mut self,
+        controls: impl Into<
+            Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
+        >,
+    ) -> Self {
+        self.orbit_controls = controls.into();
         self
     }
 
@@ -2778,6 +3162,11 @@ impl Canvas3DBuilder {
                 module_path!(),
                 "::Canvas3D"
             ));
+            // Reserve a stable hook slot unconditionally so toggling `on_camera_change`
+            // never shifts subsequent hooks or resets persisted OrbitControls state.
+            let persisted_controls = strata_dom::use_ref::<
+                Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
+            >(None);
             let is_responsive =
                 self.responsive || (self.width.is_none() && self.height.is_none());
 
@@ -2817,11 +3206,29 @@ impl Canvas3DBuilder {
                 (None, None) => None,
             };
             if let Some(cb) = self.on_camera_change {
-                attach_orbit_controls_listeners(
+                let controls = if let Some(external) = self.orbit_controls {
+                    external
+                } else {
+                    let mut guard = persisted_controls.borrow_mut();
+                    if let Some(existing) = guard.as_ref() {
+                        std::rc::Rc::clone(existing)
+                    } else {
+                        let mut initial = match effective_scene.as_deref() {
+                            Some(s) => crate::orbit_controls::OrbitControls::from_scene(s),
+                            None => crate::orbit_controls::OrbitControls::default(),
+                        };
+                        initial.enable_damping = false;
+                        let rc = std::rc::Rc::new(std::cell::RefCell::new(initial));
+                        *guard = Some(std::rc::Rc::clone(&rc));
+                        rc
+                    }
+                };
+                attach_orbit_controls_listeners_with(
                     &mut attrs,
                     effective_scene.as_deref(),
                     if is_responsive { None } else { self.width },
                     if is_responsive { None } else { self.height },
+                    controls,
                     cb,
                 );
             }

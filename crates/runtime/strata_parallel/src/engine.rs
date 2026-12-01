@@ -210,6 +210,10 @@ pub fn translate_draw_command(cmd: &DrawCommand, offset: (f32, f32)) -> DrawComm
             bounds: Rect::new(bounds.x + dx, bounds.y + dy, bounds.width, bounds.height),
             commands: commands.clone(),
         },
+        DrawCommand::DrawGpuSurface { bounds, callback } => DrawCommand::DrawGpuSurface {
+            bounds: Rect::new(bounds.x + dx, bounds.y + dy, bounds.width, bounds.height),
+            callback: callback.clone(),
+        },
         DrawCommand::DrawSvgPath {
             bounds,
             path_data,

@@ -5,6 +5,8 @@ use crate::surface::{FramePacer, RefreshRate, SurfaceConfig, SurfaceHandle};
 use std::collections::VecDeque;
 use std::time::Instant;
 
+pub use crate::window_manager::WindowId;
+
 /// Operating mode of the platform window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowMode {
@@ -244,6 +246,8 @@ pub struct WindowConfig {
     pub vibrancy: crate::vibrancy::VibrancyEffect,
     /// Swapchain presentation mode (`Immediate` / `Mailbox` for uncapped 3D viewports, `Fifo` default).
     pub present_mode: crate::surface::PresentMode,
+    /// Configurable 3D MSAA sample count (`1` default, `4` for 4x hardware MSAA when supported).
+    pub msaa_samples: u32,
     /// Pointer dwell delay before native hover tooltips (`title` / `alt`) become visible.
     pub tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
@@ -254,6 +258,12 @@ impl WindowConfig {
     /// Sets swapchain present mode (e.g. `PresentMode::Immediate` for uncapped framerate).
     pub fn with_present_mode(mut self, present_mode: crate::surface::PresentMode) -> Self {
         self.present_mode = present_mode;
+        self
+    }
+
+    /// Configures 3D MSAA sample count (`1` = disabled, `4` = 4x MSAA when supported by adapter).
+    pub fn with_msaa_samples(mut self, samples: u32) -> Self {
+        self.msaa_samples = if samples >= 4 { 4 } else { 1 };
         self
     }
 
@@ -369,6 +379,7 @@ impl Default for WindowConfig {
             single_instance_id: None,
             vibrancy: crate::vibrancy::VibrancyEffect::None,
             present_mode: crate::surface::PresentMode::Fifo,
+            msaa_samples: 1,
             tooltip_delay: std::time::Duration::from_millis(450),
             tooltip_style: HoverTooltipStyle::default(),
         }
@@ -468,6 +479,10 @@ pub trait PlatformWindow {
     fn begin_window_drag(&mut self, _x: f32, _y: f32) {}
     /// Initiates an interactive window resize operation with the native window manager.
     fn begin_window_resize(&mut self, _edge: crate::csd::CsdHitZone, _x: f32, _y: f32) {}
+    /// Returns the registered cross-platform [`WindowId`] for this window, if registered.
+    fn window_id(&self) -> Option<WindowId> {
+        None
+    }
     /// Toggles the window maximized state and returns true if the window is now maximized.
     fn toggle_maximize(&mut self) -> bool {
         let current = self.mode();
@@ -490,6 +505,18 @@ pub trait NativeSurfaceWindow: PlatformWindow {
         width: u32,
         height: u32,
     ) -> Result<(), crate::surface::PresentError>;
+
+    /// Returns raw window/display handles for constructing a hardware [`crate::WgpuWindowPresenter`]
+    /// directly onto this native OS surface, when supported by the backend.
+    #[cfg(feature = "wgpu-backend")]
+    fn raw_wgpu_handles(
+        &self,
+    ) -> Option<(
+        raw_window_handle::RawWindowHandle,
+        raw_window_handle::RawDisplayHandle,
+    )> {
+        None
+    }
 }
 
 /// Headless mock platform window for deterministic testing, CI automation, and headless rendering.
