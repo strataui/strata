@@ -27,9 +27,9 @@ pub mod font;
 pub mod geometry3d;
 pub mod gpu3d;
 pub mod gpu_context;
-pub mod gpu_pipeline;
 #[cfg(feature = "wgpu-backend")]
 pub mod gpu_ext;
+pub mod gpu_pipeline;
 #[cfg(feature = "wgpu-backend")]
 pub mod gpu_wgpu;
 pub mod kinetic_scroll;
@@ -72,6 +72,11 @@ pub use geometry3d::{
     generate_box, generate_custom, generate_cylinder, generate_plane, generate_sphere, MeshBuffers,
     Vertex3D,
 };
+#[cfg(feature = "wgpu-backend")]
+pub use gpu_ext::{
+    GpuDeviceKey, GpuExtensionFrameCtx, GpuExtensionRegistry, GpuExtensionShadowCtx,
+    GpuSceneExtension, SharedGpuExtension,
+};
 pub use gpu_pipeline::{
     rect_relation_to_clip_polys, ClipContainment, GpuBatch, GpuBatchCollector, GpuBatchSummary,
     GpuClipMask, GpuClipSpan, GpuClipVertex, GpuCompareFunction, GpuDepthStencilState,
@@ -82,18 +87,7 @@ pub use gpu_pipeline::{
     QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
 };
 #[cfg(feature = "wgpu-backend")]
-pub use gpu_ext::{
-    GpuExtensionFrameCtx, GpuExtensionRegistry, GpuExtensionShadowCtx, GpuSceneExtension,
-    SharedGpuExtension,
-};
-#[cfg(feature = "wgpu-backend")]
 pub use gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
-/// Re-export of the exact `wgpu` crate version the renderer links, so extension authors never
-/// face a duplicate-`wgpu` type mismatch.
-#[cfg(feature = "wgpu-backend")]
-pub use wgpu;
-#[cfg(feature = "wgpu-backend")]
-pub use wgpu_2d::{GpuStencilClipPipeline, Wgpu2DRenderer};
 pub use kinetic_scroll::{
     KineticScrollController, ScrollAxis, DEFAULT_FRICTION, REST_VELOCITY_THRESHOLD,
     RUBBER_BAND_MAX_LIMIT, SPRING_DAMPING, SPRING_STIFFNESS,
@@ -117,6 +111,12 @@ pub use swapchain::{
     HardwareBackend, HardwareSwapchainPresenter, PresentError, PresentMode,
     SoftwareSurfacePresenter, SurfacePresenter, SwapchainCompositor, SwapchainFormat,
 };
+/// Re-export of the exact `wgpu` crate version the renderer links, so extension authors never
+/// face a duplicate-`wgpu` type mismatch.
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu;
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_2d::{GpuStencilClipPipeline, Wgpu2DRenderer};
 
 pub use blur::{BackdropFilterPipeline, WGSL_SEPARABLE_GAUSSIAN_BLUR_SHADER};
 pub use gpu3d::{Gpu3DPipeline, Gpu3DUniforms, Gpu3DVertex, WGSL_3D_STANDARD_SHADER};

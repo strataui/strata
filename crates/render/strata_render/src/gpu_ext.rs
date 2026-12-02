@@ -16,11 +16,71 @@
 //!    weather particles, and the UI overlay.
 
 use crate::scene3d::RetainedCameraUniforms;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+/// Lightweight, non-owning identity and liveness handle for a renderer's [`wgpu::Device`].
+///
+/// Downstream [`GpuSceneExtension`] implementations that cache GPU resources (buffers,
+/// textures, bind groups, pipelines) should key their cache by [`Self::id`] and prune entries
+/// where [`Self::is_alive`] returns `false`. Because `GpuDeviceKey` holds only a [`Weak`]
+/// liveness sentinel — never a strong [`wgpu::Device`] clone — dropped secondary renderers
+/// (offscreen screenshots, PDF rasterizers, closed windows) are freed immediately and their
+/// stale cache entries are reclaimed without ABA collisions.
+#[derive(Clone, Debug)]
+pub struct GpuDeviceKey {
+    id: u64,
+    alive: Weak<()>,
+}
+
+impl PartialEq for GpuDeviceKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for GpuDeviceKey {}
+
+impl Hash for GpuDeviceKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl GpuDeviceKey {
+    /// Allocates a monotonically unique device key paired with an owned liveness token.
+    ///
+    /// Dropping the returned `Arc<()>` causes [`Self::is_alive`] to return `false`.
+    pub fn alloc() -> (Arc<()>, Self) {
+        static NEXT_DEVICE_KEY_ID: AtomicU64 = AtomicU64::new(1);
+        let token = Arc::new(());
+        let key = Self {
+            id: NEXT_DEVICE_KEY_ID.fetch_add(1, Ordering::Relaxed),
+            alive: Arc::downgrade(&token),
+        };
+        (token, key)
+    }
+
+    /// Monotonically unique non-zero identifier for this renderer device.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Returns `true` while the owning renderer/device is still alive.
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.alive.strong_count() > 0
+    }
+}
 
 /// Per-frame GPU resources lent to [`GpuSceneExtension::render_shadow`].
 pub struct GpuExtensionShadowCtx<'a> {
+    /// Non-owning identity and liveness handle for [`Self::device`].
+    pub device_key: GpuDeviceKey,
     /// The renderer's logical device.
     pub device: &'a wgpu::Device,
     /// The renderer's queue.
@@ -41,8 +101,18 @@ pub struct GpuExtensionShadowCtx<'a> {
     pub frame_index: u64,
 }
 
+impl GpuExtensionShadowCtx<'_> {
+    /// Monotonically unique non-zero identifier for [`Self::device`].
+    #[inline]
+    pub fn device_id(&self) -> u64 {
+        self.device_key.id()
+    }
+}
+
 /// Per-frame GPU resources lent to a [`GpuSceneExtension`].
 pub struct GpuExtensionFrameCtx<'a> {
+    /// Non-owning identity and liveness handle for [`Self::device`].
+    pub device_key: GpuDeviceKey,
     /// The renderer's logical device.
     pub device: &'a wgpu::Device,
     /// The renderer's queue (use for small uniform / buffer uploads).
@@ -76,6 +146,18 @@ pub struct GpuExtensionFrameCtx<'a> {
     pub shadow_sampler: &'a wgpu::Sampler,
     /// The environment land/water mask texture currently bound by the renderer.
     pub land_mask_view: &'a wgpu::TextureView,
+    /// Optional full-resolution `R8Unorm` screen-space terrain water mask (`0.0` = land/sky,
+    /// `1.0` = sea/water) rendered directly from native terrain imagery tiles + landmass mask
+    /// before `opaque_pass`. `None` when no terrain tiles are drawn.
+    pub terrain_water_mask_view: Option<&'a wgpu::TextureView>,
+}
+
+impl GpuExtensionFrameCtx<'_> {
+    /// Monotonically unique non-zero identifier for [`Self::device`].
+    #[inline]
+    pub fn device_id(&self) -> u64 {
+        self.device_key.id()
+    }
 }
 
 /// A downstream-owned GPU pass set hooked into the retained 3D renderer.
@@ -116,21 +198,12 @@ pub trait GpuSceneExtension: Send {
     /// Draws custom opaque WGSL geometry during the opaque pass **before** the
     /// `scene_depth_copy` snapshot so custom opaque meshes write directly into the hardware
     /// depth snapshot consumed by water and transparent passes.
-    fn render_opaque(
-        &mut self,
-        _ctx: &GpuExtensionFrameCtx<'_>,
-        _pass: &mut wgpu::RenderPass<'_>,
-    ) {
+    fn render_opaque(&mut self, _ctx: &GpuExtensionFrameCtx<'_>, _pass: &mut wgpu::RenderPass<'_>) {
     }
 
     /// Draws water surfaces after the opaque pass. `ctx.scene_depth_view` is the readable
     /// opaque depth snapshot; the pass depth attachment still holds the live depth for testing.
-    fn render_water(
-        &mut self,
-        _ctx: &GpuExtensionFrameCtx<'_>,
-        _pass: &mut wgpu::RenderPass<'_>,
-    ) {
-    }
+    fn render_water(&mut self, _ctx: &GpuExtensionFrameCtx<'_>, _pass: &mut wgpu::RenderPass<'_>) {}
 
     /// Draws alpha-blended content (spray plumes, impostors) after water, clouds and dynamic meshes.
     fn render_transparent(
@@ -238,5 +311,23 @@ mod tests {
         assert_eq!(reg.snapshot().len(), 2);
         reg.clear();
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn device_key_uniqueness_and_liveness() {
+        let (tok_a, key_a) = GpuDeviceKey::alloc();
+        let (tok_b, key_b) = GpuDeviceKey::alloc();
+        assert_ne!(key_a.id(), 0);
+        assert_ne!(key_b.id(), 0);
+        assert_ne!(key_a, key_b);
+        assert!(key_a.is_alive());
+        assert!(key_b.is_alive());
+
+        drop(tok_a);
+        assert!(!key_a.is_alive());
+        assert!(key_b.is_alive());
+
+        drop(tok_b);
+        assert!(!key_b.is_alive());
     }
 }

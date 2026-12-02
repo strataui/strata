@@ -1417,9 +1417,13 @@ fn rasterize_scene_3d_to_cairo_surface(
     if !IS_CLOSING.with(|c| c.get())
         && (scene.retained_handle().is_some() || scene.retained_terrain().is_some())
     {
-        if let Some(bgra) =
-            crate::wgpu_surface::render_scene_3d_wgpu_bgra(scene, w as u32, h as u32)
-        {
+        let msaa_samples = ACTIVE_MSAA_SAMPLES.with(|m| m.get());
+        if let Some(bgra) = crate::wgpu_surface::render_scene_3d_wgpu_bgra_msaa(
+            scene,
+            w as u32,
+            h as u32,
+            msaa_samples,
+        ) {
             let copied = if let Ok(mut data) = surface.data() {
                 let copy_len = data.len().min(bgra.len());
                 data[..copy_len].copy_from_slice(&bgra[..copy_len]);
@@ -1835,8 +1839,8 @@ fn rect_overlaps_dirty_tiles(
 fn command_paint_rect(cmd: &DrawCommand) -> Option<(f64, f64, f64, f64)> {
     match cmd {
         DrawCommand::DrawShadow { bounds, shadow, .. } => {
-            let ext = (shadow.blur_radius.max(0.0) * 2.5 + shadow.spread_radius.max(0.0) + 12.0)
-                as f64;
+            let ext =
+                (shadow.blur_radius.max(0.0) * 2.5 + shadow.spread_radius.max(0.0) + 12.0) as f64;
             let sx1 = bounds.x as f64 + shadow.offset_x.min(0.0) as f64 - ext;
             let sy1 = bounds.y as f64 + shadow.offset_y.min(0.0) as f64 - ext;
             let sx2 = (bounds.x + bounds.width) as f64 + shadow.offset_x.max(0.0) as f64 + ext;
@@ -2300,7 +2304,13 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                     }
                     if let Some((bits, cols, rows)) = dirty_tiles {
                         let (sx1, sy1, sx2, sy2) = if transform_stack.len() > 1 {
-                            transform_paint_rect(transform_stack.last().unwrap(), fx1, fy1, fx2, fy2)
+                            transform_paint_rect(
+                                transform_stack.last().unwrap(),
+                                fx1,
+                                fy1,
+                                fx2,
+                                fy2,
+                            )
                         } else {
                             (fx1, fy1, fx2, fy2)
                         };
@@ -2404,8 +2414,7 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                     let mut save_depth = 0usize;
 
                     let emit_canvas_verbs =
-                        |cr: &cairo::Context,
-                         verbs: &[strata_render::canvas2d::CanvasPathVerb]| {
+                        |cr: &cairo::Context, verbs: &[strata_render::canvas2d::CanvasPathVerb]| {
                             cr.new_path();
                             let mut cur = (0.0_f64, 0.0_f64);
                             let mut start = (0.0_f64, 0.0_f64);
@@ -3327,7 +3336,10 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                             );
                             cr.clip();
                             cr.translate(dest.x as f64, dest.y as f64);
-                            cr.scale(dest.width as f64 / surface_w, dest.height as f64 / surface_h);
+                            cr.scale(
+                                dest.width as f64 / surface_w,
+                                dest.height as f64 / surface_h,
+                            );
                             let _ = cr.set_source_surface(&surface, 0.0, 0.0);
                             cr.source().set_filter(cairo::Filter::Good);
                             let _ = cr.paint();
@@ -3839,7 +3851,17 @@ thread_local! {
     static EVENT_DISPATCH_CALLBACK: std::cell::RefCell<Option<Box<dyn Fn(crate::events::PlatformEvent) -> bool>>> = const { std::cell::RefCell::new(None) };
     static DRAWING_AREA_HANDLE: std::cell::RefCell<Option<gtk::DrawingArea>> = const { std::cell::RefCell::new(None) };
     static ACTIVE_PRESENT_MODE: std::cell::Cell<crate::surface::PresentMode> = const { std::cell::Cell::new(crate::surface::PresentMode::Fifo) };
+    static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     static GPU_2D_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn normalize_msaa_samples(samples: u32) -> u32 {
+    if samples >= 4 {
+        4
+    } else {
+        1
+    }
 }
 
 #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
@@ -4344,9 +4366,7 @@ mod gtk_gpu_x11 {
                     // commands inside the group, rather than invalidating the whole window.
                     state_stack.push(hash_single_draw_command(cmd, cur_state));
                 }
-                DrawCommand::PopOpacity
-                | DrawCommand::PopBlendMode
-                | DrawCommand::PopIsolation => {
+                DrawCommand::PopOpacity | DrawCommand::PopBlendMode | DrawCommand::PopIsolation => {
                     if state_stack.len() > 1 {
                         state_stack.pop();
                     }
@@ -4486,6 +4506,7 @@ mod gtk_gpu_x11 {
         width: u32,
         height: u32,
         present_mode: crate::surface::PresentMode,
+        msaa_samples: u32,
     ) -> Result<GtkGpuSurfaceState, String> {
         let gdk_win = da
             .window()
@@ -4542,7 +4563,7 @@ mod gtk_gpu_x11 {
                 present_mode,
             )
         };
-        let presenter = match presenter {
+        let mut presenter = match presenter {
             Ok(p) => p,
             Err(e) => {
                 unsafe {
@@ -4552,14 +4573,16 @@ mod gtk_gpu_x11 {
                 return Err(e);
             }
         };
+        let active_msaa = presenter.set_msaa_samples(msaa_samples);
 
         if super::gtk_perf_logging_enabled() {
             eprintln!(
-                "[perf] wgpu direct X11 swapchain ready ({}x{}, requested={:?}, active={:?})",
+                "[perf] wgpu direct X11 swapchain ready ({}x{}, requested={:?}, active={:?}, msaa={}x)",
                 w,
                 h,
                 present_mode,
-                presenter.active_wgpu_present_mode()
+                presenter.active_wgpu_present_mode(),
+                active_msaa
             );
         }
 
@@ -4784,8 +4807,7 @@ mod gtk_gpu_x11 {
                                 let in_x1 = (bounds.x + border_width.left) as f64;
                                 let in_y1 = (bounds.y + border_width.top) as f64;
                                 let in_x2 = (bounds.x + bounds.width - border_width.right) as f64;
-                                let in_y2 =
-                                    (bounds.y + bounds.height - border_width.bottom) as f64;
+                                let in_y2 = (bounds.y + bounds.height - border_width.bottom) as f64;
                                 if in_x1 > cx1 + 0.5
                                     || in_y1 > cy1 + 0.5
                                     || in_x2 < cx2 - 0.5
@@ -4829,7 +4851,11 @@ mod gtk_gpu_x11 {
         let cx2_c = ((cb.x + cb.width).min(w as f32).ceil() as i32).clamp(0, w as i32);
         let cy2_c = ((cb.y + cb.height).min(h as f32).ceil() as i32).clamp(0, h as i32);
 
-        let top_r = hint.clip_radius.top_left.max(hint.clip_radius.top_right).max(0.0);
+        let top_r = hint
+            .clip_radius
+            .top_left
+            .max(hint.clip_radius.top_right)
+            .max(0.0);
         let bot_r = hint
             .clip_radius
             .bottom_left
@@ -4875,7 +4901,8 @@ mod gtk_gpu_x11 {
         surf.mark_dirty();
 
         // 2. Collect tight repaint rects: exposed strip + edge/corner bands + scrollbar thumb + outside tiles.
-        let mut repaint_rects: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(8 + extra_dirty_rects.len());
+        let mut repaint_rects: Vec<(u32, u32, u32, u32)> =
+            Vec::with_capacity(8 + extra_dirty_rects.len());
         let mut push_rect = |x1: i32, y1: i32, x2: i32, y2: i32| {
             let rx1 = x1.clamp(0, w as i32);
             let ry1 = y1.clamp(0, h as i32);
@@ -5321,6 +5348,7 @@ mod gtk_gpu_x11 {
         }
 
         let present_mode = super::ACTIVE_PRESENT_MODE.with(|m| m.get());
+        let msaa_samples = super::ACTIVE_MSAA_SAMPLES.with(|m| m.get());
         GPU_SURFACE_STATE.with(|slot| {
             let mut cell = slot.borrow_mut();
             if cell.is_none() {
@@ -5328,7 +5356,7 @@ mod gtk_gpu_x11 {
                 let Some(da) = da_opt else {
                     return crate::GpuPresentTimings::default();
                 };
-                match init_state_from_drawing_area(&da, w, h, present_mode) {
+                match init_state_from_drawing_area(&da, w, h, present_mode, msaa_samples) {
                     Ok(state) => *cell = Some(state),
                     Err(e) => {
                         if super::gtk_perf_logging_enabled() {
@@ -5352,9 +5380,8 @@ mod gtk_gpu_x11 {
                 } else {
                     [0.035, 0.035, 0.043, 1.0]
                 };
-                if let Ok((_, raster_2d, wgpu_3d_submit, swapchain_present)) = state
-                    .presenter
-                    .present_display_list_to_surface_timed(
+                if let Ok((_, raster_2d, wgpu_3d_submit, swapchain_present)) =
+                    state.presenter.present_display_list_to_surface_timed(
                         list,
                         width.max(1.0),
                         height.max(1.0),
@@ -5406,14 +5433,8 @@ mod gtk_gpu_x11 {
             let mut raster_2d = std::time::Duration::ZERO;
             if overlay_dirty || viewports_bounds_changed || !state.overlay_uploaded {
                 let t_ov0 = std::time::Instant::now();
-                state.overlay_uploaded = rasterize_and_upload_overlay(
-                    state,
-                    list,
-                    w,
-                    h,
-                    transparent_bg,
-                    cursor_overlay,
-                );
+                state.overlay_uploaded =
+                    rasterize_and_upload_overlay(state, list, w, h, transparent_bg, cursor_overlay);
                 raster_2d = t_ov0.elapsed();
                 let t_ov = raster_2d.as_secs_f64() * 1000.0;
                 if super::gtk_perf_logging_enabled() && t_ov > 1.2 {
@@ -5605,6 +5626,17 @@ mod gtk_gpu_x11 {
             .flatten()
     }
 
+    pub(super) fn active_msaa_samples() -> Option<u32> {
+        GPU_SURFACE_STATE
+            .try_with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|s| s.as_ref().map(|st| st.presenter.msaa_samples()))
+            })
+            .ok()
+            .flatten()
+    }
+
     pub(super) fn resize_active(w: u32, h: u32) {
         let _ = GPU_SURFACE_STATE.try_with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
@@ -5664,7 +5696,12 @@ mod gtk_gpu_x11 {
                 let line_step =
                     strata_render::compositor::effective_draw_text_line_height(13.0, 1.5);
                 list.push(DrawCommand::DrawRect {
-                    bounds: Rect::new(24.0, 20.0 + line_idx as f32 * line_step - scroll_y, 2.0, 18.0),
+                    bounds: Rect::new(
+                        24.0,
+                        20.0 + line_idx as f32 * line_step - scroll_y,
+                        2.0,
+                        18.0,
+                    ),
                     color: Color::rgba(59, 130, 246, 255),
                 });
             }
@@ -5775,7 +5812,12 @@ mod gtk_gpu_x11 {
                     if a != b {
                         diff_pixels += 1;
                         if samples.len() < 8 {
-                            samples.push((x, y, [a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]));
+                            samples.push((
+                                x,
+                                y,
+                                [a[0], a[1], a[2], a[3]],
+                                [b[0], b[1], b[2], b[3]],
+                            ));
                         }
                     }
                 }
@@ -5977,6 +6019,19 @@ pub fn gtk_active_present_mode_is_vsync() -> Option<bool> {
     }
 }
 
+/// Returns the active 3D MSAA sample count (`1` or `4`) on the live GTK GPU swapchain,
+/// or `None` if no live swapchain is active.
+pub fn gtk_active_msaa_samples() -> Option<u32> {
+    #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+    {
+        gtk_gpu_x11::active_msaa_samples()
+    }
+    #[cfg(not(all(feature = "wgpu-backend", feature = "xlib")))]
+    {
+        None
+    }
+}
+
 /// Explicitly destroys all thread-local GTK GPU swapchain and offscreen `wgpu` renderer state.
 ///
 /// Idempotent and safe to call before `gtk::main_quit()` or process exit to prevent `wgpu`
@@ -6106,11 +6161,7 @@ pub fn gtk_current_modifiers() -> crate::events::Modifiers {
 
 /// Starts a window-manager move for a specific window. When maximized, the window is first
 /// restored and repositioned so the pointer keeps its proportional place on the title strip.
-pub fn gtk_begin_window_drag_by_id(
-    id: crate::window::WindowId,
-    fraction_x: f32,
-    local_y: f32,
-) {
+pub fn gtk_begin_window_drag_by_id(id: crate::window::WindowId, fraction_x: f32, local_y: f32) {
     let (rx, ry, button, time) = LAST_PRESS.with(|p| p.get());
     if let Some(slot) = WINDOW_REGISTRY.with(|r| r.borrow().get(&id).cloned()) {
         if slot.is_docked {
@@ -6833,8 +6884,14 @@ pub(super) fn compute_gtk_scroll_deltas(
     is_stop: bool,
     is_continuous_device: bool,
 ) -> Option<(f32, f32)> {
-    classify_gtk_scroll_event(smooth_deltas, direction, is_stop, is_continuous_device, false)
-        .map(|(dx, dy, _, _)| (dx, dy))
+    classify_gtk_scroll_event(
+        smooth_deltas,
+        direction,
+        is_stop,
+        is_continuous_device,
+        false,
+    )
+    .map(|(dx, dy, _, _)| (dx, dy))
 }
 
 /// Deduplicates colliding X11/XInput2 smooth and discrete scroll events emitted with the same
@@ -7027,6 +7084,7 @@ where
 
     IS_CLOSING.with(|c| c.set(false));
     ACTIVE_PRESENT_MODE.with(|m| m.set(config.present_mode));
+    ACTIVE_MSAA_SAMPLES.with(|m| m.set(normalize_msaa_samples(config.msaa_samples)));
     WINDOW_REGISTRY.with(|r| r.borrow_mut().clear());
     ACTIVE_WINDOW_ID.with(|a| a.set(None));
     NEXT_WINDOW_ID.with(|n| n.set(2));
@@ -7060,6 +7118,7 @@ fn clear_gtk_session_tls() {
     // Destroy all thread-local GPU swapchain & offscreen wgpu renderer state while the
     // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
     gtk_destroy_gpu_state();
+    let _ = ACTIVE_MSAA_SAMPLES.try_with(|m| m.set(1));
     let _ = WINDOW_REGISTRY.try_with(|r| {
         if let Ok(mut map) = r.try_borrow_mut() {
             for slot in map.values() {
@@ -7078,16 +7137,16 @@ fn clear_gtk_session_tls() {
     let _ = CURR_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
     let _ = PREV_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
     let _ = FRAME_CLOCK_EMPIRICAL_SLOW.try_with(|s| s.set(false));
-    let _old_win = CURRENT_GTK_WINDOW
-        .try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
-    let _old_cb = EVENT_DISPATCH_CALLBACK
-        .try_with(|cb| cb.try_borrow_mut().ok().and_then(|mut g| g.take()));
-    let _old_da = DRAWING_AREA_HANDLE
-        .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
-    let _old_cur_da = CURRENT_DRAWING_AREA
-        .try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
-    let _old_im = CURRENT_IM_CONTEXT
-        .try_with(|im| im.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_win =
+        CURRENT_GTK_WINDOW.try_with(|w| w.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_cb =
+        EVENT_DISPATCH_CALLBACK.try_with(|cb| cb.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_da =
+        DRAWING_AREA_HANDLE.try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_cur_da =
+        CURRENT_DRAWING_AREA.try_with(|da| da.try_borrow_mut().ok().and_then(|mut g| g.take()));
+    let _old_im =
+        CURRENT_IM_CONTEXT.try_with(|im| im.try_borrow_mut().ok().and_then(|mut g| g.take()));
     let _old_vp3d = VIEWPORT_3D_CACHE
         .try_with(|c| c.try_borrow_mut().ok().map(|mut g| std::mem::take(&mut *g)));
 }
@@ -7323,19 +7382,16 @@ where
         }
         let delay = (next_wakeup.borrow_mut())();
         let now = std::time::Instant::now();
-        let (target_deadline, delay) = match compute_tick_rearm_decision(
-            armed_deadline.get(),
-            now,
-            delay,
-        ) {
-            TickRearmDecision::KeepPending => return,
-            TickRearmDecision::CancelPending => {
-                armed_deadline.set(None);
-                tick_gen.set(tick_gen.get().wrapping_add(1));
-                return;
-            }
-            TickRearmDecision::ArmAt(target, d) => (target, d),
-        };
+        let (target_deadline, delay) =
+            match compute_tick_rearm_decision(armed_deadline.get(), now, delay) {
+                TickRearmDecision::KeepPending => return,
+                TickRearmDecision::CancelPending => {
+                    armed_deadline.set(None);
+                    tick_gen.set(tick_gen.get().wrapping_add(1));
+                    return;
+                }
+                TickRearmDecision::ArmAt(target, d) => (target, d),
+            };
         let primary_refresh = gtk_primary_refresh_interval();
         let active_vsync = gtk_active_present_mode_is_vsync() == Some(true);
         let vsync_idle_pace = should_use_vsync_idle_pacing(
@@ -7346,13 +7402,20 @@ where
         );
         let next_gen = tick_gen.get().wrapping_add(1);
         tick_gen.set(next_gen);
-        armed_deadline.set(Some(if vsync_idle_pace { now } else { target_deadline }));
+        armed_deadline.set(Some(if vsync_idle_pace {
+            now
+        } else {
+            target_deadline
+        }));
         let armed_tick = armed_deadline.clone();
         let tick_gen_run = tick_gen.clone();
 
         if delay.is_zero() || vsync_idle_pace {
             let mut run_opt = Some(move || {
-                if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
+                if IS_CLOSING.with(|c| c.get())
+                    || win_closing.get()
+                    || tick_gen_run.get() != next_gen
+                {
                     return;
                 }
                 armed_tick.set(None);
@@ -7367,7 +7430,14 @@ where
                     use gtk::prelude::WidgetExt;
                     da.queue_draw();
                 }
-                arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick, win_closing);
+                arm_next_tick(
+                    da,
+                    on_event,
+                    next_wakeup,
+                    tick_gen_run,
+                    armed_tick,
+                    win_closing,
+                );
             });
             // Must be strictly greater (lower priority) than GTK_PRIORITY_RESIZE (110)
             // and GDK_PRIORITY_REDRAW (120) so continuous 0ms/VSync wakeups cannot starve
@@ -7400,19 +7470,21 @@ where
                 let last_cb_instant: std::cell::Cell<Option<std::time::Instant>> =
                     std::cell::Cell::new(None);
                 da.add_tick_callback(move |widget, frame_clock| {
-                    if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
+                    if IS_CLOSING.with(|c| c.get())
+                        || win_closing.get()
+                        || tick_gen_run.get() != next_gen
+                    {
                         return gtk::glib::ControlFlow::Break;
                     }
                     let now = std::time::Instant::now();
                     // Re-check GdkFrameClock refresh rate and empirical tick spacing so a
                     // 60 Hz GdkFrameClockIdle fallback can never throttle a high-refresh monitor.
                     let (refresh_us, _) = frame_clock.refresh_info(frame_clock.frame_time());
-                    let clock_slow = !gdk_frame_clock_matches_monitor_refresh(
-                        refresh_us,
-                        primary_refresh,
-                    ) || last_cb_instant
-                        .get()
-                        .is_some_and(|prev| now.duration_since(prev) > slow_threshold);
+                    let clock_slow =
+                        !gdk_frame_clock_matches_monitor_refresh(refresh_us, primary_refresh)
+                            || last_cb_instant
+                                .get()
+                                .is_some_and(|prev| now.duration_since(prev) > slow_threshold);
                     last_cb_instant.set(Some(now));
                     if clock_slow {
                         FRAME_CLOCK_EMPIRICAL_SLOW.with(|s| s.set(true));
@@ -7443,7 +7515,10 @@ where
                     if changed {
                         widget.queue_draw();
                     }
-                    if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
+                    if IS_CLOSING.with(|c| c.get())
+                        || win_closing.get()
+                        || tick_gen_run.get() != next_gen
+                    {
                         return gtk::glib::ControlFlow::Break;
                     }
                     let next_delay = (next_wakeup.borrow_mut())();
@@ -7480,7 +7555,10 @@ where
                 gtk::glib::timeout_add_local_once(
                     std::time::Duration::from_millis(rounded_ms),
                     move || {
-                        if IS_CLOSING.with(|c| c.get()) || win_closing.get() || tick_gen_run.get() != next_gen {
+                        if IS_CLOSING.with(|c| c.get())
+                            || win_closing.get()
+                            || tick_gen_run.get() != next_gen
+                        {
                             return;
                         }
                         armed_tick.set(None);
@@ -7494,7 +7572,14 @@ where
                         if changed {
                             da.queue_draw();
                         }
-                        arm_next_tick(da, on_event, next_wakeup, tick_gen_run, armed_tick, win_closing);
+                        arm_next_tick(
+                            da,
+                            on_event,
+                            next_wakeup,
+                            tick_gen_run,
+                            armed_tick,
+                            win_closing,
+                        );
                     },
                 );
             }
@@ -7970,8 +8055,7 @@ where
 
         let smooth_deltas = event.scroll_deltas();
         let direction = event.direction();
-        let is_smooth =
-            smooth_deltas.is_some() || direction == gtk::gdk::ScrollDirection::Smooth;
+        let is_smooth = smooth_deltas.is_some() || direction == gtk::gdk::ScrollDirection::Smooth;
         let mut last_smooth = last_smooth_scroll_time.get();
         let dedup_skip =
             should_dedup_discrete_scroll_event(&mut last_smooth, is_smooth, event.time());
@@ -8964,7 +9048,13 @@ mod frameless_resize_tests {
         );
         // Moved label region (420..495, 540..560) MUST overlap dirty tiles!
         assert!(super::rect_overlaps_dirty_tiles(
-            420.0, 540.0, 495.0, 560.0, &dirty_bits, cols, rows
+            420.0,
+            540.0,
+            495.0,
+            560.0,
+            &dirty_bits,
+            cols,
+            rows
         ));
     }
 
@@ -8988,20 +9078,50 @@ mod frameless_resize_tests {
         assert_eq!(super::resolve_gtk_keycode("minus", 20), KeyCode::Minus);
         assert_eq!(super::resolve_gtk_keycode("equal", 21), KeyCode::Equals);
         assert_eq!(super::resolve_gtk_keycode("plus", 21), KeyCode::Equals);
-        assert_eq!(super::resolve_gtk_keycode("bracketleft", 34), KeyCode::BracketLeft);
-        assert_eq!(super::resolve_gtk_keycode("bracketright", 35), KeyCode::BracketRight);
-        assert_eq!(super::resolve_gtk_keycode("semicolon", 47), KeyCode::Semicolon);
+        assert_eq!(
+            super::resolve_gtk_keycode("bracketleft", 34),
+            KeyCode::BracketLeft
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("bracketright", 35),
+            KeyCode::BracketRight
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("semicolon", 47),
+            KeyCode::Semicolon
+        );
         assert_eq!(super::resolve_gtk_keycode("apostrophe", 48), KeyCode::Quote);
         assert_eq!(super::resolve_gtk_keycode("quotedbl", 48), KeyCode::Quote);
-        assert_eq!(super::resolve_gtk_keycode("backslash", 51), KeyCode::Backslash);
+        assert_eq!(
+            super::resolve_gtk_keycode("backslash", 51),
+            KeyCode::Backslash
+        );
         assert_eq!(super::resolve_gtk_keycode("bar", 51), KeyCode::Backslash);
         assert_eq!(super::resolve_gtk_keycode("grave", 49), KeyCode::Backquote);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 48), KeyCode::Quote);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 51), KeyCode::Backslash);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 61), KeyCode::Slash);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 59), KeyCode::Comma);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 20), KeyCode::Minus);
-        assert_eq!(super::resolve_gtk_keycode("unknown_sym", 21), KeyCode::Equals);
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 48),
+            KeyCode::Quote
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 51),
+            KeyCode::Backslash
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 61),
+            KeyCode::Slash
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 59),
+            KeyCode::Comma
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 20),
+            KeyCode::Minus
+        );
+        assert_eq!(
+            super::resolve_gtk_keycode("unknown_sym", 21),
+            KeyCode::Equals
+        );
     }
 
     #[test]
@@ -9540,8 +9660,18 @@ mod frameless_resize_tests {
             clip_radius,
             dx_px: 0,
             dy_px: -7,
-            old_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 24.0, 5.0, 44.0)),
-            new_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 27.0, 5.0, 44.0)),
+            old_thumb_bounds: Some(Rect::new(
+                clip_rect.x + clip_rect.width - 8.0,
+                24.0,
+                5.0,
+                44.0,
+            )),
+            new_thumb_bounds: Some(Rect::new(
+                clip_rect.x + clip_rect.width - 8.0,
+                27.0,
+                5.0,
+                44.0,
+            )),
             opaque_background: true,
         };
         assert!(
@@ -9552,7 +9682,11 @@ mod frameless_resize_tests {
         );
         assert!(
             !super::gtk_gpu_x11::validate_scroll_blit_in_display_list(
-                &list_overlay, &hint_down, w, h, None
+                &list_overlay,
+                &hint_down,
+                w,
+                h,
+                None
             ),
             "higher-z overlay sitting on top of scroll container must reject scroll-blit"
         );
@@ -9588,8 +9722,18 @@ mod frameless_resize_tests {
             clip_radius,
             dx_px: 0,
             dy_px: 5,
-            old_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 27.0, 5.0, 44.0)),
-            new_thumb_bounds: Some(Rect::new(clip_rect.x + clip_rect.width - 8.0, 25.0, 5.0, 44.0)),
+            old_thumb_bounds: Some(Rect::new(
+                clip_rect.x + clip_rect.width - 8.0,
+                27.0,
+                5.0,
+                44.0,
+            )),
+            new_thumb_bounds: Some(Rect::new(
+                clip_rect.x + clip_rect.width - 8.0,
+                25.0,
+                5.0,
+                44.0,
+            )),
             opaque_background: true,
         };
         super::gtk_gpu_x11::apply_cairo_scroll_blit(
@@ -9614,5 +9758,33 @@ mod frameless_resize_tests {
             );
         }
     }
-}
 
+    #[test]
+    fn test_gtk_msaa_samples_normalization_and_session_reset() {
+        assert_eq!(super::normalize_msaa_samples(0), 1);
+        assert_eq!(super::normalize_msaa_samples(1), 1);
+        assert_eq!(super::normalize_msaa_samples(2), 1);
+        assert_eq!(super::normalize_msaa_samples(4), 4);
+        assert_eq!(super::normalize_msaa_samples(8), 4);
+
+        let cfg = crate::window::WindowConfig::default().with_msaa_samples(4);
+        assert_eq!(cfg.msaa_samples, 4);
+
+        super::ACTIVE_MSAA_SAMPLES.with(|m| m.set(super::normalize_msaa_samples(cfg.msaa_samples)));
+        assert_eq!(super::ACTIVE_MSAA_SAMPLES.with(|m| m.get()), 4);
+        assert_eq!(super::gtk_active_msaa_samples(), None);
+
+        #[cfg(feature = "wgpu-backend")]
+        {
+            let scene = strata_render::scene3d::Scene3D::new();
+            if let Some(bgra) =
+                crate::wgpu_surface::render_scene_3d_wgpu_bgra_msaa(&scene, 16, 16, 4)
+            {
+                assert_eq!(bgra.len(), 16 * 16 * 4);
+            }
+        }
+
+        super::clear_gtk_session_tls();
+        assert_eq!(super::ACTIVE_MSAA_SAMPLES.with(|m| m.get()), 1);
+    }
+}

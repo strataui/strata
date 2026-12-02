@@ -77,6 +77,8 @@ pub use events::{
     decode_file_uri_to_path, parse_dropped_uri_list_to_paths, KeyCode, Modifiers, MouseButton,
     PlatformEvent, PointerKind, StylusPhase, TouchPhase,
 };
+#[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+pub use gtk;
 pub use notifications::{
     close_notification, enable_notification_recorder, take_closed_notification_ids,
     take_recorded_notifications, NotificationAction, NotificationBuilder, NotificationRecord,
@@ -86,8 +88,6 @@ pub use print::{
     list_printers, print_pdf_bytes, set_mock_print_spooler, take_mock_print_jobs, PrintDuplex,
     PrintJobOptions, PrinterInfo, RecordedPrintJob,
 };
-#[cfg(all(target_os = "linux", feature = "gtk-compat"))]
-pub use gtk;
 /// Snapshot of hardware GPU pass timings, Scene3D offscreen cache statistics, and VRAM allocation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlatformGpuTelemetry {
@@ -165,21 +165,20 @@ impl CapturedSurfaceBuffer {
 
 #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
 pub use gtk_window::{
-    cairo_rounded_rect, cairo_rounded_rect_radii, gtk_active_present_mode_is_vsync,
-    gtk_begin_window_drag, gtk_close, gtk_current_modifiers, gtk_destroy_gpu_state,
-    gtk_focus_window, gtk_get_clipboard_text, gtk_gpu_2d_enabled, gtk_gpu_surface_is_active,
-    gtk_is_closing, gtk_is_maximized, gtk_last_gpu_telemetry, gtk_last_tile_cache_stats,
-    gtk_minimize, gtk_present_active_gpu_surface_now, gtk_present_active_gpu_surface_now_timed,
-    gtk_prev_tick_vsync_presented, gtk_primary_refresh_interval, gtk_reset_ime,
-    gtk_set_clipboard_text, gtk_set_cursor,
+    cairo_rounded_rect, cairo_rounded_rect_radii, gtk_active_msaa_samples,
+    gtk_active_present_mode_is_vsync, gtk_active_window_id, gtk_begin_window_drag,
+    gtk_begin_window_drag_by_id, gtk_close, gtk_close_window, gtk_current_modifiers,
+    gtk_destroy_gpu_state, gtk_focus_window, gtk_focus_window_by_id, gtk_get_clipboard_text,
+    gtk_gpu_2d_enabled, gtk_gpu_surface_is_active, gtk_is_closing, gtk_is_fullscreen,
+    gtk_is_maximized, gtk_is_window_fullscreen, gtk_is_window_maximized, gtk_last_gpu_telemetry,
+    gtk_last_tile_cache_stats, gtk_live_window_count, gtk_minimize, gtk_minimize_window,
+    gtk_notify_all_windows_dirty, gtk_present_active_gpu_surface_now,
+    gtk_present_active_gpu_surface_now_timed, gtk_prev_tick_vsync_presented,
+    gtk_primary_refresh_interval, gtk_reset_ime, gtk_set_clipboard_text, gtk_set_cursor,
     gtk_set_gpu_2d_enabled, gtk_set_ime_cursor_location, gtk_set_ime_surrounding_text,
-    gtk_set_pending_scroll_blit, gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos,
-    gtk_toggle_maximize, gtk_warp_cursor,
-    gtk_active_window_id, gtk_begin_window_drag_by_id, gtk_close_window, gtk_focus_window_by_id,
-    gtk_is_fullscreen, gtk_is_window_fullscreen, gtk_is_window_maximized, gtk_live_window_count,
-    gtk_minimize_window, gtk_notify_all_windows_dirty, gtk_set_title, gtk_set_window_title,
-    gtk_spawn_secondary_window, gtk_toggle_fullscreen, gtk_toggle_maximize_window,
-    gtk_toggle_window_fullscreen,
+    gtk_set_pending_scroll_blit, gtk_set_title, gtk_set_window_title, gtk_spawn_secondary_window,
+    gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos, gtk_toggle_fullscreen,
+    gtk_toggle_maximize, gtk_toggle_maximize_window, gtk_toggle_window_fullscreen, gtk_warp_cursor,
     init_pango_text_measurement, launch_gtk_window, launch_gtk_window_with_config,
     launch_gtk_window_with_scheduler, pango_font_metrics, pango_measure_styled_text,
     pango_measure_styled_text_family, pango_measure_text, pango_measure_text_family,
@@ -187,12 +186,12 @@ pub use gtk_window::{
     render_to_png_bytes, resolved_font_family, set_cursor_position, try_present_display_list_gpu,
     try_present_display_list_gpu_timed, warp_cursor,
 };
+pub use mcp_cursor::McpCursorState;
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu_surface::{
-    clear_thread_wgpu_renderer, render_scene_3d_wgpu_bgra, WgpuSwapchainPresenter,
-    WgpuWindowPresenter,
+    clear_thread_wgpu_renderer, render_scene_3d_wgpu_bgra, render_scene_3d_wgpu_bgra_msaa,
+    WgpuSwapchainPresenter, WgpuWindowPresenter,
 };
-pub use mcp_cursor::McpCursorState;
 /// Pure-Rust headless software rasterization into an owned RGBA pixel buffer.
 pub fn render_to_captured_buffer_pure(
     display_list: &strata_render::DisplayList,

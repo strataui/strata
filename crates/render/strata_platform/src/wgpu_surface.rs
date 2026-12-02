@@ -139,7 +139,7 @@ impl WgpuWindowPresenter {
     /// Creates an offscreen-capable `WgpuWindowPresenter` with BGRA8 pixel format matching Cairo.
     pub fn new_offscreen(present_mode: PresentMode) -> Result<Self, String> {
         let instance = wgpu::Instance::default();
-        let (_adapter, device, queue) = strata_render::gpu_wgpu::request_working_adapter_and_device(
+        let (adapter, device, queue) = strata_render::gpu_wgpu::request_working_adapter_and_device(
             &instance,
             None,
             "strata_platform_wgpu_device",
@@ -148,7 +148,10 @@ impl WgpuWindowPresenter {
         let dev_arc = Arc::new(device);
         let queue_arc = Arc::new(queue);
         let format = wgpu::TextureFormat::Bgra8Unorm;
-        let renderer = Wgpu3DRenderer::from_device(Arc::clone(&dev_arc), Arc::clone(&queue_arc), format);
+        let msaa4 = Wgpu3DRenderer::adapter_supports_msaa_4x(&adapter, format);
+        let mut renderer =
+            Wgpu3DRenderer::from_device(Arc::clone(&dev_arc), Arc::clone(&queue_arc), format);
+        renderer.set_supports_msaa_4x(msaa4);
         let renderer_2d = Wgpu2DRenderer::from_device(dev_arc, queue_arc, format);
         Ok(Self {
             _instance: instance,
@@ -337,20 +340,24 @@ impl WgpuWindowPresenter {
             .map(|c| c.width != w || c.height != h || c.format != format)
             .unwrap_or(true);
         if needs_alloc {
-            let texture = self.renderer.device().create_texture(&wgpu::TextureDescriptor {
-                label: Some("strata_cached_scene3d_color_tex"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
+            let texture = self
+                .renderer
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("strata_cached_scene3d_color_tex"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
             let view = texture.create_view(&Default::default());
             let bind_group = self.renderer.create_overlay_bind_group(&view);
             self.scene3d_cache = Some(CachedScene3DTarget {
@@ -403,8 +410,14 @@ impl WgpuWindowPresenter {
                     ov_bg,
                 );
             } else {
-                self.renderer
-                    .render_viewports_and_overlay_to_view(viewports, target_view, w, h, false, ov_bg);
+                self.renderer.render_viewports_and_overlay_to_view(
+                    viewports,
+                    target_view,
+                    w,
+                    h,
+                    false,
+                    ov_bg,
+                );
             }
             self.scene3d_cache_misses += 1;
             return false;
@@ -1474,11 +1487,22 @@ pub fn clear_thread_wgpu_renderer() {
     });
 }
 
-/// Renders `scene` into BGRA8 pixels on a cached thread-local `Wgpu3DRenderer`.
+/// Renders `scene` into BGRA8 pixels on a cached thread-local `Wgpu3DRenderer` with default 1x MSAA.
 ///
 /// Returns `None` if no wgpu adapter is available in the current environment so callers can
 /// transparently fall back to the software `rasterizer3d` path.
 pub fn render_scene_3d_wgpu_bgra(scene: &Scene3D, width: u32, height: u32) -> Option<Vec<u8>> {
+    render_scene_3d_wgpu_bgra_msaa(scene, width, height, 1)
+}
+
+/// Renders `scene` into BGRA8 pixels on a cached thread-local `Wgpu3DRenderer` with the
+/// requested MSAA sample count (`1` or `4`, falling back to `1` if unsupported by the adapter).
+pub fn render_scene_3d_wgpu_bgra_msaa(
+    scene: &Scene3D,
+    width: u32,
+    height: u32,
+    msaa_samples: u32,
+) -> Option<Vec<u8>> {
     THREAD_WGPU_RENDERER.with(|slot| {
         let mut cell = slot.borrow_mut();
         if cell.is_none() {
@@ -1487,6 +1511,7 @@ pub fn render_scene_3d_wgpu_bgra(scene: &Scene3D, width: u32, height: u32) -> Op
         let Ok(ref mut presenter) = cell.as_mut().unwrap() else {
             return None;
         };
+        presenter.set_msaa_samples(msaa_samples);
         presenter
             .render_offscreen_bgra(scene, width.max(1), height.max(1), true)
             .ok()

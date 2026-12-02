@@ -177,7 +177,10 @@ fn extension_hooks_run_in_order_and_draw_with_readable_depth() {
         .expect("offscreen render");
     let order = log.lock().unwrap().clone();
     assert_eq!(order, vec!["compute", "water", "transparent"]);
-    assert!(*saw_depth.lock().unwrap(), "water pass must see scene depth");
+    assert!(
+        *saw_depth.lock().unwrap(),
+        "water pass must see scene depth"
+    );
 
     let idx = ((16 * 32 + 16) * 4) as usize;
     let px = &pixels[idx..idx + 4];
@@ -374,9 +377,11 @@ impl GpuSceneExtension for OpaqueAndShadowProbe {
 
     fn render_water(&mut self, ctx: &GpuExtensionFrameCtx<'_>, pass: &mut wgpu::RenderPass<'_>) {
         self.log.lock().unwrap().push("water");
-        let (Some((_, pl)), Some(layout), Some(depth)) =
-            (&self.water_pipeline, &self.water_layout, ctx.scene_depth_view)
-        else {
+        let (Some((_, pl)), Some(layout), Some(depth)) = (
+            &self.water_pipeline,
+            &self.water_layout,
+            ctx.scene_depth_view,
+        ) else {
             return;
         };
         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -582,7 +587,8 @@ fn retained_line_batch_material_shader_and_scene_overlay_render_in_wgpu() {
     );
 
     // 3. Invalid WGSL must NOT crash and must fall back cleanly to PBR
-    let mut broken_scene = Scene3D::new().with_background(Background3D::Solid(Color::rgba(0, 0, 0, 255)));
+    let mut broken_scene =
+        Scene3D::new().with_background(Background3D::Solid(Color::rgba(0, 0, 0, 255)));
     broken_scene.camera = shader_scene.camera.clone();
     broken_scene.add_mesh(Mesh3D::new(
         Geometry3D::Box {
@@ -605,5 +611,195 @@ fn retained_line_batch_material_shader_and_scene_overlay_render_in_wgpu() {
         fallback_px[fb_c] > 30 || fallback_px[fb_c + 1] > 30 || fallback_px[fb_c + 2] > 30,
         "invalid WGSL must fall back to PBR box render, got {:?}",
         &fallback_px[fb_c..fb_c + 4]
+    );
+}
+
+#[test]
+fn multi_device_extension_receives_distinct_keys_and_prunes_dropped_renderers() {
+    use std::collections::HashMap;
+    use strata_render::GpuDeviceKey;
+
+    let mut renderer_a = match Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping multi-device GPU extension test (no adapter): {e}");
+            return;
+        }
+    };
+    let mut renderer_b = match Wgpu3DRenderer::new_headless_rgba8() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skipping multi-device GPU extension test (no second adapter): {e}");
+            return;
+        }
+    };
+    assert_ne!(renderer_a.device_key(), renderer_b.device_key());
+    assert!(renderer_a.device_key().is_alive());
+    assert!(renderer_b.device_key().is_alive());
+
+    struct PerDeviceState {
+        key: GpuDeviceKey,
+        pipeline: wgpu::RenderPipeline,
+        layout: wgpu::BindGroupLayout,
+        draws: usize,
+    }
+    struct MultiDeviceProbe {
+        devices: HashMap<u64, PerDeviceState>,
+    }
+    impl GpuSceneExtension for MultiDeviceProbe {
+        fn is_animating(&self) -> bool {
+            true
+        }
+
+        fn encode_compute(
+            &mut self,
+            ctx: &GpuExtensionFrameCtx<'_>,
+            _encoder: &mut wgpu::CommandEncoder,
+        ) {
+            self.devices.retain(|_, s| s.key.is_alive());
+            let dev_id = ctx.device_id();
+            self.devices.entry(dev_id).or_insert_with(|| {
+                let module = ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("multi_dev_probe"),
+                        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+                    });
+                let layout =
+                    ctx.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("multi_dev_probe_bgl"),
+                            entries: &[wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Depth,
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            }],
+                        });
+                let pl = ctx
+                    .device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("multi_dev_probe_pl"),
+                        bind_group_layouts: &[&layout],
+                        push_constant_ranges: &[],
+                    });
+                let pipeline = ctx
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("multi_dev_probe_pipeline"),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: ctx.color_format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: ctx.depth_format,
+                            depth_write_enabled: false,
+                            depth_compare: wgpu::CompareFunction::Always,
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: ctx.sample_count.max(1),
+                            ..Default::default()
+                        },
+                        multiview: None,
+                        cache: None,
+                    });
+                PerDeviceState {
+                    key: ctx.device_key.clone(),
+                    pipeline,
+                    layout,
+                    draws: 0,
+                }
+            });
+        }
+
+        fn render_water(
+            &mut self,
+            ctx: &GpuExtensionFrameCtx<'_>,
+            pass: &mut wgpu::RenderPass<'_>,
+        ) {
+            let Some(dev) = self.devices.get_mut(&ctx.device_id()) else {
+                return;
+            };
+            let Some(depth) = ctx.scene_depth_view else {
+                return;
+            };
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("multi_dev_probe_bg"),
+                layout: &dev.layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                }],
+            });
+            pass.set_pipeline(&dev.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+            dev.draws += 1;
+        }
+    }
+
+    let retained = RetainedScene3D::new(RetainedCameraUniforms::default());
+    let probe = Arc::new(Mutex::new(MultiDeviceProbe {
+        devices: HashMap::new(),
+    }));
+    retained.attach_gpu_extension(probe.clone());
+    let scene = Scene3D::new().with_retained_handle(retained);
+
+    let key_a = renderer_a.device_key();
+    let key_b = renderer_b.device_key();
+
+    // Frame 1 on Device A
+    let px_a1 = renderer_a
+        .render_offscreen(&scene, 24, 24, true, true)
+        .expect("Device A frame 1");
+    assert_eq!(px_a1.len(), 24 * 24 * 4);
+    assert_eq!(probe.lock().unwrap().devices.len(), 1);
+
+    // Frame 1 on Device B (simulating offscreen screenshot / PDF / second window)
+    let px_b1 = renderer_b
+        .render_offscreen(&scene, 24, 24, true, true)
+        .expect("Device B frame 1");
+    assert_eq!(px_b1.len(), 24 * 24 * 4);
+    assert_eq!(probe.lock().unwrap().devices.len(), 2);
+
+    // Drop Device B; its liveness sentinel flips immediately and Device A's next frame prunes it.
+    drop(renderer_b);
+    assert!(!key_b.is_alive());
+    assert!(key_a.is_alive());
+
+    let px_a2 = renderer_a
+        .render_offscreen(&scene, 24, 24, true, true)
+        .expect("Device A frame 2 after Device B drop");
+    assert_eq!(px_a2.len(), 24 * 24 * 4);
+    let guard = probe.lock().unwrap();
+    assert_eq!(
+        guard.devices.len(),
+        1,
+        "dropped secondary device must be pruned automatically"
+    );
+    assert_eq!(
+        guard.devices.get(&key_a.id()).map(|s| s.draws),
+        Some(2),
+        "primary device cache must survive untouched without thrashing"
     );
 }

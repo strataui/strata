@@ -159,16 +159,16 @@ struct GpuCameraUniforms {
     light_view_proj_rte: [[f32; 4]; 4],
     eye_high: [f32; 4],
     eye_low: [f32; 4],
-    sun_dir: [f32; 4],            // xyz = sun dir, w = sun_visible (0/1)
-    sun_color: [f32; 4],          // rgb = color, w = sun_angular_radius_rad
-    ambient_color: [f32; 4],      // rgb = ambient, w = stars_intensity (0 when off)
+    sun_dir: [f32; 4],       // xyz = sun dir, w = sun_visible (0/1)
+    sun_color: [f32; 4],     // rgb = color, w = sun_angular_radius_rad
+    ambient_color: [f32; 4], // rgb = ambient, w = stars_intensity (0 when off)
     sky_top: [f32; 4],
     sky_bottom: [f32; 4],
     moon_dir: [f32; 4],           // xyz = moon dir, w = moon_visible (0/1)
-    env_params: [f32; 4],         // x = day_night_strength, y = city_lights_intensity, z = local_25d_blend, w = moon_angular_radius_rad
-    cloud_params: [f32; 4],       // x = cloud_layer_opacity, y = cloud_lon_offset_rad, z = time_s, w = space_sky_enabled (0/1)
-    viewport_wh: [f32; 4],        // x = w, y = h, z = skybox_intensity, w = local_cloud_opacity
-    atmo_25d_params: [f32; 4],    // x = realistic_25d_sky, y = night_stars_25d, z = terrain_25d_lighting, w = terrain_25d_shadows
+    env_params: [f32; 4], // x = day_night_strength, y = city_lights_intensity, z = local_25d_blend, w = moon_angular_radius_rad
+    cloud_params: [f32; 4], // x = cloud_layer_opacity, y = cloud_lon_offset_rad, z = time_s, w = space_sky_enabled (0/1)
+    viewport_wh: [f32; 4],  // x = w, y = h, z = skybox_intensity, w = local_cloud_opacity
+    atmo_25d_params: [f32; 4], // x = realistic_25d_sky, y = night_stars_25d, z = terrain_25d_lighting, w = terrain_25d_shadows
     weather_opt_params: [f32; 4], // x = weather_darkness, y = weather_cloud_cover, z = weather_haze, w = shadow_radius_m
     cloud_tint_params: [f32; 4],  // xyz = cloud_tint_rgb, w = cloud_25d_cover_boost
     view_flags: [f32; 4],         // x = map_2d_morph (0..1), yzw = reserved
@@ -270,7 +270,11 @@ fn compute_shadow_light_vp_rte(
     }
 
     let sun = norm3_f64(
-        [cam.sun_dir[0] as f64, cam.sun_dir[1] as f64, cam.sun_dir[2] as f64],
+        [
+            cam.sun_dir[0] as f64,
+            cam.sun_dir[1] as f64,
+            cam.sun_dir[2] as f64,
+        ],
         [0.0, 0.0, 1.0],
     );
     let eye = cam.eye_ecef;
@@ -293,8 +297,7 @@ fn compute_shadow_light_vp_rte(
     }
 
     // Clamp grazing light angle slightly when constructing the shadow ortho box so distant peaks still fit cleanly.
-    let radius = if cam.shadow_radius_override_m.is_finite() && cam.shadow_radius_override_m > 0.0
-    {
+    let radius = if cam.shadow_radius_override_m.is_finite() && cam.shadow_radius_override_m > 0.0 {
         (cam.shadow_radius_override_m as f64).clamp(1.0, 100_000.0)
     } else if is_planet {
         (eye_alt * 3.8).clamp(380.0, 28_000.0)
@@ -539,16 +542,16 @@ const OCEAN_OCTAVE_PHASES: [f64; 8] = [0.37, 2.18, 4.91, 1.09, 3.64, 5.47, 2.71,
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuOceanUniforms {
-    origin_high: [f32; 4],     // xyz = split high f32 of ocean origin_ecef, w = enabled (0/1)
-    origin_low: [f32; 4],      // xyz = split low f32 of ocean origin_ecef, w = alt_fade
-    basis_east: [f32; 4],      // xyz = local ENU east, w = wave_strength
-    basis_north: [f32; 4],     // xyz = local ENU north, w = wave_scale
-    basis_up: [f32; 4],        // xyz = local ENU up, w = glint_intensity
-    train_a: [f32; 4],         // x = dir_e, y = dir_n, z = wind_speed_mps, w = phase_time_s
-    train_b: [f32; 4],         // x = dir_e, y = dir_n, z = wind_speed_mps, w = phase_time_s
-    blend_params: [f32; 4],    // x = weight_a, y = weight_b, z = opacity, w = coastal_shoaling (0/1)
-    coastal_params: [f32; 4],  // x = shoaling_range_m, y = sdf_half_span_m, z = sdf_center_e, w = sdf_center_n
-    world_meta: [f32; 4],      // x = wx mod P, y = wy mod P, z = origin_lat_rad, w = east_scale_25d (<0 => disabled)
+    origin_high: [f32; 4], // xyz = split high f32 of ocean origin_ecef, w = enabled (0/1)
+    origin_low: [f32; 4],  // xyz = split low f32 of ocean origin_ecef, w = alt_fade
+    basis_east: [f32; 4],  // xyz = local ENU east, w = wave_strength
+    basis_north: [f32; 4], // xyz = local ENU north, w = wave_scale
+    basis_up: [f32; 4],    // xyz = local ENU up, w = glint_intensity
+    train_a: [f32; 4],     // x = dir_e, y = dir_n, z = wind_speed_mps, w = phase_time_s
+    train_b: [f32; 4],     // x = dir_e, y = dir_n, z = wind_speed_mps, w = phase_time_s
+    blend_params: [f32; 4], // x = weight_a, y = weight_b, z = opacity, w = coastal_shoaling (0/1)
+    coastal_params: [f32; 4], // x = shoaling_range_m, y = sdf_half_span_m, z = sdf_center_e, w = sdf_center_n
+    world_meta: [f32; 4], // x = wx mod P, y = wy mod P, z = origin_lat_rad, w = east_scale_25d (<0 => disabled)
     train_a_phases0: [f32; 4], // f64-reduced base phases for train_a octaves 0..4 in [0, TAU)
     train_a_phases1: [f32; 4], // f64-reduced base phases for train_a octaves 4..8 in [0, TAU)
     train_b_phases0: [f32; 4], // f64-reduced base phases for train_b octaves 0..4 in [0, TAU)
@@ -1771,6 +1774,60 @@ fn fs_terrain(in: TerrainVsOut) -> @location(0) vec4<f32> {
         discard;
     }
     return shade_terrain(in, base);
+}
+
+@fragment
+fn fs_terrain_water_mask(in: TerrainVsOut) -> @location(0) f32 {
+    let sampled = textureSample(terrain_atlas, terrain_sampler, in.uv, i32(in.tex_layer));
+    let base = sampled * in.tint;
+    if (base.a <= 0.01) {
+        discard;
+    }
+    let d = normalize(in.ecef_pos);
+    let env_uv = dir_to_equirect_uv(d);
+    let env_mask = textureSampleLevel(land_mask_tex, env_wrap_sampler, env_uv, 0.0);
+    let land_r = env_mask.r;
+
+    // Deep continental interior: always land (never paint ocean over dry inland basins).
+    if (land_r >= 0.96) {
+        return 0.0;
+    }
+
+    let r = base.r;
+    let g = base.g;
+    let b = base.b;
+    let max_c = max(r, max(g, b));
+    let min_c = min(r, min(g, b));
+    let blue_excess = b - r;
+
+    let warm_reject = 1.0 - smoothstep(0.002, 0.024, r - b);
+    let foliage_reject = 1.0 - smoothstep(0.006, 0.030, g - b);
+
+    // Open pelagic ocean (`land_r <= 0.04`): keep neutral white/gray clouds as water so clouds
+    // never punch holes in deep sea, while STILL protecting small sandy/forested islands and
+    // barrier capes narrower than the coarse 39 km/px global landmass mask!
+    if (land_r <= 0.04) {
+        let island_warm = 1.0 - smoothstep(0.020, 0.055, r - b);
+        let island_green = 1.0 - smoothstep(0.022, 0.055, g - b) * smoothstep(0.008, 0.028, g - r);
+        return clamp(island_warm * island_green, 0.0, 1.0);
+    }
+
+    // Coastal band & islands/bays/estuaries: smooth pixel-accurate classification from native
+    // terrain imagery RGB (rejecting warm soil/sand/rock/urban, dark gray roads, green forests,
+    // and bright snow/beaches; accepting blue, dark marine, and emerald/turquoise seawater).
+    let bright_reject = 1.0 - smoothstep(0.56, 0.76, min_c);
+    let cool_sea = smoothstep(0.004, 0.032, blue_excess);
+    let dark_sea = (1.0 - smoothstep(0.16, 0.32, max_c))
+        * smoothstep(0.002, 0.018, blue_excess)
+        * (1.0 - smoothstep(0.004, 0.020, g - b));
+    let emerald_sea = smoothstep(0.022, 0.052, blue_excess)
+        * smoothstep(0.016, 0.048, g - r)
+        * (1.0 - smoothstep(0.40, 0.54, r));
+    return clamp(
+        max(max(cool_sea, dark_sea), emerald_sea) * warm_reject * foliage_reject * bright_reject,
+        0.0,
+        1.0,
+    );
 }
 "#;
 
@@ -3186,8 +3243,7 @@ struct GpuTileSlabAllocator {
 impl GpuTileSlabAllocator {
     fn max_vertices_for_device(device: &wgpu::Device) -> u32 {
         let limits = device.limits();
-        let max_bytes =
-            (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let max_bytes = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
         let vert_size = std::mem::size_of::<RteTileVertex>() as u64;
         ((max_bytes / vert_size).min(u32::MAX as u64)).max(1) as u32
     }
@@ -3612,7 +3668,13 @@ struct CachedGeoGpuMesh {
 }
 
 /// Composite 5-slot PBR texture cache key: `(albedo, normal, metallic_roughness, ao, emissive)`.
-type GeoMaterialTexKey = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+type GeoMaterialTexKey = (
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct GeoBatchKey {
@@ -3868,14 +3930,7 @@ fn downsample_srgb_rgba8_half(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>)
     })
 }
 
-fn downsample_linear_rows(
-    src: &[u8],
-    w: u32,
-    h: u32,
-    nw: u32,
-    y_start: u32,
-    out_slice: &mut [u8],
-) {
+fn downsample_linear_rows(src: &[u8], w: u32, h: u32, nw: u32, y_start: u32, out_slice: &mut [u8]) {
     let w_usize = w as usize;
     let nw_usize = nw as usize;
     let row_stride = w_usize * 4;
@@ -4600,11 +4655,7 @@ impl GpuTimestampProfiler {
         device.poll(wgpu::Maintain::Poll);
         let period_ns = self.timestamp_period_ns;
         for slot in &mut self.slots {
-            if !slot.in_flight
-                || !slot
-                    .mapped_ready
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
+            if !slot.in_flight || !slot.mapped_ready.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
             {
@@ -4616,7 +4667,9 @@ impl GpuTimestampProfiler {
                     };
                     let ticks_to_us = |start: u64, end: u64| -> u32 {
                         let delta = end.saturating_sub(start) as f64;
-                        ((delta * period_ns) / 1000.0).round().clamp(0.0, u32::MAX as f64) as u32
+                        ((delta * period_ns) / 1000.0)
+                            .round()
+                            .clamp(0.0, u32::MAX as f64) as u32
                     };
                     if slot.wrote_shadow {
                         self.last_timings.shadow_pass_us = ticks_to_us(read_u64(0), read_u64(1));
@@ -4724,6 +4777,8 @@ impl GpuTimestampProfiler {
 /// Hardware-accelerated `wgpu` 3D renderer capable of rendering directly into any `TextureView`
 /// (swapchain surface) or offscreen RGBA target.
 pub struct Wgpu3DRenderer {
+    _device_liveness: Arc<()>,
+    device_key: crate::gpu_ext::GpuDeviceKey,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     color_format: wgpu::TextureFormat,
@@ -4748,6 +4803,7 @@ pub struct Wgpu3DRenderer {
     env_state: GpuEnvironmentState,
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_opaque_pipeline: wgpu::RenderPipeline,
+    terrain_water_mask_pipeline: wgpu::RenderPipeline,
     terrain_shadow_pipeline: wgpu::RenderPipeline,
     terrain_bind_group_layout: wgpu::BindGroupLayout,
     terrain_bind_group: wgpu::BindGroup,
@@ -4839,6 +4895,8 @@ pub struct Wgpu3DRenderer {
     depth_texture: Option<wgpu::Texture>,
     /// Readable `Depth32Float` snapshot of the opaque pass depth handed to GPU extensions.
     scene_depth_copy: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    /// Readable `R8Unorm` screen-space terrain water mask (`0.0` = land/sky, `1.0` = water) handed to GPU extensions.
+    terrain_water_mask: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     ext_last_instant: Option<std::time::Instant>,
     /// Signature of the last rendered shadow map; an identical signature skips the shadow pass.
     shadow_cache_sig: Option<u64>,
@@ -4909,13 +4967,13 @@ pub fn request_working_adapter_and_device(
         }
     };
 
-    if let Some(preferred) = pollster::block_on(instance.request_adapter(
-        &wgpu::RequestAdapterOptions {
+    if let Some(preferred) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface,
             force_fallback_adapter: false,
-        },
-    )) {
+        }))
+    {
         push_unique(preferred);
     }
 
@@ -4957,7 +5015,8 @@ pub fn request_working_adapter_and_device(
         let info = adapter.get_info();
         let required_limits = preferred_wgpu_limits(&adapter);
         let avail = adapter.features();
-        let optional_both = avail & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::POLYGON_MODE_LINE);
+        let optional_both =
+            avail & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::POLYGON_MODE_LINE);
         let optional_line = avail & wgpu::Features::POLYGON_MODE_LINE;
         let optional_ts = avail & wgpu::Features::TIMESTAMP_QUERY;
         let mut feature_attempts = Vec::with_capacity(4);
@@ -5642,7 +5701,8 @@ impl Wgpu3DRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let shadow_fallback_view = shadow_fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_fallback_view =
+            shadow_fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
         // Clear 1x1 fallback depth texture to 1.0 once so comparisons always pass when shadows are off.
         {
             let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -5783,6 +5843,43 @@ impl Wgpu3DRenderer {
         );
         let terrain_opaque_pipeline =
             make_terrain_pipeline("strata_3d_terrain_opaque_pipeline", None);
+        let terrain_water_mask_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_3d_terrain_water_mask_pipeline"),
+                layout: Some(&terrain_layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_shader,
+                    entry_point: Some("fs_terrain_water_mask"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
 
         let terrain_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("strata_3d_terrain_shadow_wgsl"),
@@ -6108,7 +6205,11 @@ impl Wgpu3DRenderer {
         });
         let geo_object_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("strata_3d_geo_object_pl"),
-            bind_group_layouts: &[&geo_object_bind_group_layout, &shadow_ocean_bgl, &geo_tex_bgl],
+            bind_group_layouts: &[
+                &geo_object_bind_group_layout,
+                &shadow_ocean_bgl,
+                &geo_tex_bgl,
+            ],
             push_constant_ranges: &[],
         });
         let make_geo_pipeline = |label: &str,
@@ -6250,53 +6351,52 @@ impl Wgpu3DRenderer {
             bind_group_layouts: &[&geo_object_bind_group_layout],
             push_constant_ranges: &[],
         });
-        let geo_shadow_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("strata_3d_geo_shadow_pipeline"),
-                layout: Some(&geo_shadow_layout),
-                vertex: wgpu::VertexState {
-                    module: &geo_shadow_shader,
-                    entry_point: Some("vs_geo_shadow"),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<GpuGeoVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x4,
-                                offset: 0,
-                                shader_location: 0,
-                            },
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x4,
-                                offset: 16,
-                                shader_location: 1,
-                            },
-                        ],
-                    }],
-                    compilation_options: Default::default(),
+        let geo_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("strata_3d_geo_shadow_pipeline"),
+            layout: Some(&geo_shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &geo_shadow_shader,
+                entry_point: Some("vs_geo_shadow"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuGeoVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 1,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
                 },
-                fragment: None,
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 2.0,
-                        clamp: 0.0,
-                    },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         // GPU-instanced 2D camera-local toroidal particle volume pipeline (rain, snow, custom 2D sprites)
         let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -6571,32 +6671,31 @@ impl Wgpu3DRenderer {
                 multiview: None,
                 cache: None,
             });
-        let scene_blit_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("strata_cached_3d_scene_blit_pipeline"),
-                layout: Some(&overlay_layout),
-                vertex: wgpu::VertexState {
-                    module: &overlay_shader,
-                    entry_point: Some("vs_overlay"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &overlay_shader,
-                    entry_point: Some("fs_overlay"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
+        let scene_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("strata_cached_3d_scene_blit_pipeline"),
+            layout: Some(&overlay_layout),
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: Some("vs_overlay"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: Some("fs_overlay"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         // Retained LineList pipeline (opaque depth-tested, alpha depth-tested, and overlay no-depth)
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("strata_3d_retained_line_wgsl"),
@@ -6656,7 +6755,13 @@ impl Wgpu3DRenderer {
             ],
         });
         let (line_opaque_depth_pipeline, line_alpha_depth_pipeline, line_overlay_no_depth_pipeline) =
-            Self::build_line_pipelines(&device, &line_shader, &line_bind_group_layout, color_format, 1);
+            Self::build_line_pipelines(
+                &device,
+                &line_shader,
+                &line_bind_group_layout,
+                color_format,
+                1,
+            );
 
         // Custom Material3D::Shader uniform buffer & bind group layout
         let custom_u_size = std::mem::size_of::<GpuCustomShaderUniforms>() as u32;
@@ -6668,20 +6773,19 @@ impl Wgpu3DRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let custom_shader_bgl =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("strata_3d_custom_shader_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(custom_u_size as u64),
-                    },
-                    count: None,
-                }],
-            });
+        let custom_shader_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("strata_3d_custom_shader_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(custom_u_size as u64),
+                },
+                count: None,
+            }],
+        });
         let custom_shader_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("strata_3d_custom_shader_bg"),
             layout: &custom_shader_bgl,
@@ -6700,26 +6804,24 @@ impl Wgpu3DRenderer {
             label: Some("strata_3d_msaa_depth_resolve_wgsl"),
             source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH_RESOLVE_WGSL.into()),
         });
-        let depth_resolve_bgl =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("strata_3d_msaa_depth_resolve_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
-                    },
-                    count: None,
-                }],
-            });
-        let depth_resolve_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("strata_3d_msaa_depth_resolve_pl"),
-                bind_group_layouts: &[&depth_resolve_bgl],
-                push_constant_ranges: &[],
-            });
+        let depth_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("strata_3d_msaa_depth_resolve_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: true,
+                },
+                count: None,
+            }],
+        });
+        let depth_resolve_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_3d_msaa_depth_resolve_pl"),
+            bind_group_layouts: &[&depth_resolve_bgl],
+            push_constant_ranges: &[],
+        });
         let depth_resolve_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("strata_3d_msaa_depth_resolve_pipeline"),
@@ -6749,16 +6851,17 @@ impl Wgpu3DRenderer {
                 cache: None,
             });
 
-        let timestamp_profiler = if device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-        {
+        let timestamp_profiler = if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             Some(GpuTimestampProfiler::new(&device, &queue))
         } else {
             None
         };
 
+        let (_device_liveness, device_key) = crate::gpu_ext::GpuDeviceKey::alloc();
+
         Self {
+            _device_liveness,
+            device_key,
             device,
             queue,
             color_format,
@@ -6783,6 +6886,7 @@ impl Wgpu3DRenderer {
             env_state,
             terrain_pipeline,
             terrain_opaque_pipeline,
+            terrain_water_mask_pipeline,
             terrain_shadow_pipeline,
             terrain_bind_group_layout,
             terrain_bind_group,
@@ -6872,6 +6976,7 @@ impl Wgpu3DRenderer {
             depth_target: None,
             depth_texture: None,
             scene_depth_copy: None,
+            terrain_water_mask: None,
             ext_last_instant: None,
             shadow_cache_sig: None,
             offscreen: None,
@@ -7071,8 +7176,10 @@ impl Wgpu3DRenderer {
                 cache: None,
             })
         };
-        self.sky_pipeline =
-            make_sky("strata_3d_sky_pipeline", Some(wgpu::BlendState::ALPHA_BLENDING));
+        self.sky_pipeline = make_sky(
+            "strata_3d_sky_pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
         self.sky_opaque_pipeline = make_sky("strata_3d_sky_opaque_pipeline", None);
 
         let star_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -7564,6 +7671,11 @@ impl Wgpu3DRenderer {
         &self.device
     }
 
+    /// Returns the non-owning identity and liveness key for this renderer's [`wgpu::Device`].
+    pub fn device_key(&self) -> crate::gpu_ext::GpuDeviceKey {
+        self.device_key.clone()
+    }
+
     pub fn queue(&self) -> &Arc<wgpu::Queue> {
         &self.queue
     }
@@ -8023,7 +8135,10 @@ impl Wgpu3DRenderer {
                         has_sdf = true;
                         let needs_upload = match self.coastal_sdf_cached {
                             Some((id, rev, w, h, _, _)) => {
-                                id != sdf.id || rev != sdf.revision || w != sdf.width || h != sdf.height
+                                id != sdf.id
+                                    || rev != sdf.revision
+                                    || w != sdf.width
+                                    || h != sdf.height
                             }
                             None => true,
                         };
@@ -8033,7 +8148,9 @@ impl Wgpu3DRenderer {
                                 None => false,
                             };
                             if same_dims {
-                                if let Some((id, rev, w, h, ref tex, _)) = self.coastal_sdf_cached.as_mut() {
+                                if let Some((id, rev, w, h, ref tex, _)) =
+                                    self.coastal_sdf_cached.as_mut()
+                                {
                                     self.queue.write_texture(
                                         wgpu::TexelCopyTextureInfo {
                                             texture: tex,
@@ -8202,7 +8319,12 @@ impl Wgpu3DRenderer {
                     MipGenMode::LinearBox,
                 );
                 if perf {
-                    eprintln!("[perf] env land_mask {}x{} -> {:.2}ms", land.width, land.height, t0.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "[perf] env land_mask {}x{} -> {:.2}ms",
+                        land.width,
+                        land.height,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
                 self.env_state.land_mask_id_rev = key;
                 terrain_rebind = true;
@@ -8222,7 +8344,12 @@ impl Wgpu3DRenderer {
                     &clouds.rgba8,
                 );
                 if perf {
-                    eprintln!("[perf] env cloud_map {}x{} -> {:.2}ms", clouds.width, clouds.height, t0.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "[perf] env cloud_map {}x{} -> {:.2}ms",
+                        clouds.width,
+                        clouds.height,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
                 self.env_state.cloud_map_id_rev = key;
                 self.cloud_bind_group = Self::create_cloud_bind_group(
@@ -8253,7 +8380,12 @@ impl Wgpu3DRenderer {
                     &moon.rgba8,
                 );
                 if perf {
-                    eprintln!("[perf] env moon {}x{} -> {:.2}ms", moon.width, moon.height, t0.elapsed().as_secs_f64() * 1000.0);
+                    eprintln!(
+                        "[perf] env moon {}x{} -> {:.2}ms",
+                        moon.width,
+                        moon.height,
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
                 self.env_state.moon_tex_id_rev = key;
                 sky_rebind = true;
@@ -8274,7 +8406,11 @@ impl Wgpu3DRenderer {
                         wgpu::TextureFormat::Rgba8Unorm,
                     );
                     if perf {
-                        eprintln!("[perf] env skybox 6x{} -> {:.2}ms", cube.face_size, t0.elapsed().as_secs_f64() * 1000.0);
+                        eprintln!(
+                            "[perf] env skybox 6x{} -> {:.2}ms",
+                            cube.face_size,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
                     }
                     self.env_state.skybox_cube_id_rev = key;
                     sky_rebind = true;
@@ -8478,6 +8614,35 @@ impl Wgpu3DRenderer {
         self.scene_depth_copy = Some((w, h, tex, view));
     }
 
+    /// (Re)allocates the readable single-sample `R8Unorm` screen-space terrain water mask
+    /// (`0.0` = land/sky, `1.0` = sea/water) handed to GPU extensions.
+    fn ensure_terrain_water_mask(&mut self, width: u32, height: u32) {
+        let (w, h) = (width.max(1), height.max(1));
+        if self
+            .terrain_water_mask
+            .as_ref()
+            .is_some_and(|(cw, ch, _, _)| *cw == w && *ch == h)
+        {
+            return;
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("strata_3d_terrain_water_mask"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        self.terrain_water_mask = Some((w, h, tex, view));
+    }
+
     fn ensure_depth_resolve_bg(
         &mut self,
         width: u32,
@@ -8531,10 +8696,12 @@ impl Wgpu3DRenderer {
         let fs_entry = Self::extract_wgsl_entry_point(combined_wgsl, "@fragment", "fs_main");
 
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("strata_3d_custom_material_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(combined_wgsl.into()),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("strata_3d_custom_material_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(combined_wgsl.into()),
+            });
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -8897,20 +9064,20 @@ impl Wgpu3DRenderer {
                 vp_h_u32,
                 scene.cache_fingerprint(),
             );
-            let frame = if let Some((seq, existing)) = self.cached_fallback_frames.get_mut(&scene_key)
-            {
-                *seq = frame_idx;
-                Arc::clone(existing)
-            } else {
-                let built = Arc::new(fallback_frame_from_scene3d(
-                    scene,
-                    vp_w_u32 as f32,
-                    vp_h_u32 as f32,
-                ));
-                self.cached_fallback_frames
-                    .insert(scene_key, (frame_idx, Arc::clone(&built)));
-                built
-            };
+            let frame =
+                if let Some((seq, existing)) = self.cached_fallback_frames.get_mut(&scene_key) {
+                    *seq = frame_idx;
+                    Arc::clone(existing)
+                } else {
+                    let built = Arc::new(fallback_frame_from_scene3d(
+                        scene,
+                        vp_w_u32 as f32,
+                        vp_h_u32 as f32,
+                    ));
+                    self.cached_fallback_frames
+                        .insert(scene_key, (frame_idx, Arc::clone(&built)));
+                    built
+                };
             (frame.camera, Some(frame))
         };
 
@@ -8978,9 +9145,9 @@ impl Wgpu3DRenderer {
             t_slab = tp1.elapsed().as_secs_f64() * 1000.0;
 
             let tp2 = std::time::Instant::now();
-            let tex_deferred = self
-                .atlas
-                .upload_textures(&self.queue, &frame.textures, frame_idx, tex_budget);
+            let tex_deferred =
+                self.atlas
+                    .upload_textures(&self.queue, &frame.textures, frame_idx, tex_budget);
             t_atlas = tp2.elapsed().as_secs_f64() * 1000.0;
 
             if mesh_deferred || tex_deferred {
@@ -9034,10 +9201,10 @@ impl Wgpu3DRenderer {
             tagged_instances.sort_by_key(|(topo, in_shadow, _)| (*topo, !*in_shadow));
             let max_storage_bytes = (self.device.limits().max_storage_buffer_binding_size as u64)
                 .min(self.device.limits().max_buffer_size);
-            let max_instances = ((max_storage_bytes
-                / std::mem::size_of::<GpuTileInstance>() as u64)
-                .min(usize::MAX as u64) as usize)
-                .max(1);
+            let max_instances =
+                ((max_storage_bytes / std::mem::size_of::<GpuTileInstance>() as u64)
+                    .min(usize::MAX as u64) as usize)
+                    .max(1);
             if tagged_instances.len() > max_instances {
                 tagged_instances.truncate(max_instances);
             }
@@ -9386,21 +9553,22 @@ impl Wgpu3DRenderer {
                 transparent_items.sort_by(|a, b| b.0.total_cmp(&a.0));
                 staged_geo_instances.reserve(opaque_items.len() + transparent_items.len());
 
-                let push_batches = |items: Vec<(GeoBatchKey, GpuGeoInstance)>,
-                                    staged: &mut Vec<GpuGeoInstance>,
-                                    batches: &mut Vec<(GeoBatchKey, std::ops::Range<u32>)>| {
-                    for (key, gpu_inst) in items {
-                        let idx = staged.len() as u32;
-                        staged.push(gpu_inst);
-                        if let Some((last_key, range)) = batches.last_mut() {
-                            if *last_key == key && range.end == idx {
-                                range.end = idx + 1;
-                                continue;
+                let push_batches =
+                    |items: Vec<(GeoBatchKey, GpuGeoInstance)>,
+                     staged: &mut Vec<GpuGeoInstance>,
+                     batches: &mut Vec<(GeoBatchKey, std::ops::Range<u32>)>| {
+                        for (key, gpu_inst) in items {
+                            let idx = staged.len() as u32;
+                            staged.push(gpu_inst);
+                            if let Some((last_key, range)) = batches.last_mut() {
+                                if *last_key == key && range.end == idx {
+                                    range.end = idx + 1;
+                                    continue;
+                                }
                             }
+                            batches.push((key, idx..(idx + 1)));
                         }
-                        batches.push((key, idx..(idx + 1)));
-                    }
-                };
+                    };
                 push_batches(
                     opaque_items,
                     &mut staged_geo_instances,
@@ -9444,20 +9612,21 @@ impl Wgpu3DRenderer {
                     mapped_at_creation: false,
                 });
                 self.geo_instance_capacity = new_cap;
-                self.geo_object_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("strata_3d_geo_object_bg_grown"),
-                    layout: &self.geo_object_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.camera_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.geo_instance_buffer.as_entire_binding(),
-                        },
-                    ],
-                });
+                self.geo_object_bind_group =
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("strata_3d_geo_object_bg_grown"),
+                        layout: &self.geo_object_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.camera_buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: self.geo_instance_buffer.as_entire_binding(),
+                            },
+                        ],
+                    });
             }
             self.queue.write_buffer(
                 &self.geo_instance_buffer,
@@ -9711,7 +9880,12 @@ impl Wgpu3DRenderer {
                             size_params: layer.size_params,
                             flutter_clamp: layer.flutter_clamp,
                             color: layer.color,
-                            meta: [sprite_mode, billboard_mode, layer.seed, layer.particle_count],
+                            meta: [
+                                sprite_mode,
+                                billboard_mode,
+                                layer.seed,
+                                layer.particle_count,
+                            ],
                         };
                         let bytes = bytemuck::bytes_of(&gpu_u);
                         staged[i * stride..i * stride + bytes.len()].copy_from_slice(bytes);
@@ -9741,9 +9915,9 @@ impl Wgpu3DRenderer {
                         .map(|c| c.revision != batch.revision || c.vertex_count != usable_verts)
                         .unwrap_or(true);
                     if needs_upload {
-                        let byte_len =
-                            (usable_verts as usize * std::mem::size_of::<RetainedLineVertex>())
-                                as u64;
+                        let byte_len = (usable_verts as usize
+                            * std::mem::size_of::<RetainedLineVertex>())
+                            as u64;
                         let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("strata_3d_line_batch_vb"),
                             size: byte_len.max(4),
@@ -9870,10 +10044,8 @@ impl Wgpu3DRenderer {
                 if !self.ensure_custom_shader_pipeline(source_hash, &combined_wgsl) {
                     continue;
                 }
-                let mesh_key = hash_mesh_geometry(
-                    &mesh.geometry,
-                    crate::texture3d::UvTransform::IDENTITY,
-                );
+                let mesh_key =
+                    hash_mesh_geometry(&mesh.geometry, crate::texture3d::UvTransform::IDENTITY);
                 if !self.custom_shader_meshes.contains_key(&mesh_key) {
                     let Some((rte_verts, inds)) = mesh3d_geometry_to_rte(
                         &mesh.geometry,
@@ -9949,13 +10121,13 @@ impl Wgpu3DRenderer {
                     custom_f32,
                 };
                 staged_uniforms.push((source_hash, mesh_key, gpu_u));
-                custom_shader_handled_mesh_ids.insert(0xD800_0000_0000_0000u64 | (mesh_idx as u64 + 1));
+                custom_shader_handled_mesh_ids
+                    .insert(0xD800_0000_0000_0000u64 | (mesh_idx as u64 + 1));
             }
             if !staged_uniforms.is_empty() {
                 let stride = self.custom_shader_uniform_stride as usize;
                 if staged_uniforms.len() > self.custom_shader_uniform_capacity {
-                    self.custom_shader_uniform_capacity =
-                        staged_uniforms.len().next_power_of_two();
+                    self.custom_shader_uniform_capacity = staged_uniforms.len().next_power_of_two();
                     self.custom_shader_uniform_buffer =
                         self.device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("strata_3d_custom_shader_uniforms_grown"),
@@ -10044,9 +10216,13 @@ impl Wgpu3DRenderer {
             .map(|h| h.gpu_extensions())
             .unwrap_or_default();
         let ext_active = !gpu_extensions.is_empty() && self.depth_texture.is_some();
+        let build_terrain_water_mask = ext_active && !topology_batches.is_empty();
         let mut ext_dt_s = 0.0f32;
         if ext_active {
             self.ensure_scene_depth_copy(tw_safe, th_safe);
+            if build_terrain_water_mask {
+                self.ensure_terrain_water_mask(tw_safe, th_safe);
+            }
             if self.sample_count > 1 {
                 self.ensure_depth_resolve_bg(tw_safe, th_safe, &depth_view);
             }
@@ -10087,8 +10263,14 @@ impl Wgpu3DRenderer {
                 label: Some("strata_3d_render_encoder"),
             });
 
+        let terrain_mask_view = if build_terrain_water_mask {
+            self.terrain_water_mask.as_ref().map(|(_, _, _, v)| v)
+        } else {
+            None
+        };
         let ext_ctx = if ext_active {
             Some(crate::gpu_ext::GpuExtensionFrameCtx {
+                device_key: self.device_key.clone(),
                 device: &self.device,
                 queue: &self.queue,
                 color_format: self.color_format,
@@ -10108,12 +10290,14 @@ impl Wgpu3DRenderer {
                 },
                 shadow_sampler: &self.shadow_sampler,
                 land_mask_view: &self.env_state.land_mask_view,
+                terrain_water_mask_view: terrain_mask_view,
             })
         } else {
             None
         };
         let ext_opaque_ctx = if ext_active {
             Some(crate::gpu_ext::GpuExtensionFrameCtx {
+                device_key: self.device_key.clone(),
                 device: &self.device,
                 queue: &self.queue,
                 color_format: self.color_format,
@@ -10133,6 +10317,7 @@ impl Wgpu3DRenderer {
                 },
                 shadow_sampler: &self.shadow_sampler,
                 land_mask_view: &self.env_state.land_mask_view,
+                terrain_water_mask_view: terrain_mask_view,
             })
         } else {
             None
@@ -10176,7 +10361,8 @@ impl Wgpu3DRenderer {
                 key.mesh_id.hash(&mut h);
                 range.start.hash(&mut h);
                 range.end.hash(&mut h);
-                if let Some(slice) = staged_geo_instances.get(range.start as usize..range.end as usize)
+                if let Some(slice) =
+                    staged_geo_instances.get(range.start as usize..range.end as usize)
                 {
                     hash_bytes64(bytemuck::cast_slice(slice)).hash(&mut h);
                 }
@@ -10245,6 +10431,7 @@ impl Wgpu3DRenderer {
                 }
                 if has_ext_shadow_casters {
                     let shadow_ctx = crate::gpu_ext::GpuExtensionShadowCtx {
+                        device_key: self.device_key.clone(),
                         device: &self.device,
                         queue: &self.queue,
                         depth_format: wgpu::TextureFormat::Depth32Float,
@@ -10266,15 +10453,69 @@ impl Wgpu3DRenderer {
             }
         }
 
+        if build_terrain_water_mask {
+            if let (Some((_, _, _, mask_view)), Some((_, _, _, scratch_depth_view))) = (
+                self.terrain_water_mask.as_ref(),
+                self.scene_depth_copy.as_ref(),
+            ) {
+                let mut mpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("strata_3d_terrain_water_mask_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: mask_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: scratch_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                if let Some([vx, vy, vw, vh]) = viewport {
+                    let x = vx.max(0.0).min((target_width.saturating_sub(1)) as f32);
+                    let y = vy.max(0.0).min((target_height.saturating_sub(1)) as f32);
+                    let max_w = (target_width as f32 - x).max(1.0);
+                    let max_h = (target_height as f32 - y).max(1.0);
+                    let w = vw.max(1.0).min(max_w);
+                    let h = vh.max(1.0).min(max_h);
+                    let xi = (x.floor() as u32).min(target_width.saturating_sub(1));
+                    let yi = (y.floor() as u32).min(target_height.saturating_sub(1));
+                    let wi = (w.round() as u32)
+                        .max(1)
+                        .min(target_width.saturating_sub(xi).max(1));
+                    let hi = (h.round() as u32)
+                        .max(1)
+                        .min(target_height.saturating_sub(yi).max(1));
+                    mpass.set_viewport(x, y, w, h, 0.0, 1.0);
+                    mpass.set_scissor_rect(xi, yi, wi, hi);
+                }
+                mpass.set_pipeline(&self.terrain_water_mask_pipeline);
+                mpass.set_bind_group(0, &self.terrain_bind_group, &[]);
+                mpass.set_bind_group(1, &self.shadow_ocean_bind_group, &[]);
+                for (idx_buf, idx_count, range) in &topology_batches {
+                    mpass.set_index_buffer(idx_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    mpass.draw_indexed(0..*idx_count, 0, range.clone());
+                }
+            }
+        }
+
         {
             let main_ts = ts_slot.and_then(|slot_idx| {
-                self.timestamp_profiler.as_ref().map(|p| {
-                    wgpu::RenderPassTimestampWrites {
+                self.timestamp_profiler
+                    .as_ref()
+                    .map(|p| wgpu::RenderPassTimestampWrites {
                         query_set: &p.slots[slot_idx].query_set,
                         beginning_of_pass_write_index: Some(2),
                         end_of_pass_write_index: if ext_active { None } else { Some(3) },
-                    }
-                })
+                    })
             });
             let active_color_view = msaa_color_view.as_ref().unwrap_or(target_view);
             let main_resolve_target = if self.sample_count > 1 && !ext_active {
@@ -10420,8 +10661,9 @@ impl Wgpu3DRenderer {
 
             if !custom_shader_draws.is_empty() {
                 for &(sh_hash, mesh_key, dyn_offset) in &custom_shader_draws {
-                    let Some(Some(pipeline)) =
-                        self.custom_shader_pipelines.get(&(sh_hash, self.sample_count))
+                    let Some(Some(pipeline)) = self
+                        .custom_shader_pipelines
+                        .get(&(sh_hash, self.sample_count))
                     else {
                         continue;
                     };
@@ -10462,20 +10704,23 @@ impl Wgpu3DRenderer {
                 // true seabed / hull / custom-opaque distance, then continue drawing with `LoadOp::Load`.
                 drop(pass);
                 if self.sample_count > 1 {
-                    if let (Some((_, _, _, dst_view)), Some((_, _, resolve_bg))) =
-                        (self.scene_depth_copy.as_ref(), self.depth_resolve_bg.as_ref())
-                    {
+                    if let (Some((_, _, _, dst_view)), Some((_, _, resolve_bg))) = (
+                        self.scene_depth_copy.as_ref(),
+                        self.depth_resolve_bg.as_ref(),
+                    ) {
                         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("strata_3d_msaa_depth_resolve_pass"),
                             color_attachments: &[],
-                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                                view: dst_view,
-                                depth_ops: Some(wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(1.0),
-                                    store: wgpu::StoreOp::Store,
-                                }),
-                                stencil_ops: None,
-                            }),
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: dst_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Store,
+                                    }),
+                                    stencil_ops: None,
+                                },
+                            ),
                             timestamp_writes: None,
                             occlusion_query_set: None,
                         });
@@ -10507,13 +10752,13 @@ impl Wgpu3DRenderer {
                     );
                 }
                 let water_ts = ts_slot.and_then(|slot_idx| {
-                    self.timestamp_profiler.as_ref().map(|p| {
-                        wgpu::RenderPassTimestampWrites {
+                    self.timestamp_profiler
+                        .as_ref()
+                        .map(|p| wgpu::RenderPassTimestampWrites {
                             query_set: &p.slots[slot_idx].query_set,
                             beginning_of_pass_write_index: None,
                             end_of_pass_write_index: Some(3),
-                        }
-                    })
+                        })
                 });
                 let water_resolve_target = if self.sample_count > 1 {
                     Some(target_view)
@@ -10671,14 +10916,16 @@ impl Wgpu3DRenderer {
             }
         }
         let tp_sub = std::time::Instant::now();
-        if let (Some(slot_idx), Some(ref mut profiler)) = (ts_slot, self.timestamp_profiler.as_mut())
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (ts_slot, self.timestamp_profiler.as_mut())
         {
             profiler.slots[slot_idx].wrote_shadow = wrote_shadow_ts;
             profiler.slots[slot_idx].wrote_main = true;
             profiler.resolve_and_copy(slot_idx, &mut encoder);
         }
         self.queue.submit(Some(encoder.finish()));
-        if let (Some(slot_idx), Some(ref mut profiler)) = (ts_slot, self.timestamp_profiler.as_mut())
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (ts_slot, self.timestamp_profiler.as_mut())
         {
             profiler.begin_async_map(slot_idx);
         }
@@ -10759,13 +11006,13 @@ impl Wgpu3DRenderer {
             });
         {
             let ov_ts = ts_slot.and_then(|slot_idx| {
-                self.timestamp_profiler.as_ref().map(|p| {
-                    wgpu::RenderPassTimestampWrites {
+                self.timestamp_profiler
+                    .as_ref()
+                    .map(|p| wgpu::RenderPassTimestampWrites {
                         query_set: &p.slots[slot_idx].query_set,
                         beginning_of_pass_write_index: Some(4),
                         end_of_pass_write_index: Some(5),
-                    }
-                })
+                    })
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("strata_cached_3d_composite_pass"),
@@ -10790,13 +11037,15 @@ impl Wgpu3DRenderer {
                 pass.draw(0..3, 0..1);
             }
         }
-        if let (Some(slot_idx), Some(ref mut profiler)) = (ts_slot, self.timestamp_profiler.as_mut())
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (ts_slot, self.timestamp_profiler.as_mut())
         {
             profiler.slots[slot_idx].wrote_overlay = true;
             profiler.resolve_and_copy(slot_idx, &mut encoder);
         }
         self.queue.submit(Some(encoder.finish()));
-        if let (Some(slot_idx), Some(ref mut profiler)) = (ts_slot, self.timestamp_profiler.as_mut())
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (ts_slot, self.timestamp_profiler.as_mut())
         {
             profiler.begin_async_map(slot_idx);
         }
@@ -11061,7 +11310,9 @@ pub fn fallback_frame_from_scene3d(
             let verts_arc = Arc::new(base_verts);
             for draw in &tb.draws {
                 let start = draw.index_start as usize;
-                let end = start.saturating_add(draw.index_count as usize).min(base_inds.len());
+                let end = start
+                    .saturating_add(draw.index_count as usize)
+                    .min(base_inds.len());
                 if start >= end {
                     continue;
                 }
@@ -11256,7 +11507,13 @@ fn retained_camera_from_scene3d(
             let vfov_rad = 2.0 * (half_w / aspect).atan();
             let n = near.max(0.01);
             let f = far.max(n + 1.0);
-            (position, target, perspective_rh_zo(vfov_rad, aspect, n, f), n, f)
+            (
+                position,
+                target,
+                perspective_rh_zo(vfov_rad, aspect, n, f),
+                n,
+                f,
+            )
         }
         Camera3D::Orthographic {
             left,
@@ -11675,7 +11932,10 @@ mod slab_tests {
                 copies,
                 offset,
             } => {
-                assert_eq!(new_capacity, 65_536, "must compact within hard max_vertices ceiling");
+                assert_eq!(
+                    new_capacity, 65_536,
+                    "must compact within hard max_vertices ceiling"
+                );
                 assert_eq!(offset, 32_768);
                 assert_eq!(
                     copies,
@@ -11855,4 +12115,3 @@ mod slab_tests {
         );
     }
 }
-
