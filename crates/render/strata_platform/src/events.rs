@@ -229,7 +229,10 @@ pub enum PlatformEvent {
     },
 
     // File Drag-and-Drop
-    FileDragOver { x: f32, y: f32 },
+    FileDragOver {
+        x: f32,
+        y: f32,
+    },
     FileDragLeave,
     FileDrop(Vec<PathBuf>),
 

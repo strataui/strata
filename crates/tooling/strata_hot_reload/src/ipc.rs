@@ -187,7 +187,13 @@ fn serve_connection<R: Read, W: Write>(
         let resp = match serde_json::from_str::<HmrRequest>(trimmed) {
             Ok(request) => {
                 let (resp_tx, resp_rx) = mpsc::channel();
-                if tx.send(PendingHmrCommand { request, responder: resp_tx }).is_ok() {
+                if tx
+                    .send(PendingHmrCommand {
+                        request,
+                        responder: resp_tx,
+                    })
+                    .is_ok()
+                {
                     on_notify();
                     resp_rx
                         .recv_timeout(Duration::from_secs(10))
@@ -196,7 +202,10 @@ fn serve_connection<R: Read, W: Write>(
                             epoch: 0,
                             swap_us: 0,
                             signals_restored: 0,
-                            error: Some("Timed out waiting for Strata UI thread to apply HMR patch".to_string()),
+                            error: Some(
+                                "Timed out waiting for Strata UI thread to apply HMR patch"
+                                    .to_string(),
+                            ),
                         })
                 } else {
                     HmrResponse::PatchAck {

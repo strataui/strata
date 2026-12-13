@@ -12,10 +12,7 @@ use proc_macro::{Delimiter, Group, TokenStream, TokenTree};
 enum ParamDefault {
     None,
     TraitDefault,
-    Expr {
-        text: String,
-        tokens: TokenStream,
-    },
+    Expr { text: String, tokens: TokenStream },
 }
 
 struct ParamInfo {
@@ -359,8 +356,8 @@ pub fn expand_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
             let args_fn = parsed_generics.trait_args_with_marker("((),)");
             let args_rc_fn = parsed_generics.trait_args_with_marker("(((),),)");
             let args_marker = parsed_generics.trait_args_with_marker("__Marker");
-            let impl_f_generics =
-                parsed_generics.impl_generics_with_extra_type(&format!("__F: {fn_bound} + 'static"));
+            let impl_f_generics = parsed_generics
+                .impl_generics_with_extra_type(&format!("__F: {fn_bound} + 'static"));
 
             callback_traits.push(format!(
                 r#"#[doc(hidden)]
@@ -774,10 +771,7 @@ fn parse_optional_fn_generics(cursor: &mut TokenCursor) -> (ParsedGenerics, Vec<
 
         // Const parameter: `const N: usize` or `const N: usize = 4`
         if matches!(&param_toks[0], TokenTree::Ident(id) if id.to_string() == "const") {
-            let ident = param_toks
-                .get(1)
-                .map(|t| t.to_string())
-                .unwrap_or_default();
+            let ident = param_toks.get(1).map(|t| t.to_string()).unwrap_or_default();
             parsed.consts.push(GenericParam {
                 raw,
                 impl_decl,
@@ -1025,10 +1019,7 @@ fn is_numeric_literal(expr: &str) -> bool {
         .or_else(|| trimmed.strip_prefix('+'))
         .unwrap_or(trimmed)
         .trim_start();
-    stripped
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
+    stripped.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
 fn extract_rc_dyn_fn_bound(ty: &str, is_option: bool) -> Option<String> {

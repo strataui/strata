@@ -74,13 +74,7 @@ impl ErrorBoundary {
         render: impl FnOnce() -> View,
         fallback: impl FnOnce(ErrorBoundaryInfo) -> View,
     ) -> View {
-        run_boundary(
-            None,
-            None,
-            render,
-            Some(fallback),
-            None::<fn(&str)>,
-        )
+        run_boundary(None, None, render, Some(fallback), None::<fn(&str)>)
     }
 }
 

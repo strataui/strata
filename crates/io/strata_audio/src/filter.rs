@@ -11,11 +11,17 @@ pub enum BiquadFilterType {
     Bandpass,
     Notch,
     /// Bell-shaped peaking EQ boost/cut in dB.
-    Peaking { gain_db: f32 },
+    Peaking {
+        gain_db: f32,
+    },
     /// Low-frequency shelving EQ boost/cut in dB.
-    LowShelf { gain_db: f32 },
+    LowShelf {
+        gain_db: f32,
+    },
     /// High-frequency shelving EQ boost/cut in dB.
-    HighShelf { gain_db: f32 },
+    HighShelf {
+        gain_db: f32,
+    },
 }
 
 /// Direct Form I digital biquad filter (zero heap allocations per sample).

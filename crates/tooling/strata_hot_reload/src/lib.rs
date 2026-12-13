@@ -48,10 +48,7 @@ macro_rules! export_hot_view {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn strata_hot_reload_hydrate(
-            ptr: *const u8,
-            len: usize,
-        ) -> i32 {
+        pub unsafe extern "C" fn strata_hot_reload_hydrate(ptr: *const u8, len: usize) -> i32 {
             if ptr.is_null() || len == 0 {
                 return 0;
             }
@@ -75,14 +72,11 @@ macro_rules! export_hot_view {
                 return -1;
             }
             let mut snap = $crate::HotReloadSnapshot::new(0);
-            for (idx, (key, type_name, bytes)) in
-                $crate::strata_dom_export::export_hmr_signals().into_iter().enumerate()
+            for (idx, (key, type_name, bytes)) in $crate::strata_dom_export::export_hmr_signals()
+                .into_iter()
+                .enumerate()
             {
-                snap.insert_signal(
-                    idx as u64 + 1,
-                    format!("hmr:{key}:{type_name}"),
-                    bytes,
-                );
+                snap.insert_signal(idx as u64 + 1, format!("hmr:{key}:{type_name}"), bytes);
             }
             let mut encoded = snap.encode().into_boxed_slice();
             let len = encoded.len();

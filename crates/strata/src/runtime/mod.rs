@@ -80,6 +80,15 @@ pub(crate) struct RuntimeScrollPaintSlot {
     pub(crate) slot: strata_render::compositor::ScrollPaintSlot,
 }
 
+/// Cached Top-Layer `<Portal>` paint slot annotated with its stable tree path so hover and
+/// paint-only transition updates inside modals/dropdowns splice ONLY that portal's commands
+/// without touching document chrome or underlying 3D viewports.
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePortalPaintSlot {
+    pub(crate) path: Vec<usize>,
+    pub(crate) slot: strata_render::compositor::PortalPaintSlot,
+}
+
 /// Coalesced 1:1 continuous/high-resolution scroll delta queued for the next VSync frame.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingDirectScroll {
@@ -128,10 +137,32 @@ pub struct AppRuntime {
     pub isolated_display_list_patches: u64,
     /// Number of scroll frames satisfied by splicing ONLY the scrolled container's display-list slot.
     pub scroll_display_list_patches: u64,
+    /// Number of display-list updates satisfied by splicing ONLY Top-Layer `<Portal>` slots without
+    /// recompiling the underlying document or 3D viewports.
+    pub portal_display_list_patches: u64,
     /// Cached isolated stacking context command slices recorded on the last full display-list compile.
     pub(crate) isolated_paint_slots: Vec<RuntimeIsolatedPaintSlot>,
     /// Cached scrollable container command slices recorded on the last full display-list compile.
     pub(crate) scroll_paint_slots: Vec<RuntimeScrollPaintSlot>,
+    /// Cached Top-Layer `<Portal>` command slices recorded on the last display-list compile.
+    pub(crate) portal_paint_slots: Vec<RuntimePortalPaintSlot>,
+    /// Localized screen-space dirty rectangles produced by an in-place portal or hover patch
+    /// so overlay uploaders and GTK `queue_draw_area` touch only the mutated regions.
+    pub(crate) pending_overlay_damage_rects: Option<Vec<strata_layout::Rect>>,
+    /// True when the most recent display-list mutation patched ONLY Top-Layer `<Portal>` slots
+    /// without altering the underlying document or 3D viewport commands.
+    pub(crate) last_repaint_portal_only: bool,
+    /// Cached callback-driven `<Canvas2D>` draw slots for lightweight in-place re-rasterization.
+    pub(crate) canvas_2d_paint_slots: Vec<strata_render::compositor::Canvas2DPaintSlot>,
+    /// True when callback-driven `Canvas2D` canvases need lightweight in-place repainting.
+    pub(crate) canvas_2d_dirty: bool,
+    /// Stable node identity hashes of currently mounted `<input autofocus />` / `<textarea autofocus />` elements.
+    pub(crate) mounted_autofocus_keys: std::collections::HashSet<u64>,
+    /// Re-entrancy guard while draining programmatic focus commands.
+    pub(crate) flushing_focus_commands: bool,
+    /// Set when an outside right-button `MouseDown` dismissed a transient portal backdrop so the
+    /// immediately paired `ContextMenu` event pierces that backdrop on the first right-click.
+    pub(crate) last_pointer_down_dismissed_transient_backdrop: std::cell::Cell<bool>,
     /// Optional pixel-exact scroll blit hint queued for the next software/Cairo overlay present.
     pub(crate) pending_scroll_blit: Option<strata_render::compositor::ScrollBlitHint>,
     /// Coalesced continuous/high-res scroll impulse waiting for the next VSync `AnimationTick`.
@@ -474,8 +505,17 @@ impl AppRuntime {
             isolated_boundary_layouts: 0,
             isolated_display_list_patches: 0,
             scroll_display_list_patches: 0,
+            portal_display_list_patches: 0,
             isolated_paint_slots: Vec::new(),
             scroll_paint_slots: Vec::new(),
+            portal_paint_slots: Vec::new(),
+            pending_overlay_damage_rects: None,
+            last_repaint_portal_only: false,
+            canvas_2d_paint_slots: Vec::new(),
+            canvas_2d_dirty: false,
+            mounted_autofocus_keys: std::collections::HashSet::new(),
+            flushing_focus_commands: false,
+            last_pointer_down_dismissed_transient_backdrop: std::cell::Cell::new(false),
             pending_scroll_blit: None,
             pending_direct_scroll: None,
             smooth_scroll_phase: SmoothScrollPhaseState::default(),
@@ -600,6 +640,8 @@ impl AppRuntime {
             .rebuild(&runtime.root_blueprint, &runtime.layout_root);
         runtime.update_accessibility_tree();
         runtime.compile_display_list();
+        runtime.apply_initial_mount_autofocus();
+        runtime.flush_pending_focus_commands();
         runtime
     }
 
@@ -755,6 +797,7 @@ impl AppRuntime {
             .rebuild(&self.root_blueprint, &self.layout_root);
         self.update_accessibility_tree();
         self.compile_display_list();
+        self.flush_pending_focus_commands();
         &self.display_list
     }
 
@@ -911,8 +954,8 @@ impl AppRuntime {
                 return false;
             };
 
-            let (sub_list, mut new_sub_slots) =
-                strata_render::compositor::Compositor::paint_isolated_slot(
+            let (sub_list, mut new_sub_slots, mut new_canvas2d_slots) =
+                strata_render::compositor::Compositor::paint_isolated_slot_with_canvases(
                     boundary_node,
                     &rslot.slot,
                     &[],
@@ -954,6 +997,17 @@ impl AppRuntime {
                     }
                 }
             }
+            self.canvas_2d_paint_slots
+                .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
+            for s in &mut self.canvas_2d_paint_slots {
+                if s.cmd_idx >= old_end {
+                    s.cmd_idx = (s.cmd_idx as isize + delta) as usize;
+                }
+            }
+            for s in &mut new_canvas2d_slots {
+                s.cmd_idx += old_start;
+            }
+            self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
             for s in &mut new_sub_slots {
                 s.start += old_start;
                 s.end += old_start;
@@ -961,6 +1015,12 @@ impl AppRuntime {
             let bound_sub_slots =
                 Self::bind_isolated_paint_slots(boundary_node, bp_path, new_sub_slots);
             self.isolated_paint_slots.extend(bound_sub_slots);
+            for s in &mut self.portal_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
             self.display_list_overlay_tail_start =
                 (self.display_list_overlay_tail_start as isize + delta) as usize;
         }
@@ -978,6 +1038,8 @@ impl AppRuntime {
         }
 
         self.pending_scroll_blit = None;
+        self.pending_overlay_damage_rects = None;
+        self.last_repaint_portal_only = false;
         self.frame_profile.compile += compile_start.elapsed();
         self.paint_dirty = false;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
@@ -994,7 +1056,9 @@ impl AppRuntime {
 
     /// Consumes and returns the pending pixel-exact Cairo scroll blit hint, if any.
     #[inline]
-    pub fn take_pending_scroll_blit(&mut self) -> Option<strata_render::compositor::ScrollBlitHint> {
+    pub fn take_pending_scroll_blit(
+        &mut self,
+    ) -> Option<strata_render::compositor::ScrollBlitHint> {
         self.pending_scroll_blit.take()
     }
 
@@ -1049,7 +1113,9 @@ impl AppRuntime {
         raw_slots
             .into_iter()
             .zip(resolved)
-            .filter_map(|(slot, path_opt)| path_opt.map(|path| RuntimeScrollPaintSlot { path, slot }))
+            .filter_map(|(slot, path_opt)| {
+                path_opt.map(|path| RuntimeScrollPaintSlot { path, slot })
+            })
             .collect()
     }
 
@@ -1091,7 +1157,9 @@ impl AppRuntime {
         let rslot = self.scroll_paint_slots[slot_pos].clone();
         // If this is a non-stacking-context slot whose thumb was hoisted into Layer 6,
         // require a valid thumb_cmd_idx so we never leave a stale scrollbar thumb behind.
-        if !rslot.slot.is_stacking_context && rslot.slot.skip_hoisted && updated_thumb_bounds.is_some()
+        if !rslot.slot.is_stacking_context
+            && rslot.slot.skip_hoisted
+            && updated_thumb_bounds.is_some()
         {
             let Some(tidx) = rslot.slot.thumb_cmd_idx else {
                 return false;
@@ -1125,8 +1193,8 @@ impl AppRuntime {
             Vec::new()
         };
 
-        let (sub_list, mut new_iso_slots, mut new_scroll_slots) =
-            strata_render::compositor::Compositor::paint_scroll_slot(
+        let (sub_list, mut new_iso_slots, mut new_scroll_slots, mut new_canvas2d_slots) =
+            strata_render::compositor::Compositor::paint_scroll_slot_with_canvases(
                 scroll_node,
                 &rslot.slot,
                 &local_scrollbars,
@@ -1186,6 +1254,19 @@ impl AppRuntime {
         let bound_iso = Self::bind_isolated_paint_slots(scroll_node, path, new_iso_slots);
         self.isolated_paint_slots.extend(bound_iso);
 
+        // Adjust canvas_2d_paint_slots.
+        self.canvas_2d_paint_slots
+            .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
+        for s in &mut self.canvas_2d_paint_slots {
+            if s.cmd_idx >= old_end {
+                s.cmd_idx = (s.cmd_idx as isize + delta) as usize;
+            }
+        }
+        for s in &mut new_canvas2d_slots {
+            s.cmd_idx += old_start;
+        }
+        self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
+
         // Adjust scroll_paint_slots.
         self.scroll_paint_slots
             .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
@@ -1217,6 +1298,13 @@ impl AppRuntime {
         }
         self.scroll_paint_slots.extend(bound_scroll);
 
+        for s in &mut self.portal_paint_slots {
+            if s.slot.start >= old_end {
+                s.slot.start = (s.slot.start as isize + delta) as usize;
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            }
+        }
+
         self.display_list_overlay_tail_start =
             (self.display_list_overlay_tail_start as isize + delta) as usize;
 
@@ -1232,11 +1320,375 @@ impl AppRuntime {
             self.render_hover_tooltip();
         }
 
+        self.pending_overlay_damage_rects = None;
+        self.last_repaint_portal_only = false;
         self.frame_profile.compile += compile_start.elapsed();
         self.paint_dirty = false;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
         self.scroll_display_list_patches += 1;
         true
+    }
+
+    /// Resolves raw compositor [`PortalPaintSlot`]s into tree-path-annotated runtime slots.
+    fn bind_portal_paint_slots(
+        root: &LayoutNode,
+        prefix: &[usize],
+        raw_slots: Vec<strata_render::compositor::PortalPaintSlot>,
+    ) -> Vec<RuntimePortalPaintSlot> {
+        if raw_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut by_eid: std::collections::HashMap<strata_primitives::EntityId, Vec<usize>> =
+            std::collections::HashMap::with_capacity(raw_slots.len());
+        for (idx, s) in raw_slots.iter().enumerate() {
+            if s.entity_id.is_valid() {
+                by_eid.entry(s.entity_id).or_default().push(idx);
+            }
+        }
+        if by_eid.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved: Vec<Option<Vec<usize>>> = vec![None; raw_slots.len()];
+        let mut path_buf = prefix.to_vec();
+        fn walk(
+            node: &LayoutNode,
+            path_buf: &mut Vec<usize>,
+            by_eid: &std::collections::HashMap<strata_primitives::EntityId, Vec<usize>>,
+            resolved: &mut [Option<Vec<usize>>],
+        ) {
+            if node.entity_id.is_valid() {
+                if let Some(indices) = by_eid.get(&node.entity_id) {
+                    for &slot_idx in indices {
+                        resolved[slot_idx] = Some(path_buf.clone());
+                    }
+                }
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path_buf.push(i);
+                walk(child, path_buf, by_eid, resolved);
+                path_buf.pop();
+            }
+        }
+        walk(root, &mut path_buf, &by_eid, &mut resolved);
+        raw_slots
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(slot, path_opt)| {
+                path_opt.map(|path| RuntimePortalPaintSlot { path, slot })
+            })
+            .collect()
+    }
+
+    /// Returns the path of the deepest Top-Layer `<Portal>` root containing `path`, if any.
+    pub(crate) fn owning_top_layer_portal_path(&self, path: &[usize]) -> Option<Vec<usize>> {
+        let mut cur = &self.layout_root;
+        let mut deepest_portal_len: Option<usize> = None;
+        for (depth, &idx) in path.iter().enumerate() {
+            cur = cur.children.get(idx)?;
+            if cur.is_top_layer {
+                deepest_portal_len = Some(depth + 1);
+            }
+        }
+        deepest_portal_len.map(|len| path[..len].to_vec())
+    }
+
+    /// Computes a conservative screen-space paint damage rectangle for `node`, returning `None`
+    /// if transforms or backdrop-filters may paint outside `node`'s local bounds.
+    pub(crate) fn compute_node_paint_damage_rect(node: &LayoutNode) -> Option<strata_layout::Rect> {
+        if !node.style.transform.is_empty()
+            || node
+                .style
+                .backdrop_filter
+                .as_ref()
+                .is_some_and(|bf| !bf.is_empty())
+            || (node.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_TRANSFORM) != 0
+        {
+            return None;
+        }
+        let mut rect = node.geometry.border_box;
+        if (node.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID) != 0
+            && node.subtree_bounds.width > 0.0
+            && node.subtree_bounds.height > 0.0
+        {
+            let x1 = rect.x.min(node.subtree_bounds.x);
+            let y1 = rect.y.min(node.subtree_bounds.y);
+            let x2 = (rect.x + rect.width).max(node.subtree_bounds.x + node.subtree_bounds.width);
+            let y2 = (rect.y + rect.height).max(node.subtree_bounds.y + node.subtree_bounds.height);
+            rect = strata_layout::Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0));
+        }
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let mut pad_l = 4.0f32;
+        let mut pad_t = 4.0f32;
+        let mut pad_r = 4.0f32;
+        let mut pad_b = 4.0f32;
+        for sh in &node.style.box_shadow {
+            if !sh.inset {
+                let blur_spread = sh.blur_radius * 2.5 + sh.spread_radius.max(0.0) + 2.0;
+                pad_l = pad_l.max((blur_spread - sh.offset_x).max(0.0));
+                pad_r = pad_r.max((blur_spread + sh.offset_x).max(0.0));
+                pad_t = pad_t.max((blur_spread - sh.offset_y).max(0.0));
+                pad_b = pad_b.max((blur_spread + sh.offset_y).max(0.0));
+            }
+        }
+        if node.style.outline_width > 0.0 {
+            let out_pad = node.style.outline_width + node.style.outline_offset.max(0.0) + 2.0;
+            pad_l = pad_l.max(out_pad);
+            pad_t = pad_t.max(out_pad);
+            pad_r = pad_r.max(out_pad);
+            pad_b = pad_b.max(out_pad);
+        }
+        if let Some(ref filter) = node.style.filter {
+            for op in &filter.operations {
+                match *op {
+                    strata_style::effects::FilterOp::Blur(r) => {
+                        let b = r * 3.0 + 4.0;
+                        pad_l = pad_l.max(b);
+                        pad_t = pad_t.max(b);
+                        pad_r = pad_r.max(b);
+                        pad_b = pad_b.max(b);
+                    }
+                    strata_style::effects::FilterOp::DropShadow {
+                        offset_x,
+                        offset_y,
+                        blur_radius,
+                        ..
+                    } => {
+                        let b = blur_radius * 3.0 + 4.0;
+                        pad_l = pad_l.max((b - offset_x).max(0.0));
+                        pad_r = pad_r.max((b + offset_x).max(0.0));
+                        pad_t = pad_t.max((b - offset_y).max(0.0));
+                        pad_b = pad_b.max((b + offset_y).max(0.0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(strata_layout::Rect::new(
+            rect.x - pad_l,
+            rect.y - pad_t,
+            rect.width + pad_l + pad_r,
+            rect.height + pad_t + pad_b,
+        ))
+    }
+
+    /// Splices freshly painted draw commands strictly for the specified Top-Layer `<Portal>` root
+    /// slots into `self.display_list` without touching document chrome or underlying 3D viewports.
+    pub(crate) fn patch_display_list_for_portals(
+        &mut self,
+        portal_paths: &[Vec<usize>],
+        damage_rects: Option<Vec<strata_layout::Rect>>,
+    ) -> bool {
+        if self.gpu_2d_paths_enabled
+            || self.portal_paint_slots.is_empty()
+            || portal_paths.is_empty()
+            || self.display_list_overlay_tail_start > self.display_list.commands.len()
+        {
+            return false;
+        }
+
+        let mut targets: Vec<(usize, &[usize])> = Vec::with_capacity(portal_paths.len());
+        for p_path in portal_paths {
+            let Some(node) = Self::get_layout_node(&self.layout_root, p_path) else {
+                return false;
+            };
+            if !node.is_top_layer || Self::subtree_has_scene_3d(node) {
+                return false;
+            }
+            let mut matched_start: Option<usize> = None;
+            let mut match_count = 0usize;
+            for rslot in &self.portal_paint_slots {
+                if rslot.path.as_slice() == p_path.as_slice() {
+                    match_count += 1;
+                    if rslot.slot.start <= rslot.slot.end
+                        && rslot.slot.end <= self.display_list_overlay_tail_start
+                    {
+                        matched_start = Some(rslot.slot.start);
+                    }
+                }
+            }
+            let Some(start) = matched_start else {
+                return false;
+            };
+            if match_count != 1 {
+                return false;
+            }
+            targets.push((start, p_path.as_slice()));
+        }
+
+        // Patch right-to-left (descending start index) so splicing never invalidates earlier slots.
+        targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+
+        let compile_start = std::time::Instant::now();
+        let scrollbar_overlays = self.build_scrollbar_overlays();
+        for (_orig_start, p_path) in targets {
+            let Some(slot_pos) = self
+                .portal_paint_slots
+                .iter()
+                .position(|s| s.path.as_slice() == p_path)
+            else {
+                return false;
+            };
+            let rslot = self.portal_paint_slots[slot_pos].clone();
+            let Some(portal_node) = Self::get_layout_node(&self.layout_root, p_path) else {
+                return false;
+            };
+
+            let (sub_list, mut new_canvas2d_slots) =
+                strata_render::compositor::Compositor::paint_portal_slot_with_canvases(
+                    portal_node,
+                    &rslot.slot,
+                    &scrollbar_overlays,
+                );
+
+            let old_start = rslot.slot.start;
+            let old_end = rslot.slot.end;
+            let old_len = old_end - old_start;
+            let new_len = sub_list.commands.len();
+            let delta = new_len as isize - old_len as isize;
+
+            self.display_list
+                .commands
+                .splice(old_start..old_end, sub_list.commands);
+
+            // Update this portal's end and shift any trailing portal slots.
+            self.portal_paint_slots[slot_pos].slot.end = (old_end as isize + delta) as usize;
+            for (idx, s) in self.portal_paint_slots.iter_mut().enumerate() {
+                if idx != slot_pos && s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
+            self.canvas_2d_paint_slots
+                .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
+            for s in &mut self.canvas_2d_paint_slots {
+                if s.cmd_idx >= old_end {
+                    s.cmd_idx = (s.cmd_idx as isize + delta) as usize;
+                }
+            }
+            for s in &mut new_canvas2d_slots {
+                s.cmd_idx += old_start;
+            }
+            self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
+            self.display_list_overlay_tail_start =
+                (self.display_list_overlay_tail_start as isize + delta) as usize;
+        }
+
+        // Refresh transient top-of-list caret / hover tooltip tail commands cleanly.
+        if self.active_focus.is_some()
+            || self.hover_tooltip_visible
+            || self.display_list.commands.len() > self.display_list_overlay_tail_start
+        {
+            self.display_list
+                .commands
+                .truncate(self.display_list_overlay_tail_start);
+            self.render_active_input_caret();
+            self.render_hover_tooltip();
+        }
+
+        self.pending_scroll_blit = None;
+        self.pending_overlay_damage_rects = damage_rects;
+        self.last_repaint_portal_only = true;
+        self.frame_profile.compile += compile_start.elapsed();
+        self.paint_dirty = false;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        self.portal_display_list_patches += 1;
+        true
+    }
+
+    /// Attempts to satisfy a paint-only restyle of `paths` by splicing ONLY the affected Top-Layer
+    /// `<Portal>` slots (or isolated stacking-context slots) in place rather than running a full
+    /// document display-list compile.
+    pub(crate) fn try_patch_display_list_for_restyled_paths(
+        &mut self,
+        paths: &[Vec<usize>],
+        damage_rects: Option<Vec<strata_layout::Rect>>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        // 1. Check if EVERY mutated path belongs to a Top-Layer `<Portal>`.
+        let mut portal_roots: Vec<Vec<usize>> = Vec::with_capacity(paths.len());
+        let mut all_in_portals = true;
+        for p in paths {
+            if let Some(p_root) = self.owning_top_layer_portal_path(p) {
+                if !portal_roots.contains(&p_root) {
+                    portal_roots.push(p_root);
+                }
+            } else {
+                all_in_portals = false;
+                break;
+            }
+        }
+        if all_in_portals
+            && !portal_roots.is_empty()
+            && self.patch_display_list_for_portals(&portal_roots, damage_rects.clone())
+        {
+            return true;
+        }
+
+        // 2. Otherwise check if EVERY mutated path sits inside a cached isolated stacking context
+        //    (e.g., `position: fixed` HUD panel) without touching the rest of the document.
+        if !self.isolated_paint_slots.is_empty() {
+            let mut iso_roots: Vec<Vec<usize>> = Vec::with_capacity(paths.len());
+            let mut all_isolated = true;
+            for p in paths {
+                let mut best: Option<&[usize]> = None;
+                for slot in &self.isolated_paint_slots {
+                    if p.starts_with(slot.path.as_slice())
+                        && best.is_none_or(|b| slot.path.len() > b.len())
+                    {
+                        best = Some(slot.path.as_slice());
+                    }
+                }
+                if let Some(b) = best {
+                    let owned = b.to_vec();
+                    if !iso_roots.contains(&owned) {
+                        iso_roots.push(owned);
+                    }
+                } else {
+                    all_isolated = false;
+                    break;
+                }
+            }
+            if all_isolated && !iso_roots.is_empty() {
+                let root_slices: Vec<&[usize]> = iso_roots.iter().map(|v| v.as_slice()).collect();
+                if self.patch_display_list_for_isolated_boundaries(&root_slices) {
+                    self.pending_overlay_damage_rects = damage_rects;
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Consumes localized screen-space dirty rectangles queued by the most recent in-place
+    /// portal or isolated hover patch, if any.
+    #[inline]
+    pub fn take_pending_overlay_damage_rects(&mut self) -> Option<Vec<strata_layout::Rect>> {
+        self.pending_overlay_damage_rects.take()
+    }
+
+    /// Peeks at localized screen-space dirty rectangles queued by the most recent in-place
+    /// portal or isolated hover patch without consuming them.
+    #[inline]
+    pub fn peek_pending_overlay_damage_rects(&self) -> Option<&[strata_layout::Rect]> {
+        self.pending_overlay_damage_rects.as_deref()
+    }
+
+    /// Returns `true` when the most recent display-list repaint patched ONLY Top-Layer `<Portal>`
+    /// slots without recompiling the underlying document or 3D viewports.
+    #[inline]
+    pub fn last_repaint_was_portal_only(&self) -> bool {
+        self.last_repaint_portal_only
+    }
+
+    /// Number of display-list updates satisfied by splicing ONLY Top-Layer `<Portal>` slots.
+    #[inline]
+    pub fn portal_display_list_patches(&self) -> u64 {
+        self.portal_display_list_patches
     }
 
     /// Recomputes layout and post-layout passes strictly for isolated boundary subtrees (such as
@@ -1334,10 +1786,11 @@ impl AppRuntime {
         if self.has_resize_listeners {
             self.dispatch_resize_observers();
         }
-        if !self
-            .spatial_index
-            .update_isolated_boundaries(&self.root_blueprint, &self.layout_root, &roots)
-        {
+        if !self.spatial_index.update_isolated_boundaries(
+            &self.root_blueprint,
+            &self.layout_root,
+            &roots,
+        ) {
             self.spatial_index
                 .rebuild(&self.root_blueprint, &self.layout_root);
         }
@@ -1724,12 +2177,12 @@ impl AppRuntime {
             return false;
         };
         h1.ptr_eq(h2)
-            && a.meshes.is_empty()
-            && b.meshes.is_empty()
-            && a.lights.is_empty()
-            && b.lights.is_empty()
+            && a.meshes.len() == b.meshes.len()
+            && a.lights.len() == b.lights.len()
             && a.retained_terrain().is_none()
             && b.retained_terrain().is_none()
+            && (a.meshes.is_empty() && a.lights.is_empty()
+                || a.cache_fingerprint() == b.cache_fingerprint())
     }
 
     fn attributes_visually_equal(a: &[strata_dom::Attribute], b: &[strata_dom::Attribute]) -> bool {
@@ -1861,7 +2314,8 @@ impl AppRuntime {
             }
             _ => false,
         });
-        let (class_vec, id_val, attr_vec) = Self::extract_element_selector_meta(classes, attributes);
+        let (class_vec, id_val, attr_vec) =
+            Self::extract_element_selector_meta(classes, attributes);
         Some(CascadeElementMeta {
             tag: Self::tag_as_str(tag),
             classes: class_vec,
@@ -1923,7 +2377,8 @@ impl AppRuntime {
             if let Some(last) = sib_path.last_mut() {
                 *last = j;
             }
-            if let Some(meta) = Self::materialize_cascade_meta(sib_bp, &sib_path, ctx, group_state) {
+            if let Some(meta) = Self::materialize_cascade_meta(sib_bp, &sib_path, ctx, group_state)
+            {
                 out.push(meta);
             }
         }
@@ -1984,30 +2439,27 @@ impl AppRuntime {
                 stats.reused_subtrees += 1;
                 Some(ReconcileOutcome::Unchanged)
             }
-            (
-                NodeBlueprint::Element { tag: t1, .. },
-                NodeBlueprint::Element { tag: t2, .. },
-            ) if t1 == t2 && Self::is_style_tag(t1) => {
+            (NodeBlueprint::Element { tag: t1, .. }, NodeBlueprint::Element { tag: t2, .. })
+                if t1 == t2 && Self::is_style_tag(t1) =>
+            {
                 if let Some(eid) = new_bp.entity_id() {
                     layout_node.entity_id = eid;
                 }
                 stats.reused_subtrees += 1;
                 Some(ReconcileOutcome::Unchanged)
             }
-            (
-                NodeBlueprint::Element { tag: t1, .. },
-                NodeBlueprint::Element { tag: t2, .. },
-            ) if t1 == t2
-                && matches!(
-                    t1,
-                    strata_dom::Tag::Svg
-                        | strata_dom::Tag::Path
-                        | strata_dom::Tag::Input
-                        | strata_dom::Tag::Textarea
-                        | strata_dom::Tag::Img
-                        | strata_dom::Tag::Canvas
-                        | strata_dom::Tag::Custom("Canvas3D")
-                ) =>
+            (NodeBlueprint::Element { tag: t1, .. }, NodeBlueprint::Element { tag: t2, .. })
+                if t1 == t2
+                    && matches!(
+                        t1,
+                        strata_dom::Tag::Svg
+                            | strata_dom::Tag::Path
+                            | strata_dom::Tag::Input
+                            | strata_dom::Tag::Textarea
+                            | strata_dom::Tag::Img
+                            | strata_dom::Tag::Canvas
+                            | strata_dom::Tag::Custom("Canvas3D")
+                    ) =>
             {
                 if !parent_inherited_changed
                     && !ancestor_selector_changed
@@ -2128,7 +2580,8 @@ impl AppRuntime {
                     group_state
                 };
                 let old_group_marker = Self::classes_have_group_marker(cls1);
-                let group_marker_changed = old_group_marker != Self::classes_have_group_marker(cls2);
+                let group_marker_changed =
+                    old_group_marker != Self::classes_have_group_marker(cls2);
                 let next_ancestor_selector_changed = ancestor_selector_changed
                     || group_marker_changed
                     || (self_props_changed && sheet_index.has_descendant_combinator_rules);
@@ -2159,7 +2612,8 @@ impl AppRuntime {
                     let interaction_shifted = child_count_changed
                         && (ctx.hovered_path.is_some_and(|h| h.starts_with(path_buf))
                             || ctx.focused_path.is_some_and(|f| f.starts_with(path_buf)));
-                    let positional_affected = sheet_index.has_sibling_combinator_or_positional_rules
+                    let positional_affected = sheet_index
+                        .has_sibling_combinator_or_positional_rules
                         && (preceding_sibling_mutated
                             || (child_count_changed && (i + 1 == common || is_last_child)));
                     let child_force_restyle = interaction_shifted || positional_affected;
@@ -2331,6 +2785,25 @@ impl AppRuntime {
         let mut next_blueprint = new_view.root.flatten_fragments();
         next_blueprint.ensure_entity_ids();
         let old_blueprint = std::mem::replace(&mut self.root_blueprint, next_blueprint);
+
+        // If the focused or hovered element carried a stable explicit `id` (or `key` on a
+        // `<Canvas3D>`), remap its positional tree path across ancestor wrapping/unwrapping so
+        // focus/hover state survives layout topology changes without losing the target.
+        if let Some(ref old_focus) = self.current_focus_path {
+            if let Some(remapped) =
+                Self::remap_path_by_stable_identity(&old_blueprint, &self.root_blueprint, old_focus)
+            {
+                self.current_focus_path = Some(remapped);
+            }
+        }
+        if let Some(ref old_hover) = self.current_hover_path {
+            if let Some(remapped) =
+                Self::remap_path_by_stable_identity(&old_blueprint, &self.root_blueprint, old_hover)
+            {
+                self.current_hover_path = Some(remapped);
+            }
+        }
+
         let sheets = Self::collect_stylesheets_from_blueprint(&self.root_blueprint);
         let sheets_unchanged = self.cached_stylesheets == sheets;
         if !sheets_unchanged {
@@ -2492,11 +2965,14 @@ impl AppRuntime {
                     ),
                 );
             }
-            if isolated_anim_synced && !self.had_active_animations && !self.has_active_animations() {
+            if isolated_anim_synced && !self.had_active_animations && !self.has_active_animations()
+            {
                 self.reconcile_pointer_capture_after_view_update();
                 self.refresh_hover_tooltip_after_view_update();
                 post_reconcile_updated = true;
                 if self.tick_isolated_boundaries(&isolated_boundaries) {
+                    self.apply_initial_mount_autofocus();
+                    self.flush_pending_focus_commands();
                     return;
                 }
             }
@@ -2535,7 +3011,92 @@ impl AppRuntime {
                 self.layout_root.invalidate_ancestors(bp_path);
             }
         }
+        // Defer pending focus command flushing until after `apply_initial_mount_autofocus`
+        // so explicit `request_focus_by_id(...)` always wins over `autofocus`.
+        let prev_flushing = self.flushing_focus_commands;
+        self.flushing_focus_commands = true;
         self.tick_frame();
+        self.flushing_focus_commands = prev_flushing;
+        self.apply_initial_mount_autofocus();
+        self.flush_pending_focus_commands();
+    }
+
+    fn remap_path_by_stable_identity(
+        old_root: &NodeBlueprint,
+        new_root: &NodeBlueprint,
+        old_path: &[usize],
+    ) -> Option<Vec<usize>> {
+        let old_node = Self::find_blueprint_at_path(old_root, old_path)?;
+        let NodeBlueprint::Element { attributes, .. } = old_node else {
+            return None;
+        };
+        let mut id_val: Option<&str> = None;
+        let mut key_val: Option<&str> = None;
+        let mut is_canvas3d = false;
+        for attr in attributes {
+            if let strata_dom::Attribute::Property { key, value } = attr {
+                if key == "id" && !value.is_empty() {
+                    id_val = Some(value.as_str());
+                } else if (key == "key" || key == "data-key") && !value.is_empty() {
+                    key_val = Some(value.as_str());
+                } else if key == "data-strata-canvas3d" && value == "true" {
+                    is_canvas3d = true;
+                }
+            }
+        }
+        fn find_by_attr(
+            bp: &NodeBlueprint,
+            attr_keys: &[&str],
+            target: &str,
+            require_canvas3d: bool,
+            cur: &mut Vec<usize>,
+            depth: usize,
+        ) -> Option<Vec<usize>> {
+            if depth >= 256 {
+                return None;
+            }
+            if let NodeBlueprint::Element {
+                attributes,
+                children,
+                ..
+            } = bp
+            {
+                let mut matched = false;
+                let mut has_c3d = !require_canvas3d;
+                for attr in attributes {
+                    if let strata_dom::Attribute::Property { key, value } = attr {
+                        if attr_keys.contains(&key.as_str()) && value == target {
+                            matched = true;
+                        } else if key == "data-strata-canvas3d" && value == "true" {
+                            has_c3d = true;
+                        }
+                    }
+                }
+                if matched && has_c3d {
+                    return Some(cur.clone());
+                }
+                for (i, child) in children.iter().enumerate() {
+                    cur.push(i);
+                    if let Some(found) =
+                        find_by_attr(child, attr_keys, target, require_canvas3d, cur, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                    cur.pop();
+                }
+            }
+            None
+        }
+        let mut buf = Vec::new();
+        if let Some(id) = id_val {
+            return find_by_attr(new_root, &["id"], id, false, &mut buf, 0);
+        }
+        if is_canvas3d {
+            if let Some(k) = key_val {
+                return find_by_attr(new_root, &["key", "data-key"], k, true, &mut buf, 0);
+            }
+        }
+        None
     }
 
     /// Evaluates registered fine-grained dynamic text closures and updates target layout nodes
@@ -2615,6 +3176,57 @@ impl AppRuntime {
     /// Marks only 3D viewports dirty without invalidating 2D layout or recompiling the display list.
     pub fn mark_viewport_3d_dirty(&mut self) {
         self.viewport_3d_dirty = true;
+    }
+
+    /// Marks callback-driven `Canvas2D` elements dirty for lightweight in-place repainting
+    /// without rebuilding the DOM tree or running flex layout.
+    pub fn mark_canvas2d_dirty(&mut self) {
+        self.canvas_2d_dirty = true;
+    }
+
+    /// Returns `true` when any callback-driven `Canvas2D` has been marked dirty via
+    /// [`Self::mark_canvas2d_dirty`], [`strata_dom::mark_canvas2d_dirty`], or `FrameOutcome`.
+    pub fn poll_canvas2d_dirty(&self) -> bool {
+        self.canvas_2d_dirty || strata_dom::has_canvas2d_dirty()
+    }
+
+    /// Re-invokes all recorded callback-driven `Canvas2D` paint closures and patches their
+    /// `DrawCommand::DrawCanvas2D` entries inside `self.display_list` in place without rebuilding
+    /// the DOM tree or recalculating layout.
+    ///
+    /// Returns the dirty bounding rectangles of every patched canvas so software and GPU tile
+    /// presenters can re-rasterize strictly the affected canvas regions.
+    pub fn repaint_canvas2d_in_place(&mut self) -> Vec<strata_layout::Rect> {
+        self.canvas_2d_dirty = false;
+        let _ = strata_dom::take_canvas2d_dirty();
+        let mut dirty_rects = Vec::with_capacity(self.canvas_2d_paint_slots.len());
+        let compile_start = std::time::Instant::now();
+        for slot in &self.canvas_2d_paint_slots {
+            if let Some(strata_render::compositor::DrawCommand::DrawCanvas2D { bounds, commands }) =
+                self.display_list.commands.get_mut(slot.cmd_idx)
+            {
+                let new_cmds = slot.callback.paint_with_css_vars(
+                    slot.bounds.width,
+                    slot.bounds.height,
+                    &slot.css_vars,
+                );
+                *bounds = slot.bounds;
+                *commands = new_cmds;
+                dirty_rects.push(slot.bounds);
+            }
+        }
+        if !dirty_rects.is_empty() {
+            if self.gpu_2d_paths_enabled {
+                self.gpu_path_pipeline
+                    .resize(self.viewport_width, self.viewport_height);
+                self.gpu_path_pipeline
+                    .compile_frame(&self.display_list, None);
+            }
+            self.pending_scroll_blit = None;
+            self.display_list_generation = self.display_list_generation.wrapping_add(1);
+            self.frame_profile.compile += compile_start.elapsed();
+        }
+        dirty_rects
     }
 
     /// Returns `true` when any retained 3D viewport has newer camera/geometry/overlay generations
@@ -2703,8 +3315,8 @@ impl AppRuntime {
             None
         };
         let scrollbar_overlays = self.build_scrollbar_overlays();
-        let (display_list, raw_slots, raw_scroll_slots) =
-            strata_render::compositor::Compositor::build_document_display_list_with_scrollbars_and_all_slots(
+        let (display_list, raw_slots, raw_scroll_slots, mut raw_canvas2d_slots) =
+            strata_render::compositor::Compositor::build_document_display_list_with_all_slots_and_canvases(
                 &self.layout_root,
                 viewport,
                 &scrollbar_overlays,
@@ -2714,12 +3326,21 @@ impl AppRuntime {
             Self::bind_isolated_paint_slots(&self.layout_root, &[], raw_slots);
         self.scroll_paint_slots =
             Self::bind_scroll_paint_slots(&self.layout_root, &[], raw_scroll_slots);
-        strata_render::compositor::Compositor::append_top_layer_portals_with_scrollbars(
-            &self.layout_root,
-            &mut self.display_list,
-            viewport,
-            &scrollbar_overlays,
-        );
+        let raw_portal_slots =
+            strata_render::compositor::Compositor::append_top_layer_portals_with_slots(
+                &self.layout_root,
+                &mut self.display_list,
+                viewport,
+                &scrollbar_overlays,
+                &mut raw_canvas2d_slots,
+            );
+        self.portal_paint_slots =
+            Self::bind_portal_paint_slots(&self.layout_root, &[], raw_portal_slots);
+        self.pending_overlay_damage_rects = None;
+        self.last_repaint_portal_only = false;
+        self.canvas_2d_paint_slots = raw_canvas2d_slots;
+        self.canvas_2d_dirty = false;
+        let _ = strata_dom::take_canvas2d_dirty();
         self.tracked_retained_3d.clear();
         for cmd in &self.display_list.commands {
             if let strata_render::compositor::DrawCommand::DrawViewport3D { scene, .. } = cmd {
@@ -2956,13 +3577,8 @@ impl AppRuntime {
                 };
                 let effective_pressure = if *hovering { 0.0 } else { *pressure };
                 let signals_before = strata_dom::reactive::has_dirty_signals();
-                let outcome = self.dispatch_bubbling_event_detailed_at(
-                    dom_ev_type,
-                    *x,
-                    *y,
-                    0,
-                    1,
-                    |ev| {
+                let outcome =
+                    self.dispatch_bubbling_event_detailed_at(dom_ev_type, *x, *y, 0, 1, |ev| {
                         ev.pointer_id = *pointer_id as i32;
                         ev.pointer_type = tool.as_w3c_str();
                         ev.pressure = effective_pressure;
@@ -2972,8 +3588,7 @@ impl AppRuntime {
                         ev.tangential_pressure = *tangential_pressure;
                         ev.buttons = *buttons;
                         ev.is_primary = true;
-                    },
-                );
+                    });
                 if matches!(phase, strata_platform::StylusPhase::Up) {
                     let mut up_ev = self.create_mouse_event(
                         strata_dom::EventType::PointerUp,
@@ -3172,6 +3787,9 @@ impl AppRuntime {
         };
 
         if self.poll_dom_mutations(None) {
+            needs_redraw = true;
+        }
+        if strata_dom::has_pending_focus_commands() && self.flush_pending_focus_commands() {
             needs_redraw = true;
         }
 
@@ -3466,8 +4084,12 @@ impl AppRuntime {
             let react_snap = strata_dom::reactive_telemetry_snapshot();
             let arena_est_bytes = dom_nodes
                 .saturating_mul(std::mem::size_of::<NodeBlueprint>())
-                .saturating_add(layout_nodes.saturating_mul(std::mem::size_of::<strata_layout::LayoutNode>()))
-                .saturating_add(display_cmds.saturating_mul(std::mem::size_of::<strata_render::DrawCommand>()));
+                .saturating_add(
+                    layout_nodes.saturating_mul(std::mem::size_of::<strata_layout::LayoutNode>()),
+                )
+                .saturating_add(
+                    display_cmds.saturating_mul(std::mem::size_of::<strata_render::DrawCommand>()),
+                );
             let arena_cap_bytes = (arena_est_bytes.max(64 * 1024)).next_power_of_two();
             dt.arena_inspector
                 .record_sample(strata_devtools::ArenaTelemetrySample::new(
@@ -3493,7 +4115,14 @@ impl AppRuntime {
                     .signals
                     .iter()
                     .take(8)
-                    .map(|s| (s.name.clone(), s.write_count, s.read_count, s.subscriber_count))
+                    .map(|s| {
+                        (
+                            s.name.clone(),
+                            s.write_count,
+                            s.read_count,
+                            s.subscriber_count,
+                        )
+                    })
                     .collect(),
                 dom_node_count: dom_nodes,
                 layout_node_count: layout_nodes,
@@ -3551,12 +4180,21 @@ impl AppRuntime {
         force_redraw: bool,
     ) -> Result<bool, PresentError> {
         let retained_3d_dirty = self.poll_retained_3d_dirty();
+        let canvas_2d_dirty = self.poll_canvas2d_dirty();
         let did_dirty_tick = self.paint_dirty || self.frame_count == 0 || force_redraw;
+        let mut canvas_2d_repainted = false;
         if did_dirty_tick {
             self.tick_frame();
         } else {
             self.compiles_skipped += 1;
-            if retained_3d_dirty {
+            if canvas_2d_dirty {
+                let dirty_rects = self.repaint_canvas2d_in_place();
+                for rect in dirty_rects {
+                    compositor.damage_tracker.add_damage(rect);
+                    canvas_2d_repainted = true;
+                }
+            }
+            if retained_3d_dirty || canvas_2d_repainted {
                 self.frame_count += 1;
             }
         }
@@ -3579,6 +4217,10 @@ impl AppRuntime {
 
         let outcome = if did_dirty_tick {
             "Dirty"
+        } else if canvas_2d_repainted && retained_3d_dirty {
+            "RepaintCanvases"
+        } else if canvas_2d_repainted {
+            "RepaintCanvas2D"
         } else if retained_3d_dirty {
             "RepaintCanvas3D"
         } else {

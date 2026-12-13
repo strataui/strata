@@ -701,8 +701,13 @@ fn test_live_devtools_hud_tabs_and_multithread_perfetto_export() {
         reconciled_updates: 29,
         full_rebuilds: 2,
     };
-    dt.arena_inspector
-        .record_sample(ArenaTelemetrySample::new(1, 16 * 1024, 64 * 1024, 24 * 1024, 5));
+    dt.arena_inspector.record_sample(ArenaTelemetrySample::new(
+        1,
+        16 * 1024,
+        64 * 1024,
+        24 * 1024,
+        5,
+    ));
     dt.time_travel.record_snapshot(
         50_000,
         "SignalWrite(camera_lat)",

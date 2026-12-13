@@ -14,11 +14,26 @@ use strata_audio::wav::{encode_wav_bytes, WavSampleFormat};
 
 #[test]
 fn test_codec_format_sniffing_and_wav_decoding() {
-    assert_eq!(detect_audio_format(b"fLaC\x00\x00", None), AudioCodecFormat::Flac);
-    assert_eq!(detect_audio_format(b"OggS\x00\x02", None), AudioCodecFormat::OggVorbis);
-    assert_eq!(detect_audio_format(b"ID3\x04\x00", None), AudioCodecFormat::Mp3);
-    assert_eq!(detect_audio_format(b"\x00\x00\x00\x18ftypM4A ", None), AudioCodecFormat::Mp4);
-    assert_eq!(detect_audio_format(b"unknown", Some(".mp3")), AudioCodecFormat::Mp3);
+    assert_eq!(
+        detect_audio_format(b"fLaC\x00\x00", None),
+        AudioCodecFormat::Flac
+    );
+    assert_eq!(
+        detect_audio_format(b"OggS\x00\x02", None),
+        AudioCodecFormat::OggVorbis
+    );
+    assert_eq!(
+        detect_audio_format(b"ID3\x04\x00", None),
+        AudioCodecFormat::Mp3
+    );
+    assert_eq!(
+        detect_audio_format(b"\x00\x00\x00\x18ftypM4A ", None),
+        AudioCodecFormat::Mp4
+    );
+    assert_eq!(
+        detect_audio_format(b"unknown", Some(".mp3")),
+        AudioCodecFormat::Mp3
+    );
 
     let buf = AudioBuffer {
         sample_rate: 24_000,
@@ -113,7 +128,8 @@ fn test_midi_parser_running_status_interleaved_realtime_and_sysex() {
     let raw_wire = [
         0x91, 64, 110, // NoteOn ch1 note 64 vel 110 (sets running status 0x91)
         67, 0, // Running status 0x91, vel 0 -> normalized NoteOff ch1 note 67 vel 0
-        0xF0, 0x43, 0xF8, 0x12, 0xF7, // SysEx [0x43, 0x12] interrupted mid-stream by TimingClock 0xF8!
+        0xF0, 0x43, 0xF8, 0x12,
+        0xF7, // SysEx [0x43, 0x12] interrupted mid-stream by TimingClock 0xF8!
     ];
     bus.send_raw(&raw_wire);
     let parsed = bus.receive_messages(&mut parser);

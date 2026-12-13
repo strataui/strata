@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use strata_dom::{Attribute, EventType, NodeBlueprint, Tag, View};
 
-use crate::error::{clear_last_error_internal, ffi_guard, ffi_guard_ptr, set_last_error, StrataStatus};
+use crate::error::{
+    clear_last_error_internal, ffi_guard, ffi_guard_ptr, set_last_error, StrataStatus,
+};
 use crate::signal::StrataSignalHandle;
 
 /// Opaque handle representing a mutable DOM [`NodeBlueprint`] under construction from C.
@@ -239,9 +241,10 @@ pub unsafe extern "C" fn strata_node_set_attr(
         };
         match &mut (*node).node {
             NodeBlueprint::Element { attributes, .. } => {
-                if let Some(existing) = attributes.iter_mut().find(|attr| {
-                    matches!(attr, Attribute::Property { key: ek, .. } if ek == &k)
-                }) {
+                if let Some(existing) = attributes
+                    .iter_mut()
+                    .find(|attr| matches!(attr, Attribute::Property { key: ek, .. } if ek == &k))
+                {
                     *existing = Attribute::Property { key: k, value: v };
                 } else {
                     attributes.push(Attribute::Property { key: k, value: v });
@@ -313,7 +316,9 @@ pub unsafe extern "C" fn strata_node_on_event(
             }
         };
         let Some((ev_type, ev_kind)) = parse_event_type(ev_str) else {
-            set_last_error(format!("strata_node_on_event: unrecognized event '{ev_str}'"));
+            set_last_error(format!(
+                "strata_node_on_event: unrecognized event '{ev_str}'"
+            ));
             return StrataStatus::InvalidArgument;
         };
 
@@ -330,7 +335,10 @@ pub unsafe extern "C" fn strata_node_on_event(
                     button: ev.button,
                     value: c_val.as_ptr(),
                 };
-                cb(&payload as *const StrataDomEvent, user_data_addr as *mut c_void);
+                cb(
+                    &payload as *const StrataDomEvent,
+                    user_data_addr as *mut c_void,
+                );
             }),
         };
 

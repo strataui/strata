@@ -273,12 +273,7 @@ impl Win32Window {
                 DispatchMessageW(&msg);
             }
         }
-        self.state
-            .lock()
-            .unwrap()
-            .event_queue
-            .drain(..)
-            .collect()
+        self.state.lock().unwrap().event_queue.drain(..).collect()
     }
 }
 
@@ -872,8 +867,7 @@ unsafe extern "system" fn win32_wnd_proc(
                             let len = drag_query(hdrop, idx, std::ptr::null_mut(), 0);
                             if len > 0 {
                                 let mut buf = vec![0u16; (len + 1) as usize];
-                                let written =
-                                    drag_query(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                                let written = drag_query(hdrop, idx, buf.as_mut_ptr(), len + 1);
                                 if written > 0 {
                                     let s = String::from_utf16_lossy(&buf[..written as usize]);
                                     paths.push(std::path::PathBuf::from(s));

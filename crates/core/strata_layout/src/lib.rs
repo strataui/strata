@@ -49,7 +49,8 @@ pub use text::{
 pub use tree::{
     clear_layout_overflow, last_layout_overflow, record_layout_overflow, set_on_layout_overflow,
     solve_anchored_position, AnchorPlacement, FillRule, ImageResource, LayoutDepthGuard,
-    LayoutNode, PortalAnchorSpec, StrokeLineCap, StrokeLineJoin, SvgItem, SvgTextData,
+    LayoutNode, PortalAnchorSpec, StrokeLineCap, StrokeLineJoin, SvgGradientStop,
+    SvgGradientUnits, SvgItem, SvgLinearGradient, SvgSpreadMethod, SvgTextData,
     ViewportSceneHandle, MAX_LAYOUT_DEPTH,
 };
 pub use typography::{

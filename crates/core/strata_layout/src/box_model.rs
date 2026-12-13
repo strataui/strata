@@ -1006,7 +1006,7 @@ pub fn solve_block_children_with_exclusions_guarded(
     guard: crate::tree::LayoutDepthGuard,
 ) -> f32 {
     let _prof = crate::prof::Scope::new(crate::prof::Slot::Block);
-    let padding = node.style.padding;
+    let padding = node.style.effective_padding_with_scrollbar_gutter();
     let border = node.style.border_width;
 
     if guard.is_exhausted() {
@@ -1451,17 +1451,22 @@ fn solve_block_content_visibility_hidden(
         .contain_intrinsic_height
         .and_then(|dim| resolve_dimension(dim, available_height))
         .unwrap_or(0.0);
-    let border_box_width =
-        match resolve_dimension_with_node(node.style.width, available_width, node).or(intrinsic_w) {
-            Some(w) => clamp_dimension_with_node(
-                w,
-                node.style.min_width,
-                node.style.max_width,
-                available_width,
-                node,
-            ),
-            None => (available_width - margin.left - margin.right).max(0.0),
-        };
+    let border_box_width = match resolve_dimension_with_node(
+        node.style.width,
+        available_width,
+        node,
+    )
+    .or(intrinsic_w)
+    {
+        Some(w) => clamp_dimension_with_node(
+            w,
+            node.style.min_width,
+            node.style.max_width,
+            available_width,
+            node,
+        ),
+        None => (available_width - margin.left - margin.right).max(0.0),
+    };
     let border_box_height = match resolve_dimension(node.style.height, available_height) {
         Some(h) => clamp_dimension(
             h,
@@ -1546,7 +1551,7 @@ fn finalize_block_geometry(node: &mut LayoutNode, border_box_width: f32, border_
     );
     node.geometry = LayoutGeometry::from_border_box(
         border_box,
-        node.style.padding,
+        node.style.effective_padding_with_scrollbar_gutter(),
         node.style.border_width,
         node.style.margin,
     );
@@ -1620,7 +1625,7 @@ pub fn solve_block_with_exclusions_guarded(
         return;
     }
 
-    let padding = node.style.padding;
+    let padding = node.style.effective_padding_with_scrollbar_gutter();
     let border = node.style.border_width;
     let margin = node.style.margin;
 
@@ -1667,18 +1672,17 @@ pub fn solve_block_with_exclusions_guarded(
         .transition_content_width()
         .map_or(base_text_avail_w, |tw| base_text_avail_w.max(tw));
 
-    let (text_w, text_h) = if (node.children.is_empty() && !node.inline_items.is_empty())
-        || node.text.is_some()
-    {
-        measure_block_leaf_inline_or_text(
-            node,
-            text_avail_w,
-            parent_exclusions.as_deref(),
-            bfc_offset_y,
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let (text_w, text_h) =
+        if (node.children.is_empty() && !node.inline_items.is_empty()) || node.text.is_some() {
+            measure_block_leaf_inline_or_text(
+                node,
+                text_avail_w,
+                parent_exclusions.as_deref(),
+                bfc_offset_y,
+            )
+        } else {
+            (0.0, 0.0)
+        };
 
     // 1. Resolve element width
     let resolved_width = match resolve_dimension_with_node(node.style.width, available_width, node)

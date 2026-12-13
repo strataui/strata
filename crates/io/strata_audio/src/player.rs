@@ -181,8 +181,7 @@ impl AudioPlayer {
         }
 
         let gain = if self.muted { 0.0 } else { self.volume };
-        let step =
-            (buf.sample_rate as f64 / output_sample_rate as f64) * self.playback_rate as f64;
+        let step = (buf.sample_rate as f64 / output_sample_rate as f64) * self.playback_rate as f64;
         let frames = output.len() / output_channels;
 
         for f in 0..frames {

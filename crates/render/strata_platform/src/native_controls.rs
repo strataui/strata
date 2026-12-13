@@ -49,7 +49,10 @@ enum NativeWindowHandle {
         saved_placement: Option<SavedWin32Placement>,
     },
     #[cfg(target_os = "macos")]
-    MacOs { nswindow: usize, nsview: usize },
+    MacOs {
+        nswindow: usize,
+        nsview: usize,
+    },
     Controller(Arc<dyn NativeWindowController>),
 }
 
@@ -932,7 +935,9 @@ unsafe fn win32_clipboard_set(text: &str) {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
     const CF_UNICODETEXT: u32 = 13;
 
     if OpenClipboard(0) == 0 {

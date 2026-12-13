@@ -59,7 +59,10 @@ pub fn system_bus_socket_path() -> Result<String, String> {
             }
         }
     }
-    for candidate in ["/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket"] {
+    for candidate in [
+        "/run/dbus/system_bus_socket",
+        "/var/run/dbus/system_bus_socket",
+    ] {
         if std::path::Path::new(candidate).exists() {
             return Ok(candidate.to_string());
         }

@@ -368,4 +368,3 @@ fn test_component_scoped_use_cursor_persistence_and_unmount_cleanup() {
     reset_component_hooks();
     assert_eq!(current_cursor(), CursorIcon::Default);
 }
-

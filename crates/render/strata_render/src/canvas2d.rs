@@ -33,6 +33,14 @@ pub struct CanvasTextMetrics {
     pub font_bounding_box_descent: f32,
 }
 
+impl CanvasTextMetrics {
+    /// Returns the measured `(width, height)` in CSS pixels.
+    #[inline]
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.height)
+    }
+}
+
 /// Polymorphic corner radii input for [`Canvas2DContext::round_rect`], accepting a uniform scalar
 /// `f32`, 1–4 element CSS/HTML5 arrays/slices (`[tl, tr, br, bl]`), or
 /// [`strata_style::types::BorderRadius`].
@@ -465,11 +473,7 @@ impl Canvas2DContext {
                 ),
                 None => (resolved[after_open..end].trim().to_string(), String::new()),
             };
-            let replacement = self
-                .css_vars
-                .get(&name)
-                .cloned()
-                .unwrap_or(fallback);
+            let replacement = self.css_vars.get(&name).cloned().unwrap_or(fallback);
             resolved.replace_range(start..=end, &replacement);
         }
         resolved.trim().to_string()
@@ -677,6 +681,25 @@ impl Canvas2DContext {
         )
     }
 
+    /// Convenience helper returning `(width, height)` in CSS pixels for `text` under the active
+    /// [`Self::set_font`] configuration.
+    pub fn measure_text_size(&self, text: &str) -> (f32, f32) {
+        self.measure_text(text).size()
+    }
+
+    /// Measures `text` at an explicit `font_size` (in CSS pixels) using the active font family,
+    /// weight, and italic style, returning `(width, height)`.
+    pub fn measure_text_at_size(&self, text: &str, font_size: f32) -> (f32, f32) {
+        measure_canvas_text_metrics(
+            text,
+            font_size,
+            &self.current_state.font_family,
+            self.current_state.font_weight,
+            self.current_state.font_italic,
+        )
+        .size()
+    }
+
     fn apply_alpha(&self, color: Color) -> Color {
         if (self.current_state.global_alpha - 1.0).abs() < 1e-4 {
             color
@@ -720,15 +743,7 @@ impl Canvas2DContext {
 
     /// Appends a cubic Bézier curve from the current point to `(x, y)` using control points
     /// `(cp1x, cp1y)` and `(cp2x, cp2y)`.
-    pub fn bezier_curve_to(
-        &mut self,
-        cp1x: f32,
-        cp1y: f32,
-        cp2x: f32,
-        cp2y: f32,
-        x: f32,
-        y: f32,
-    ) {
+    pub fn bezier_curve_to(&mut self, cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32) {
         let (tcp1x, tcp1y) = self.current_state.transform.transform_xy(cp1x, cp1y);
         let (tcp2x, tcp2y) = self.current_state.transform.transform_xy(cp2x, cp2y);
         let (tx, ty) = self.current_state.transform.transform_xy(x, y);
@@ -1079,9 +1094,26 @@ impl Canvas2DPaintCallback {
         ctx.finish()
     }
 
+    /// Invokes the registered paint closure with the resolved post-layout `(width, height)`
+    /// dimensions and explicit `(name, value)` CSS custom-property pairs.
+    pub fn paint_with_css_vars(
+        &self,
+        width: f32,
+        height: f32,
+        css_vars: &[(String, String)],
+    ) -> Vec<CanvasCommand> {
+        let mut ctx = Canvas2DContext::new(width.max(0.0), height.max(0.0));
+        if !css_vars.is_empty() {
+            ctx.set_css_vars(css_vars.iter().cloned());
+        }
+        self.invoke_with_ctx(&mut ctx, width, height);
+        ctx.finish()
+    }
+
     fn invoke_with_ctx(&self, ctx: &mut Canvas2DContext, width: f32, height: f32) {
         if std::thread::current().id() == self.origin_thread {
-            let cb_opt = CANVAS2D_PAINT_HOOKS.with(|hooks| hooks.borrow().get(&self.token).cloned());
+            let cb_opt =
+                CANVAS2D_PAINT_HOOKS.with(|hooks| hooks.borrow().get(&self.token).cloned());
             if let Some(cb) = cb_opt {
                 cb(ctx, width, height);
             }
@@ -1140,9 +1172,8 @@ pub fn flatten_canvas_verbs(
                 if cur_sub.is_empty() {
                     cur_sub.push(p0);
                 }
-                let approx_len = ((p1.0 - p0.0).hypot(p1.1 - p0.1)
-                    + (p2.0 - p1.0).hypot(p2.1 - p1.1))
-                .max(1.0);
+                let approx_len =
+                    ((p1.0 - p0.0).hypot(p1.1 - p0.1) + (p2.0 - p1.0).hypot(p2.1 - p1.1)).max(1.0);
                 let steps = ((approx_len / 4.0).ceil() as usize).clamp(12, 64);
                 for i in 1..=steps {
                     let t = i as f32 / steps as f32;
@@ -1315,12 +1346,13 @@ pub fn measure_canvas_text_metrics(
             style,
         )
     };
-    let (font_ascent, font_descent) = if let Some(metrics_fn) = strata_layout::text::get_font_metrics() {
-        let (asc, desc, _gap) = metrics_fn(family_atom, size, font_weight >= 600);
-        (asc.max(0.0), desc.max(0.0))
-    } else {
-        (size * 0.8, size * 0.2)
-    };
+    let (font_ascent, font_descent) =
+        if let Some(metrics_fn) = strata_layout::text::get_font_metrics() {
+            let (asc, desc, _gap) = metrics_fn(family_atom, size, mono);
+            (asc.max(0.0), desc.max(0.0))
+        } else {
+            (size * 0.8, size * 0.2)
+        };
     CanvasTextMetrics {
         width,
         height: height.max(font_ascent + font_descent),
@@ -2068,7 +2100,10 @@ pub fn rasterize_canvas_commands(
                 color,
                 line_width,
             } => {
-                let pts = [(p0.0 + origin_x, p0.1 + origin_y), (p1.0 + origin_x, p1.1 + origin_y)];
+                let pts = [
+                    (p0.0 + origin_x, p0.1 + origin_y),
+                    (p1.0 + origin_x, p1.1 + origin_y),
+                ];
                 rasterize_polyline(fb, &pts, *color, *line_width, &state);
             }
             CanvasCommand::DrawCircle {
@@ -2118,7 +2153,8 @@ pub fn rasterize_canvas_commands(
 
                 if let Some(sc) = stroke_color {
                     if !state.line_dash.is_empty() {
-                        let steps = ((r * std::f32::consts::TAU / 3.0).ceil() as usize).clamp(24, 128);
+                        let steps =
+                            ((r * std::f32::consts::TAU / 3.0).ceil() as usize).clamp(24, 128);
                         let pts: Vec<(f32, f32)> = (0..=steps)
                             .map(|i| {
                                 let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
@@ -2309,7 +2345,11 @@ mod tests {
         ctx.stroke();
         ctx.rasterize(&mut fb, 0.0, 0.0, None);
         assert!(fb.get_pixel(5, 20).r > 200, "dash on-segment must be drawn");
-        assert_eq!(fb.get_pixel(15, 20), Color::TRANSPARENT, "dash gap must stay empty");
+        assert_eq!(
+            fb.get_pixel(15, 20),
+            Color::TRANSPARENT,
+            "dash gap must stay empty"
+        );
 
         // Clip restricts fill_rect, and restore removes clip
         let mut fb_clip = FrameBuffer::new(100, 100);
@@ -2360,7 +2400,10 @@ mod tests {
                 }
             }
         }
-        assert!(lit_text > 5, "fill_text should rasterize visible glyph pixels");
+        assert!(
+            lit_text > 5,
+            "fill_text should rasterize visible glyph pixels"
+        );
     }
 
     #[test]

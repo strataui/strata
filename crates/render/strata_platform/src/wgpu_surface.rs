@@ -59,6 +59,40 @@ pub fn select_wgpu_present_mode(
     }
 }
 
+/// Selects the [`wgpu::CompositeAlphaMode`] for a swapchain surface.
+///
+/// Non-transparent windows always prefer [`wgpu::CompositeAlphaMode::Opaque`] when
+/// advertised by the adapter so the OS compositor does not alpha-blend the swapchain
+/// against background windows. Transparent windows prefer a compositing alpha mode
+/// (`PreMultiplied`, then `PostMultiplied`, then `Inherit`).
+pub fn select_wgpu_alpha_mode(
+    transparent: bool,
+    caps: &wgpu::SurfaceCapabilities,
+) -> wgpu::CompositeAlphaMode {
+    let has = |m: wgpu::CompositeAlphaMode| caps.alpha_modes.contains(&m);
+    if transparent {
+        if has(wgpu::CompositeAlphaMode::PreMultiplied) {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else if has(wgpu::CompositeAlphaMode::PostMultiplied) {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else if has(wgpu::CompositeAlphaMode::Inherit) {
+            wgpu::CompositeAlphaMode::Inherit
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        }
+    } else if has(wgpu::CompositeAlphaMode::Opaque) {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        caps.alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
+    }
+}
+
 struct CachedOverlayTexture {
     width: u32,
     height: u32,
@@ -170,7 +204,8 @@ impl WgpuWindowPresenter {
         })
     }
 
-    /// Creates a `WgpuWindowPresenter` bound directly to a native window/display handle pair.
+    /// Creates a `WgpuWindowPresenter` bound directly to a native window/display handle pair,
+    /// preferring [`wgpu::CompositeAlphaMode::Opaque`].
     ///
     /// # Safety
     /// `window_handle` and `display_handle` must remain valid for the lifetime of this presenter.
@@ -180,6 +215,32 @@ impl WgpuWindowPresenter {
         width: u32,
         height: u32,
         present_mode: PresentMode,
+    ) -> Result<Self, String> {
+        unsafe {
+            Self::from_raw_handles_with_transparency(
+                window_handle,
+                display_handle,
+                width,
+                height,
+                present_mode,
+                false,
+            )
+        }
+    }
+
+    /// Creates a `WgpuWindowPresenter` bound directly to a native window/display handle pair,
+    /// preferring [`wgpu::CompositeAlphaMode::Opaque`] when `transparent` is `false` and an
+    /// alpha-compositing mode when `transparent` is `true`.
+    ///
+    /// # Safety
+    /// `window_handle` and `display_handle` must remain valid for the lifetime of this presenter.
+    pub unsafe fn from_raw_handles_with_transparency(
+        window_handle: raw_window_handle::RawWindowHandle,
+        display_handle: raw_window_handle::RawDisplayHandle,
+        width: u32,
+        height: u32,
+        present_mode: PresentMode,
+        transparent: bool,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::default();
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -199,8 +260,8 @@ impl WgpuWindowPresenter {
         if surface_perf_logging_enabled() {
             let info = adapter.get_info();
             eprintln!(
-                "[perf] wgpu adapter: {} ({:?}/{:?}), caps present_modes={:?}",
-                info.name, info.backend, info.device_type, caps.present_modes
+                "[perf] wgpu adapter: {} ({:?}/{:?}), caps present_modes={:?}, alpha_modes={:?}",
+                info.name, info.backend, info.device_type, caps.present_modes, caps.alpha_modes
             );
         }
         let format = caps
@@ -215,10 +276,15 @@ impl WgpuWindowPresenter {
             })
             .unwrap_or_else(|| caps.formats[0]);
         let selected_mode = select_wgpu_present_mode(present_mode, &caps);
-        let alpha_mode = caps.alpha_modes[0];
+        let alpha_mode = select_wgpu_alpha_mode(transparent, &caps);
 
+        let usage = if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
         let cfg = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             width: width.max(1),
             height: height.max(1),
@@ -293,6 +359,11 @@ impl WgpuWindowPresenter {
 
     pub fn active_wgpu_present_mode(&self) -> Option<wgpu::PresentMode> {
         self.surface_config.as_ref().map(|c| c.present_mode)
+    }
+
+    /// Returns the active [`wgpu::CompositeAlphaMode`] configured on the swapchain surface.
+    pub fn active_wgpu_alpha_mode(&self) -> Option<wgpu::CompositeAlphaMode> {
+        self.surface_config.as_ref().map(|c| c.alpha_mode)
     }
 
     /// Returns `(hits, misses)` for the offscreen `Scene3D` color attachment cache.
@@ -372,6 +443,58 @@ impl WgpuWindowPresenter {
         }
     }
 
+    /// Pre-renders `viewports` into the offscreen `Scene3D` color attachment cache so a
+    /// subsequent swapchain present (for example immediately after mapping an X11 child window)
+    /// can blit the cached 3D target + 2D overlay atomically with sub-millisecond latency.
+    pub fn warm_viewports_3d_cache(&mut self, viewports: &[([f32; 4], &Scene3D)]) -> bool {
+        if viewports.is_empty() {
+            return false;
+        }
+        let Some((w, h, format)) = self
+            .surface_config
+            .as_ref()
+            .map(|c| (c.width.max(1), c.height.max(1), c.format))
+        else {
+            return false;
+        };
+        let key = compute_viewports_3d_cache_key(viewports, w, h, format);
+        let already_warm = self.scene3d_cache.as_ref().is_some_and(|c| {
+            c.width == w && c.height == h && c.format == format && c.cache_key == key
+        });
+        if already_warm {
+            return true;
+        }
+        self.ensure_scene3d_cache(w, h, format);
+        if let Some(ref mut cache) = self.scene3d_cache {
+            if viewports.len() == 1 {
+                let (vp, scene) = viewports[0];
+                self.renderer.render_scene_and_overlay_to_view(
+                    scene,
+                    &cache.view,
+                    w,
+                    h,
+                    Some(vp),
+                    false,
+                    None,
+                );
+            } else {
+                self.renderer.render_viewports_and_overlay_to_view(
+                    viewports,
+                    &cache.view,
+                    w,
+                    h,
+                    false,
+                    None,
+                );
+            }
+            cache.cache_key = key;
+            self.scene3d_cache_misses += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Renders `viewports` using the offscreen `Scene3D` color attachment cache into `target_view`
     /// and composites the optional 2D UI overlay on top. Returns `true` on a 3D cache hit.
     pub fn render_viewports_cached_to_view(
@@ -383,16 +506,46 @@ impl WgpuWindowPresenter {
         format: wgpu::TextureFormat,
         draw_overlay: bool,
     ) -> bool {
+        self.render_viewports_cached_to_view_with_hint(
+            viewports,
+            target_view,
+            width,
+            height,
+            format,
+            draw_overlay,
+            false,
+        )
+    }
+
+    /// Renders `viewports` using the offscreen `Scene3D` cache, optionally reusing (or populating)
+    /// the cached 3D target even for scenes with animated GPU extensions when only a 2D overlay
+    /// (such as a top-layer `<Portal>` hover) changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_viewports_cached_to_view_with_hint(
+        &mut self,
+        viewports: &[([f32; 4], &Scene3D)],
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        draw_overlay: bool,
+        overlay_only_reuse_3d: bool,
+    ) -> bool {
         let w = width.max(1);
         let h = height.max(1);
-        // Animated GPU extensions (water, spray, impostors) change every frame, so the offscreen
-        // cache can never hit: skip its write + blit entirely and draw straight to the target.
+        // Animated GPU extensions (water, spray, impostors) change every live 3D tick, so on
+        // regular ticks bypass the offscreen cache and draw straight to the swapchain. When only
+        // a top-layer 2D overlay (e.g., modal hover) changed, keep using the offscreen 3D cache so
+        // pointer motion over modal chrome never forces full 3D viewport re-renders.
         let animated_extensions = viewports.iter().any(|(_, scene)| {
             scene
                 .retained_handle()
                 .is_some_and(|h| h.gpu_extensions_animating())
         });
-        if animated_extensions {
+        if animated_extensions && !overlay_only_reuse_3d {
+            if let Some(ref mut cache) = self.scene3d_cache {
+                cache.cache_key = 0;
+            }
             let ov_bg = if draw_overlay {
                 self.ui_overlay.as_ref().map(|ov| &ov.bind_group)
             } else {
@@ -673,6 +826,18 @@ impl WgpuWindowPresenter {
         viewports: &[([f32; 4], &Scene3D)],
         draw_overlay: bool,
     ) -> Result<(std::time::Duration, std::time::Duration), String> {
+        self.present_viewports_to_surface_with_cache_hint_timed(viewports, draw_overlay, false)
+    }
+
+    /// Presents one or more 3D viewports into the swapchain frame, optionally hinting that
+    /// only the 2D overlay (e.g., top-layer `<Portal>` hover) changed so cached 3D content
+    /// should be reused without re-rendering the 3D scene.
+    pub fn present_viewports_to_surface_with_cache_hint_timed(
+        &mut self,
+        viewports: &[([f32; 4], &Scene3D)],
+        draw_overlay: bool,
+        overlay_only_reuse_3d: bool,
+    ) -> Result<(std::time::Duration, std::time::Duration), String> {
         if viewports.is_empty() {
             return Err("no 3D viewports to present".to_string());
         }
@@ -704,13 +869,14 @@ impl WgpuWindowPresenter {
         };
         let t_acq = std::time::Instant::now();
         let view = output.texture.create_view(&Default::default());
-        let _cache_hit = self.render_viewports_cached_to_view(
+        let _cache_hit = self.render_viewports_cached_to_view_with_hint(
             viewports,
             &view,
             cfg_w,
             cfg_h,
             cfg_fmt,
             draw_overlay,
+            overlay_only_reuse_3d,
         );
         let t_3d = std::time::Instant::now();
         let t_ov = t_3d;
@@ -763,6 +929,7 @@ impl WgpuWindowPresenter {
     fn render_hybrid_frame_to_view(
         &mut self,
         frame: &Hardware2DFrame,
+        target_texture: Option<&wgpu::Texture>,
         target_view: &wgpu::TextureView,
         target_w: u32,
         target_h: u32,
@@ -772,6 +939,72 @@ impl WgpuWindowPresenter {
         clear_color: [f32; 4],
         damage: Option<Rect>,
     ) {
+        // If this frame contains backdrop filters and the live target texture cannot be copied from
+        // directly (swapchain lacks COPY_SRC), render into a reusable COPY_SRC | TEXTURE_BINDING
+        // intermediate texture and blit back to `target_view` at the end.
+        if frame.has_backdrop_filters() && target_texture.is_none() {
+            let w = target_w.max(1);
+            let h = target_h.max(1);
+            let format = self.renderer_2d.color_format();
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded = (w * 4).div_ceil(align) * align;
+            let recreate = self
+                .display_offscreen
+                .as_ref()
+                .is_none_or(|o| o.width != w || o.height != h || o.format != format);
+            if recreate {
+                let dev = self.renderer_2d.device();
+                let color = dev.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("strata_hybrid_offscreen_color"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = color.create_view(&Default::default());
+                let rb = dev.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("strata_hybrid_offscreen_readback"),
+                    size: (padded * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                self.display_offscreen = Some(DisplayOffscreenTarget {
+                    width: w,
+                    height: h,
+                    format,
+                    color,
+                    view,
+                    readback: rb,
+                    padded_bytes_per_row: padded,
+                });
+            }
+            let off_tex = self.display_offscreen.as_ref().unwrap().color.clone();
+            let off_view = self.display_offscreen.as_ref().unwrap().view.clone();
+            self.render_hybrid_frame_to_view(
+                frame,
+                Some(&off_tex),
+                &off_view,
+                w,
+                h,
+                logical_w,
+                logical_h,
+                dpr,
+                clear_color,
+                damage,
+            );
+            self.renderer_2d.blit_texture_to_view(&off_view, target_view);
+            return;
+        }
+
         self.renderer_2d
             .prepare_frame(frame, logical_w, logical_h, dpr);
 
@@ -848,6 +1081,42 @@ impl WgpuWindowPresenter {
                     callback.invoke(&mut ctx);
                     idx += 1;
                 }
+                HardwareRenderItem::BackdropFilter {
+                    bounds,
+                    radius,
+                    filter,
+                    clip_rect,
+                } => {
+                    if !has_drawn {
+                        self.renderer_2d.render_batch_slice_to_view(
+                            frame,
+                            0..0,
+                            target_view,
+                            target_w,
+                            target_h,
+                            logical_w,
+                            logical_h,
+                            Some(clear_color),
+                            damage,
+                        );
+                        has_drawn = true;
+                    }
+                    if let Some(src_tex) = target_texture {
+                        self.renderer_2d.apply_backdrop_filter_to_target(
+                            src_tex,
+                            target_view,
+                            target_w,
+                            target_h,
+                            logical_w,
+                            logical_h,
+                            *bounds,
+                            *radius,
+                            filter,
+                            *clip_rect,
+                        );
+                    }
+                    idx += 1;
+                }
             }
         }
 
@@ -916,6 +1185,7 @@ impl WgpuWindowPresenter {
         };
         let target_w = cfg.width;
         let target_h = cfg.height;
+        let surface_supports_copy_src = cfg.usage.contains(wgpu::TextureUsages::COPY_SRC);
 
         let t_collect0 = std::time::Instant::now();
         let lw = logical_width.max(1.0);
@@ -937,8 +1207,14 @@ impl WgpuWindowPresenter {
             Err(e) => return Err(format!("acquire surface texture failed: {e}")),
         };
         let view = output.texture.create_view(&Default::default());
+        let src_tex = if surface_supports_copy_src {
+            Some(&output.texture)
+        } else {
+            None
+        };
         self.render_hybrid_frame_to_view(
             &frame,
+            src_tex,
             &view,
             target_w,
             target_h,
@@ -955,14 +1231,19 @@ impl WgpuWindowPresenter {
         Ok((frame.summary, raster_2d_dur, wgpu_submit_dur, present_dur))
     }
 
-    /// Presents the cached `ui_overlay` texture directly onto the swapchain surface.
-    pub fn present_overlay_to_surface(&mut self, clear_color: [f32; 4]) -> Result<(), String> {
+    /// Presents the cached `ui_overlay` texture directly onto the swapchain surface, returning
+    /// `(wgpu_submit_duration, swapchain_present_duration)`.
+    pub fn present_overlay_to_surface_timed(
+        &mut self,
+        clear_color: [f32; 4],
+    ) -> Result<(std::time::Duration, std::time::Duration), String> {
         let Some(ref surface) = self.surface else {
             return Err("no active wgpu swapchain surface".to_string());
         };
         let Some(ref cfg) = self.surface_config else {
             return Err("surface not configured".to_string());
         };
+        let t_sub0 = std::time::Instant::now();
         let output = match surface.get_current_texture() {
             Ok(frame_tex) => frame_tex,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -974,24 +1255,34 @@ impl WgpuWindowPresenter {
             Err(e) => return Err(format!("acquire surface texture failed: {e}")),
         };
         let view = output.texture.create_view(&Default::default());
-        let empty = Hardware2DFrame::default();
-        self.renderer_2d.render_batch_slice_to_view(
-            &empty,
-            0..0,
-            &view,
-            cfg.width,
-            cfg.height,
-            cfg.width.max(1) as f32,
-            cfg.height.max(1) as f32,
-            Some(clear_color),
-            None,
-        );
         if let Some(ref ov) = self.ui_overlay {
             self.renderer
-                .composite_overlay_to_view(&view, &ov.bind_group);
+                .composite_overlay_to_view_with_clear(&view, &ov.bind_group, clear_color);
+        } else {
+            let empty = Hardware2DFrame::default();
+            self.renderer_2d.render_batch_slice_to_view(
+                &empty,
+                0..0,
+                &view,
+                cfg.width,
+                cfg.height,
+                cfg.width.max(1) as f32,
+                cfg.height.max(1) as f32,
+                Some(clear_color),
+                None,
+            );
         }
+        let wgpu_submit_dur = t_sub0.elapsed();
+        let t_pres0 = std::time::Instant::now();
         output.present();
-        Ok(())
+        let present_dur = t_pres0.elapsed();
+        Ok((wgpu_submit_dur, present_dur))
+    }
+
+    /// Presents the cached `ui_overlay` texture directly onto the swapchain surface.
+    pub fn present_overlay_to_surface(&mut self, clear_color: [f32; 4]) -> Result<(), String> {
+        self.present_overlay_to_surface_timed(clear_color)
+            .map(|_| ())
     }
 
     /// Renders a `DisplayList` (pure 2D or hybrid 3D+2D) via [`UnifiedGpuCollector`],
@@ -1054,7 +1345,9 @@ impl WgpuWindowPresenter {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = color.create_view(&Default::default());
@@ -1075,9 +1368,11 @@ impl WgpuWindowPresenter {
             });
         }
 
+        let target_tex = self.display_offscreen.as_ref().unwrap().color.clone();
         let target_view = self.display_offscreen.as_ref().unwrap().view.clone();
         self.render_hybrid_frame_to_view(
             &frame,
+            Some(&target_tex),
             &target_view,
             w,
             h,
@@ -1291,7 +1586,8 @@ impl WgpuSwapchainPresenter {
         })
     }
 
-    /// Creates a hardware GPU swapchain presenter bound directly to a native window handle pair.
+    /// Creates a hardware GPU swapchain presenter bound directly to a native window handle pair,
+    /// preferring [`wgpu::CompositeAlphaMode::Opaque`].
     ///
     /// # Safety
     /// `window_handle` and `display_handle` must remain valid for the lifetime of this presenter.
@@ -1300,14 +1596,31 @@ impl WgpuSwapchainPresenter {
         display_handle: raw_window_handle::RawDisplayHandle,
         config: SurfaceConfig,
     ) -> Result<Self, String> {
+        unsafe {
+            Self::from_raw_handles_with_transparency(window_handle, display_handle, config, false)
+        }
+    }
+
+    /// Creates a hardware GPU swapchain presenter bound directly to a native window handle pair
+    /// with explicit surface transparency preference.
+    ///
+    /// # Safety
+    /// `window_handle` and `display_handle` must remain valid for the lifetime of this presenter.
+    pub unsafe fn from_raw_handles_with_transparency(
+        window_handle: raw_window_handle::RawWindowHandle,
+        display_handle: raw_window_handle::RawDisplayHandle,
+        config: SurfaceConfig,
+        transparent: bool,
+    ) -> Result<Self, String> {
         let (pw, ph) = config.physical_size();
         let presenter = unsafe {
-            WgpuWindowPresenter::from_raw_handles(
+            WgpuWindowPresenter::from_raw_handles_with_transparency(
                 window_handle,
                 display_handle,
                 pw.max(1),
                 ph.max(1),
                 config.present_mode,
+                transparent,
             )?
         };
         Ok(Self {
@@ -1576,5 +1889,60 @@ mod present_mode_tests {
     fn test_clear_thread_wgpu_renderer_is_idempotent() {
         clear_thread_wgpu_renderer();
         clear_thread_wgpu_renderer();
+    }
+
+    fn caps_with_alpha_modes(modes: Vec<wgpu::CompositeAlphaMode>) -> wgpu::SurfaceCapabilities {
+        wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: modes,
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    #[test]
+    fn test_opaque_surface_prefers_composite_alpha_opaque_even_when_not_first() {
+        // X11/Wayland drivers frequently advertise PreMultiplied or Inherit ahead of Opaque.
+        let caps = caps_with_alpha_modes(vec![
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            wgpu::CompositeAlphaMode::Inherit,
+            wgpu::CompositeAlphaMode::Opaque,
+        ]);
+        assert_eq!(
+            select_wgpu_alpha_mode(false, &caps),
+            wgpu::CompositeAlphaMode::Opaque,
+            "non-transparent surfaces must prefer CompositeAlphaMode::Opaque"
+        );
+        assert_eq!(
+            select_wgpu_alpha_mode(true, &caps),
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            "transparent surfaces must prefer an alpha-compositing mode"
+        );
+    }
+
+    #[test]
+    fn test_alpha_mode_fallbacks_when_preferred_mode_absent() {
+        let no_opaque = caps_with_alpha_modes(vec![
+            wgpu::CompositeAlphaMode::PostMultiplied,
+            wgpu::CompositeAlphaMode::Inherit,
+        ]);
+        assert_eq!(
+            select_wgpu_alpha_mode(false, &no_opaque),
+            wgpu::CompositeAlphaMode::PostMultiplied
+        );
+        assert_eq!(
+            select_wgpu_alpha_mode(true, &no_opaque),
+            wgpu::CompositeAlphaMode::PostMultiplied
+        );
+
+        let only_opaque = caps_with_alpha_modes(vec![wgpu::CompositeAlphaMode::Opaque]);
+        assert_eq!(
+            select_wgpu_alpha_mode(false, &only_opaque),
+            wgpu::CompositeAlphaMode::Opaque
+        );
+        assert_eq!(
+            select_wgpu_alpha_mode(true, &only_opaque),
+            wgpu::CompositeAlphaMode::Opaque
+        );
     }
 }

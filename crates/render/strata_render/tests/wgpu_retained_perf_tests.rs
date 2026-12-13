@@ -324,12 +324,12 @@ fn wgpu_skybox_cubemap_renders_faces_and_fades_in_25d() {
     };
     let (w, h) = (64u32, 64u32);
     let face_colors: [[u8; 4]; 6] = [
-        [240, 20, 20, 255],   // +X = red
-        [20, 240, 20, 255],   // -X = green
-        [20, 20, 240, 255],   // +Y = blue
-        [240, 240, 20, 255],  // -Y = yellow
-        [240, 20, 240, 255],  // +Z = magenta
-        [20, 240, 240, 255],  // -Z = cyan
+        [240, 20, 20, 255],  // +X = red
+        [20, 240, 20, 255],  // -X = green
+        [20, 20, 240, 255],  // +Y = blue
+        [240, 240, 20, 255], // -Y = yellow
+        [240, 20, 240, 255], // +Z = magenta
+        [20, 240, 240, 255], // -Z = cyan
     ];
     let faces_rgba8: [Arc<Vec<u8>>; 6] = std::array::from_fn(|i| {
         Arc::new(face_colors[i].repeat(16)) // 4x4 face
@@ -386,16 +386,30 @@ fn wgpu_skybox_cubemap_renders_faces_and_fades_in_25d() {
         let retained = RetainedScene3D::new(cam);
         retained.update_terrain(Arc::new(frame));
         let scene = Scene3D::new().with_retained_handle(retained);
-        let bgra = renderer.render_offscreen(&scene, w, h, true, true).expect("offscreen");
+        let bgra = renderer
+            .render_offscreen(&scene, w, h, true, true)
+            .expect("offscreen");
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         let b = bgra[center_idx];
         let g = bgra[center_idx + 1];
         let r = bgra[center_idx + 2];
         let exp = face_colors[idx];
         // Verify dominant channels match the uploaded cubemap face color.
-        assert_eq!(r > 150, exp[0] > 150, "face {idx} R mismatch: got RGB=({r},{g},{b}) exp={exp:?}");
-        assert_eq!(g > 150, exp[1] > 150, "face {idx} G mismatch: got RGB=({r},{g},{b}) exp={exp:?}");
-        assert_eq!(b > 150, exp[2] > 150, "face {idx} B mismatch: got RGB=({r},{g},{b}) exp={exp:?}");
+        assert_eq!(
+            r > 150,
+            exp[0] > 150,
+            "face {idx} R mismatch: got RGB=({r},{g},{b}) exp={exp:?}"
+        );
+        assert_eq!(
+            g > 150,
+            exp[1] > 150,
+            "face {idx} G mismatch: got RGB=({r},{g},{b}) exp={exp:?}"
+        );
+        assert_eq!(
+            b > 150,
+            exp[2] > 150,
+            "face {idx} B mismatch: got RGB=({r},{g},{b}) exp={exp:?}"
+        );
     }
 }
 
@@ -473,6 +487,7 @@ fn wgpu_lod_zoom_burst_renders_all_100_new_chunks_without_holes() {
                 night_texture_id: None,
                 night_texture_revision: 0,
                 night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                ..Default::default()
             });
         }
     }
@@ -1136,7 +1151,9 @@ fn wgpu_geo_textures_vertex_colors_back_to_front_alpha_vram_eviction_and_multi_v
     // 4. VRAM eviction: clearing geo objects and rendering >32 frames evicts unused geo_meshes & geo_textures.
     retained.update_geo_objects(Arc::default(), Arc::default());
     for _ in 0..36 {
-        let _ = renderer.render_offscreen(&scene, w, h, false, true).unwrap();
+        let _ = renderer
+            .render_offscreen(&scene, w, h, false, true)
+            .unwrap();
     }
     assert_eq!(
         renderer.cached_geo_mesh_count(),
@@ -1214,6 +1231,7 @@ fn wgpu_2d_unlit_imagery_preserves_exact_brightness_across_srgb_and_non_srgb_swa
                 night_texture_id: None,
                 night_texture_revision: 0,
                 night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -1316,6 +1334,7 @@ fn wgpu_3d_ocean_vertex_wave_displacement_and_close_ground_micro_detail() {
                 night_texture_id: None,
                 night_texture_revision: 0,
                 night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                ..Default::default()
             }],
             ocean: Some(Arc::new(RetainedOceanSurface {
                 enabled: true,
@@ -1383,19 +1402,25 @@ fn wgpu_3d_ocean_vertex_wave_displacement_and_close_ground_micro_detail() {
             night_texture_id: None,
             night_texture_revision: 0,
             night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            ..Default::default()
         }],
         ..Default::default()
     });
     let close_retained = RetainedScene3D::new(close_cam);
     close_retained.update_terrain(close_frame);
     let close_scene = Scene3D::new().with_retained_handle(close_retained);
-    let close_px = renderer.render_offscreen(&close_scene, w, h, true, true).unwrap();
+    let close_px = renderer
+        .render_offscreen(&close_scene, w, h, true, true)
+        .unwrap();
     let mut min_l = 255i32;
     let mut max_l = 0i32;
     for y in 24..72 {
         for x in 24..72 {
             let idx = (y * w + x) as usize * 4;
-            let l = (close_px[idx + 2] as i32 * 3 + close_px[idx + 1] as i32 * 6 + close_px[idx] as i32) / 10;
+            let l = (close_px[idx + 2] as i32 * 3
+                + close_px[idx + 1] as i32 * 6
+                + close_px[idx] as i32)
+                / 10;
             min_l = min_l.min(l);
             max_l = max_l.max(l);
         }
@@ -1415,50 +1440,55 @@ fn wgpu_mixed_close_ground_grid_topologies_render_all_tiles_cleanly() {
     };
     let (w, h) = (128u32, 128u32);
 
-    let make_grid_mesh = |key: TileKeyId, grid: u32, min_x: f32, max_x: f32, min_z: f32, max_z: f32| {
-        let n = grid as usize;
-        let mut verts = Vec::with_capacity(n * n + 4 * n);
-        for row in 0..n {
-            let v = row as f32 / (n - 1) as f32;
-            // Notice z decreases northward so triangles face +Y up under CCW winding.
-            let pz = max_z + (min_z - max_z) * v;
-            for col in 0..n {
-                let u = col as f32 / (n - 1) as f32;
-                let px = min_x + (max_x - min_x) * u;
-                verts.push(RteTileVertex::new([px, 0.0, pz], [0.0, 1.0, 0.0], [u, 1.0 - v]));
+    let make_grid_mesh =
+        |key: TileKeyId, grid: u32, min_x: f32, max_x: f32, min_z: f32, max_z: f32| {
+            let n = grid as usize;
+            let mut verts = Vec::with_capacity(n * n + 4 * n);
+            for row in 0..n {
+                let v = row as f32 / (n - 1) as f32;
+                // Notice z decreases northward so triangles face +Y up under CCW winding.
+                let pz = max_z + (min_z - max_z) * v;
+                for col in 0..n {
+                    let u = col as f32 / (n - 1) as f32;
+                    let px = min_x + (max_x - min_x) * u;
+                    verts.push(RteTileVertex::new(
+                        [px, 0.0, pz],
+                        [0.0, 1.0, 0.0],
+                        [u, 1.0 - v],
+                    ));
+                }
             }
-        }
-        // Append 4*n skirt vertices matching build_terrain_grid_indices(grid, true).
-        for col in 0..n {
-            let mut v = verts[col];
-            v.pos_u[1] -= 20.0;
-            verts.push(v);
-        }
-        for row in 0..n {
-            let mut v = verts[row * n + (n - 1)];
-            v.pos_u[1] -= 20.0;
-            verts.push(v);
-        }
-        for col in 0..n {
-            let mut v = verts[(n - 1) * n + col];
-            v.pos_u[1] -= 20.0;
-            verts.push(v);
-        }
-        for row in 0..n {
-            let mut v = verts[row * n];
-            v.pos_u[1] -= 20.0;
-            verts.push(v);
-        }
-        Arc::new(RetainedTileMesh {
-            key,
-            revision: 1,
-            center_ecef: [0.0, 0.0, 0.0],
-            grid_res: grid,
-            has_skirts: true,
-            vertices: Arc::new(verts),
-            bounding_radius: 150.0,
-        })
-    };
+            // Append 4*n skirt vertices matching build_terrain_grid_indices(grid, true).
+            for col in 0..n {
+                let mut v = verts[col];
+                v.pos_u[1] -= 20.0;
+                verts.push(v);
+            }
+            for row in 0..n {
+                let mut v = verts[row * n + (n - 1)];
+                v.pos_u[1] -= 20.0;
+                verts.push(v);
+            }
+            for col in 0..n {
+                let mut v = verts[(n - 1) * n + col];
+                v.pos_u[1] -= 20.0;
+                verts.push(v);
+            }
+            for row in 0..n {
+                let mut v = verts[row * n];
+                v.pos_u[1] -= 20.0;
+                verts.push(v);
+            }
+            Arc::new(RetainedTileMesh {
+                key,
+                revision: 1,
+                center_ecef: [0.0, 0.0, 0.0],
+                grid_res: grid,
+                has_skirts: true,
+                vertices: Arc::new(verts),
+                bounding_radius: 150.0,
+            })
+        };
 
     // Mix 17x17, 25x25, and 33x33 close-ground tiles in the exact same frame!
     let k_nw = TileKeyId::new(17, 10, 10, 0);
@@ -1486,6 +1516,7 @@ fn wgpu_mixed_close_ground_grid_topologies_render_all_tiles_cleanly() {
             night_texture_id: None,
             night_texture_revision: 0,
             night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            ..Default::default()
         })
         .collect();
 
@@ -1675,7 +1706,11 @@ fn wgpu_shadow_pass_caching_preserves_shadows_and_invalidates_on_sun_change() {
             let vx = -40.0 + (c as f32 / (grid - 1) as f32) * 80.0;
             let u = c as f32 / (grid - 1) as f32;
             let ridge_t = (1.0 - ((vx - 20.0).abs() / 10.0)).clamp(0.0, 1.0);
-            verts.push(RteTileVertex::new([vx, ridge_t * 34.0, vz], [0.0, 1.0, 0.0], [u, v]));
+            verts.push(RteTileVertex::new(
+                [vx, ridge_t * 34.0, vz],
+                [0.0, 1.0, 0.0],
+                [u, v],
+            ));
         }
     }
     let mesh = Arc::new(RetainedTileMesh {
@@ -1719,7 +1754,10 @@ fn wgpu_shadow_pass_caching_preserves_shadows_and_invalidates_on_sun_change() {
     // Frame 1 renders shadow map; Frame 2 hits shadow-pass cache and must match bit-for-bit.
     let px1 = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
     let px2 = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
-    assert_eq!(px1, px2, "cached shadow pass must match initial shadow pass bit-for-bit");
+    assert_eq!(
+        px1, px2,
+        "cached shadow pass must match initial shadow pass bit-for-bit"
+    );
 
     // Flipping sun direction must invalidate the shadow-pass cache and shift the cast shadow.
     cam.sun_dir = [-0.92, 0.39, 0.0];
@@ -1762,7 +1800,10 @@ fn wgpu_2d_transition_has_no_pale_blue_flash_and_pole_seam_is_clean() {
             verts.push(RteTileVertex::new(
                 [fx * 900.0, fy * 900.0, 0.0],
                 [0.0, 0.0, 1.0],
-                [col as f32 / (grid - 1) as f32, row as f32 / (grid - 1) as f32],
+                [
+                    col as f32 / (grid - 1) as f32,
+                    row as f32 / (grid - 1) as f32,
+                ],
             ));
         }
     }
@@ -1779,7 +1820,12 @@ fn wgpu_2d_transition_has_no_pale_blue_flash_and_pole_seam_is_clean() {
 
     // Regime A: Orbital 3D -> 2D must NEVER flash classic pale-blue sky at any intermediate morph!
     let orbital_cam = |morph: f32| {
-        let mut cam = camera_uniforms([0.0, -5_000_000.0, r_pole + 9_000_000.0], [0.0, 0.0, r_pole], w, h);
+        let mut cam = camera_uniforms(
+            [0.0, -5_000_000.0, r_pole + 9_000_000.0],
+            [0.0, 0.0, r_pole],
+            w,
+            h,
+        );
         let k = (1.0 - morph).clamp(0.0, 1.0);
         cam.background = Background3D::VerticalGradient {
             top: Color::rgba((18.0 * k) as u8, (64.0 * k) as u8, (140.0 * k) as u8, 255),
@@ -1888,18 +1934,20 @@ fn wgpu_2d_transition_has_no_pale_blue_flash_and_pole_seam_is_clean() {
 #[test]
 fn wgpu_preferred_limits_raises_storage_binding_within_adapter_caps() {
     let instance = wgpu::Instance::default();
-    let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
+    let Some(adapter) =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
-            force_fallback_adapter: true,
+            force_fallback_adapter: false,
         }))
-    }) else {
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+        })
+    else {
         eprintln!("[skip preferred_wgpu_limits test] no wgpu adapter available");
         return;
     };
@@ -2152,12 +2200,36 @@ fn declarative_scene3d_cache_fingerprint_tracks_all_material_fields() {
             .with_uv_transform(UvTransform::IDENTITY),
     ));
 
-    assert_ne!(fp_base, diff_color.cache_fingerprint(), "color must affect fingerprint");
-    assert_ne!(fp_base, diff_roughness.cache_fingerprint(), "roughness must affect fingerprint");
-    assert_ne!(fp_base, diff_metalness.cache_fingerprint(), "metalness must affect fingerprint");
-    assert_ne!(fp_base, diff_emissive.cache_fingerprint(), "emissive must affect fingerprint");
-    assert_ne!(phys_a.cache_fingerprint(), phys_b.cache_fingerprint(), "clearcoat must affect fingerprint");
-    assert_ne!(tex_a.cache_fingerprint(), tex_b.cache_fingerprint(), "textured tint must affect fingerprint");
+    assert_ne!(
+        fp_base,
+        diff_color.cache_fingerprint(),
+        "color must affect fingerprint"
+    );
+    assert_ne!(
+        fp_base,
+        diff_roughness.cache_fingerprint(),
+        "roughness must affect fingerprint"
+    );
+    assert_ne!(
+        fp_base,
+        diff_metalness.cache_fingerprint(),
+        "metalness must affect fingerprint"
+    );
+    assert_ne!(
+        fp_base,
+        diff_emissive.cache_fingerprint(),
+        "emissive must affect fingerprint"
+    );
+    assert_ne!(
+        phys_a.cache_fingerprint(),
+        phys_b.cache_fingerprint(),
+        "clearcoat must affect fingerprint"
+    );
+    assert_ne!(
+        tex_a.cache_fingerprint(),
+        tex_b.cache_fingerprint(),
+        "textured tint must affect fingerprint"
+    );
 }
 
 #[test]
@@ -2214,9 +2286,16 @@ fn declarative_scene3d_meshes_render_pbr_materials_and_euler_rotations_in_wgpu()
         emissive: None,
     };
     let horizontal = make_scene(mat_standard.clone(), [0.0, 0.0, 0.0]);
-    let vertical = make_scene(mat_standard.clone(), [0.0, 0.0, std::f32::consts::FRAC_PI_2]);
-    let px_h = renderer.render_offscreen(&horizontal, w, h, true, true).unwrap();
-    let px_v = renderer.render_offscreen(&vertical, w, h, true, true).unwrap();
+    let vertical = make_scene(
+        mat_standard.clone(),
+        [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+    );
+    let px_h = renderer
+        .render_offscreen(&horizontal, w, h, true, true)
+        .unwrap();
+    let px_v = renderer
+        .render_offscreen(&vertical, w, h, true, true)
+        .unwrap();
 
     let is_lit = |buf: &[u8], x: u32, y: u32| -> bool {
         let i = ((y * w + x) * 4) as usize;
@@ -2404,9 +2483,367 @@ fn wgpu_retained_geo_extended_pbr_maps_culling_wireframe_and_shadows() {
     assert_eq!(px_wire.len(), (w * h * 4) as usize);
 }
 
+#[test]
+fn gpu_tile_crossfade_blends_parent_and_child_textures_smoothly() {
+    let Ok(mut renderer) = strata_render::Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let key = TileKeyId::quadtree(6, 10, 12);
+    let verts = vec![
+        RteTileVertex::new([-20.0, -20.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+        RteTileVertex::new([20.0, -20.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+        RteTileVertex::new([-20.0, 20.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        RteTileVertex::new([20.0, 20.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+    ];
+    let mesh = Arc::new(RetainedTileMesh {
+        key,
+        revision: 1,
+        center_ecef: [0.0, 0.0, 0.0],
+        bounding_radius: 40.0,
+        grid_res: 2,
+        has_skirts: false,
+        vertices: Arc::new(verts),
+    });
+    let parent_tex = Arc::new(RetainedTileTexture {
+        id: 77001,
+        revision: 1,
+        width: 4,
+        height: 4,
+        rgba8: Arc::new([220u8, 20, 20, 255].repeat(16)), // pure red parent
+    });
+    let child_tex = Arc::new(RetainedTileTexture {
+        id: 77002,
+        revision: 1,
+        width: 4,
+        height: 4,
+        rgba8: Arc::new([20u8, 20, 220, 255].repeat(16)), // pure blue child
+    });
+    let cam = camera_uniforms([0.0, 0.0, 20.0], [0.0, 0.0, 0.0], w, h);
 
+    let render_alpha = |renderer: &mut strata_render::Wgpu3DRenderer, alpha: f32| -> [u8; 4] {
+        let frame = Arc::new(RetainedTerrainFrame {
+            camera: cam,
+            geometry_revision: 1,
+            meshes: vec![Arc::clone(&mesh)],
+            textures: vec![Arc::clone(&parent_tex), Arc::clone(&child_tex)],
+            instances: vec![RetainedTileInstance {
+                key,
+                mesh_revision: 1,
+                center_ecef: [0.0, 0.0, 0.0],
+                texture_id: Some(child_tex.id),
+                texture_revision: 1,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                tint: [1.0, 1.0, 1.0, 1.0],
+                unlit: true,
+                blend_texture_id: Some(parent_tex.id),
+                blend_texture_revision: 1,
+                blend_uv_rect: [0.0, 0.0, 0.5, 0.5],
+                blend_alpha: alpha,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let retained = RetainedScene3D::new(cam);
+        retained.update_terrain(frame);
+        let scene = Scene3D::new().with_retained_handle(retained);
+        let rgba = renderer.render_offscreen(&scene, w, h, true, true).unwrap();
+        let c = (((h / 2) * w + (w / 2)) * 4) as usize;
+        [rgba[c], rgba[c + 1], rgba[c + 2], rgba[c + 3]]
+    };
 
+    let px_0 = render_alpha(&mut renderer, 0.0);
+    let px_mid = render_alpha(&mut renderer, 0.5);
+    let px_1 = render_alpha(&mut renderer, 1.0);
 
+    assert!(
+        px_0[0] > 180 && px_0[2] < 45,
+        "alpha=0.0 must render 100% parent red texture, got {px_0:?}"
+    );
+    assert!(
+        px_mid[0] > 90 && px_mid[0] < 160 && px_mid[2] > 90 && px_mid[2] < 160,
+        "alpha=0.5 must smoothly blend parent red and child blue, got {px_mid:?}"
+    );
+    assert!(
+        px_1[2] > 180 && px_1[0] < 45,
+        "alpha=1.0 must render 100% child blue texture, got {px_1:?}"
+    );
+}
 
+#[test]
+fn retained_scene_render_to_rgba8_transparent_background_supersampling_and_non_mutation() {
+    use strata_render::scene3d::{RetainedGeoInstance, RetainedMeshAsset};
+    use strata_render::{OffscreenRenderOptions, OffscreenRgbaImage};
 
+    let mut cam = camera_uniforms([0.0, 0.0, 6.0], [0.0, 0.0, 0.0], 96, 96);
+    cam.background = Background3D::Solid(Color::rgba(30, 60, 180, 255));
+    cam.stars_visible = true;
+    cam.stars_intensity = 1.0;
+    cam.realistic_25d_sky = 0.8;
+    cam.sun_dir = [0.2, 0.3, 0.93];
+    cam.sun_color = [1.0, 1.0, 1.0];
+    cam.ambient_color = [0.45, 0.45, 0.45];
 
+    // Build a bright red quad rotated ~35 deg so diagonal edges produce anti-aliased silhouettes.
+    let c = 0.819f32; // cos(35 deg)
+    let s = 0.574f32; // sin(35 deg)
+    let rot = |x: f32, y: f32| [x * c - y * s, x * s + y * c, 0.0];
+    let p0 = rot(-1.2, -1.2);
+    let p1 = rot(1.2, -1.2);
+    let p2 = rot(1.2, 1.2);
+    let p3 = rot(-1.2, 1.2);
+    let quad_asset = Arc::new(RetainedMeshAsset {
+        id: 88001,
+        revision: 1,
+        vertices: Arc::new(vec![
+            RteTileVertex::new(p0, [0.0, 0.0, 1.0], [0.0, 0.0]),
+            RteTileVertex::new(p1, [0.0, 0.0, 1.0], [1.0, 0.0]),
+            RteTileVertex::new(p2, [0.0, 0.0, 1.0], [1.0, 1.0]),
+            RteTileVertex::new(p3, [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ]),
+        indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+    let inst = RetainedGeoInstance {
+        mesh_id: 88001,
+        anchor_ecef: [0.0, 0.0, 0.0],
+        model_cols: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        base_color: [0.95, 0.12, 0.08, 1.0],
+        emissive_rgb: [0.65, 0.05, 0.02],
+        double_sided: true,
+        ..Default::default()
+    };
+
+    let retained = RetainedScene3D::new(cam);
+    retained.update_geo_objects(Arc::new(vec![quad_asset]), Arc::new(vec![inst]));
+
+    // 1. Capture with 2x2 supersampling + transparent background directly on RetainedScene3D.
+    let opts_transparent = OffscreenRenderOptions::new(96, 96)
+        .with_supersample(2)
+        .with_msaa_samples(4)
+        .with_transparent_background(true);
+    let img = match retained.render_to_rgba8(&opts_transparent) {
+        Ok(img) => img,
+        Err(_) => return, // headless environment without any GPU adapter
+    };
+    assert_eq!(img.width, 96);
+    assert_eq!(img.height, 96);
+    assert_eq!(img.effective_supersample, 2);
+    assert_eq!(img.rgba8.len(), 96 * 96 * 4);
+
+    // Corners must be exact transparent [0, 0, 0, 0] (sky, stars, 2.5D atmosphere suppressed).
+    let corner = [img.rgba8[0], img.rgba8[1], img.rgba8[2], img.rgba8[3]];
+    assert_eq!(
+        corner,
+        [0, 0, 0, 0],
+        "transparent_background capture must clear untouched corners to [0,0,0,0]"
+    );
+
+    // Center must be opaque bright red.
+    let mid = ((48 * 96 + 48) * 4) as usize;
+    let center = [
+        img.rgba8[mid],
+        img.rgba8[mid + 1],
+        img.rgba8[mid + 2],
+        img.rgba8[mid + 3],
+    ];
+    assert!(
+        center[0] > 180 && center[2] < 80 && center[3] == 255,
+        "center CAD surface must be opaque crimson, got {center:?}"
+    );
+
+    // Anti-aliased diagonal silhouette edge pixels must have partial alpha AND straight-alpha
+    // unpremultiplied red color (zero dark fringe halo).
+    let edge_pixels: Vec<[u8; 4]> = (0..img.rgba8.len())
+        .step_by(4)
+        .filter(|&i| img.rgba8[i + 3] > 20 && img.rgba8[i + 3] < 235)
+        .map(|i| {
+            [
+                img.rgba8[i],
+                img.rgba8[i + 1],
+                img.rgba8[i + 2],
+                img.rgba8[i + 3],
+            ]
+        })
+        .collect();
+    assert!(
+        !edge_pixels.is_empty(),
+        "2x2 supersampled rotated silhouette must produce anti-aliased edge pixels"
+    );
+    let halo_free = edge_pixels
+        .iter()
+        .all(|px| px[0] > 140 && px[0] > px[2] + 80);
+    assert!(
+        halo_free,
+        "transparent supersample resolve must output halo-free straight RGBA (sample edges: {:?})",
+        &edge_pixels[..edge_pixels.len().min(6)]
+    );
+
+    // Live RetainedScene3D camera must remain 100% untouched.
+    let live_cam = retained.camera();
+    assert_eq!(live_cam.background, cam.background);
+    assert!(live_cam.stars_visible);
+    assert!((live_cam.realistic_25d_sky - 0.8).abs() < 1e-6);
+
+    // 2. Opaque capture (transparent_background = false) preserves the active opaque skybox pass,
+    // and one-shot camera_override + background_override renders solid blue without mutating live camera.
+    let opts_opaque = OffscreenRenderOptions::new(96, 96)
+        .with_supersample(1)
+        .with_transparent_background(false);
+    let img_opaque = retained.render_to_rgba8(&opts_opaque).unwrap();
+    assert_eq!(
+        img_opaque.rgba8[3], 255,
+        "opaque backdrop corner must have alpha 255"
+    );
+
+    let mut clean_cam = cam;
+    clean_cam.stars_visible = false;
+    clean_cam.realistic_25d_sky = 0.0;
+    let opts_solid_blue = OffscreenRenderOptions::new(96, 96)
+        .with_supersample(1)
+        .with_camera(clean_cam)
+        .with_background(Background3D::Solid(Color::rgba(30, 60, 180, 255)));
+    let img_blue = retained.render_to_rgba8(&opts_solid_blue).unwrap();
+    assert!(
+        img_blue.rgba8[2] > 160 && img_blue.rgba8[0] < 50 && img_blue.rgba8[3] == 255,
+        "background_override solid blue must fill corners with opaque blue, got {:?}",
+        &img_blue.rgba8[..4]
+    );
+    assert!(
+        retained.camera().stars_visible,
+        "camera_override must never mutate the live RetainedScene3D"
+    );
+
+    // 3. Pluggable OffscreenRasterizerHook intercepts render_to_rgba8 cleanly.
+    let hook_called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook_called_cb = Arc::clone(&hook_called);
+    assert!(!retained.has_offscreen_rasterizer_hook());
+    retained.set_offscreen_rasterizer_hook(Some(Arc::new(move |_scene, opts| {
+        hook_called_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(OffscreenRgbaImage {
+            width: opts.width,
+            height: opts.height,
+            effective_supersample: opts.supersample,
+            effective_msaa_samples: 1,
+            rgba8: [12, 34, 56, 78].repeat((opts.width * opts.height) as usize),
+        })
+    })));
+    assert!(retained.has_offscreen_rasterizer_hook());
+    let hooked = retained
+        .render_to_rgba8(&OffscreenRenderOptions::new(8, 8).with_supersample(2))
+        .unwrap();
+    assert_eq!(hook_called.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(&hooked.rgba8[..4], &[12, 34, 56, 78]);
+    retained.set_offscreen_rasterizer_hook(None);
+    assert!(!retained.has_offscreen_rasterizer_hook());
+
+    RetainedScene3D::release_shared_offscreen_renderer();
+}
+
+#[test]
+fn retained_scene_render_to_texture_bgra_swizzle_and_fallback_scene_snapshot() {
+    use strata_render::scene3d::{
+        Camera3D, Geometry3D, Material3D, Mesh3D, RetainedGeoInstance, RetainedMeshAsset,
+    };
+    use strata_render::OffscreenRenderOptions;
+
+    let Ok(mut renderer) =
+        strata_render::Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm)
+    else {
+        return;
+    };
+    renderer.set_sample_count(1);
+    assert_eq!(renderer.sample_count(), 1);
+
+    // 1. BGRA8 swapchain renderer -> RenderToTexture at 4x supersample + BGRA->RGBA readback.
+    let mut cam = camera_uniforms([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], 64, 64);
+    cam.background = Background3D::Solid(Color::rgba(10, 200, 10, 255));
+    let asset = Arc::new(RetainedMeshAsset {
+        id: 88002,
+        revision: 1,
+        vertices: Arc::new(vec![
+            RteTileVertex::new([-1.5, -1.5, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            RteTileVertex::new([1.5, -1.5, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            RteTileVertex::new([1.5, 1.5, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            RteTileVertex::new([-1.5, 1.5, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ]),
+        indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+    let inst = RetainedGeoInstance {
+        mesh_id: 88002,
+        anchor_ecef: [0.0, 0.0, 0.0],
+        model_cols: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        base_color: [0.95, 0.1, 0.05, 1.0],
+        emissive_rgb: [0.85, 0.0, 0.0],
+        double_sided: true,
+        ..Default::default()
+    };
+    let retained = RetainedScene3D::new(cam);
+    retained.update_geo_objects(Arc::new(vec![asset]), Arc::new(vec![inst]));
+
+    let opts = OffscreenRenderOptions::new(64, 64)
+        .with_supersample(4)
+        .with_msaa_samples(4)
+        .with_transparent_background(true);
+    let gpu_tex = retained
+        .render_to_texture_with_renderer(&mut renderer, &opts)
+        .unwrap();
+    assert_eq!(gpu_tex.width, 64);
+    assert_eq!(gpu_tex.height, 64);
+    assert_eq!(gpu_tex.format, wgpu::TextureFormat::Bgra8Unorm);
+    assert_eq!(gpu_tex.effective_supersample, 4);
+    // Renderer's pre-existing sample_count must be restored cleanly after offscreen capture.
+    assert_eq!(renderer.sample_count(), 1);
+
+    let img = renderer.readback_texture_rgba8(&gpu_tex).unwrap();
+    assert_eq!(&img.rgba8[..4], &[0, 0, 0, 0]);
+    let c = ((32 * 64 + 32) * 4) as usize;
+    assert!(
+        img.rgba8[c] > 180 && img.rgba8[c + 2] < 60 && img.rgba8[c + 3] == 255,
+        "BGRA8 readback must swizzle to strict RGBA8 (bright red center), got {:?}",
+        &img.rgba8[c..c + 4]
+    );
+
+    // 2. RetainedScene3D backed by declarative fallback_scene (CAD Scene3D meshes) also works.
+    let mut fb = Scene3D::new().with_background(Background3D::Solid(Color::rgba(15, 25, 45, 255)));
+    fb.camera = Camera3D::Perspective {
+        fov_horizontal_deg: 45.0,
+        near: 0.1,
+        far: 100.0,
+        position: [0.0, 0.0, 4.0],
+        target: [0.0, 0.0, 0.0],
+    };
+    fb.meshes.push(Mesh3D::new(
+        Geometry3D::Box {
+            width: 1.5,
+            height: 1.5,
+            depth: 1.5,
+        },
+        Material3D::Standard {
+            color: Color::rgba(40, 220, 90, 255),
+            roughness: 0.6,
+            metalness: 0.0,
+            emissive: Some(Color::rgba(20, 140, 40, 255)),
+        },
+    ));
+    let retained_fb = RetainedScene3D::new(RetainedCameraUniforms::default());
+    retained_fb.set_fallback_scene(Arc::new(fb));
+
+    let fb_img = retained_fb
+        .render_to_rgba8_with_renderer(
+            &mut renderer,
+            &OffscreenRenderOptions::new(64, 64)
+                .with_supersample(2)
+                .with_transparent_background(true),
+        )
+        .unwrap();
+    assert_eq!(&fb_img.rgba8[..4], &[0, 0, 0, 0]);
+    assert!(
+        fb_img.rgba8[c + 1] > 140 && fb_img.rgba8[c + 3] == 255,
+        "fallback_scene CAD box must render opaque green with transparent corners, got {:?}",
+        &fb_img.rgba8[c..c + 4]
+    );
+}

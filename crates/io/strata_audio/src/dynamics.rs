@@ -82,8 +82,8 @@ impl AgcProcessor {
             let level_db = linear_to_db(rms);
 
             if allow_adapt && level_db > self.speech_gate_dbfs {
-                let desired_gain = (self.target_dbfs - level_db)
-                    .clamp(self.min_gain_db, self.max_gain_db);
+                let desired_gain =
+                    (self.target_dbfs - level_db).clamp(self.min_gain_db, self.max_gain_db);
                 let g_coeff = if desired_gain < self.current_gain_db {
                     self.attack_coeff
                 } else {
@@ -367,7 +367,11 @@ impl ParametricEq {
         eq.add_band(BiquadFilterType::Peaking { gain_db: -2.0 }, 250.0, 1.2);
         eq.add_band(BiquadFilterType::Peaking { gain_db: 2.5 }, 3200.0, 1.1);
         if sample_rate >= 24_000 {
-            eq.add_band(BiquadFilterType::HighShelf { gain_db: 1.5 }, 10_000.0, 0.707);
+            eq.add_band(
+                BiquadFilterType::HighShelf { gain_db: 1.5 },
+                10_000.0,
+                0.707,
+            );
         }
         eq
     }

@@ -263,13 +263,27 @@ fn test_c_dom_builders_signals_click_checked_rgba_and_png() {
         let id_v = CString::new("ffi-btn").unwrap();
 
         let root = strata_node_element(div_tag.as_ptr());
-        assert_eq!(strata_node_set_class(root, root_cls.as_ptr()), StrataStatus::Ok);
+        assert_eq!(
+            strata_node_set_class(root, root_cls.as_ptr()),
+            StrataStatus::Ok
+        );
 
         let btn = strata_node_element(btn_tag.as_ptr());
-        assert_eq!(strata_node_set_attr(btn, id_k.as_ptr(), id_v.as_ptr()), StrataStatus::Ok);
-        assert_eq!(strata_node_set_class(btn, btn_cls.as_ptr()), StrataStatus::Ok);
         assert_eq!(
-            strata_node_on_event(btn, click_ev.as_ptr(), Some(dom_click_cb), count_sig as *mut c_void),
+            strata_node_set_attr(btn, id_k.as_ptr(), id_v.as_ptr()),
+            StrataStatus::Ok
+        );
+        assert_eq!(
+            strata_node_set_class(btn, btn_cls.as_ptr()),
+            StrataStatus::Ok
+        );
+        assert_eq!(
+            strata_node_on_event(
+                btn,
+                click_ev.as_ptr(),
+                Some(dom_click_cb),
+                count_sig as *mut c_void
+            ),
             StrataStatus::Ok
         );
 
@@ -285,9 +299,18 @@ fn test_c_dom_builders_signals_click_checked_rgba_and_png() {
         assert!(!rt.is_null());
 
         let mut dirty = false;
-        assert_eq!(strata_runtime_pointer_move(rt, 20.0, 20.0, &mut dirty), StrataStatus::Ok);
-        assert_eq!(strata_runtime_pointer_down(rt, 20.0, 20.0, 0, &mut dirty), StrataStatus::Ok);
-        assert_eq!(strata_runtime_pointer_up(rt, 20.0, 20.0, 0, &mut dirty), StrataStatus::Ok);
+        assert_eq!(
+            strata_runtime_pointer_move(rt, 20.0, 20.0, &mut dirty),
+            StrataStatus::Ok
+        );
+        assert_eq!(
+            strata_runtime_pointer_down(rt, 20.0, 20.0, 0, &mut dirty),
+            StrataStatus::Ok
+        );
+        assert_eq!(
+            strata_runtime_pointer_up(rt, 20.0, 20.0, 0, &mut dirty),
+            StrataStatus::Ok
+        );
         assert_eq!(strata_signal_get_int(count_sig), 6);
 
         // Checked framebuffer info & BufferTooSmall safety check
@@ -297,7 +320,10 @@ fn test_c_dom_builders_signals_click_checked_rgba_and_png() {
             stride: 0,
             byte_len: 0,
         };
-        assert_eq!(strata_runtime_framebuffer_info(rt, &mut fb_info), StrataStatus::Ok);
+        assert_eq!(
+            strata_runtime_framebuffer_info(rt, &mut fb_info),
+            StrataStatus::Ok
+        );
         assert_eq!(fb_info.width, 120);
         assert_eq!(fb_info.height, 100);
         assert_eq!(fb_info.byte_len, 120 * 100 * 4);
@@ -309,7 +335,10 @@ fn test_c_dom_builders_signals_click_checked_rgba_and_png() {
             StrataStatus::BufferTooSmall
         );
         assert_eq!(required, fb_info.byte_len);
-        assert!(!CStr::from_ptr(strata_last_error()).to_str().unwrap().is_empty());
+        assert!(!CStr::from_ptr(strata_last_error())
+            .to_str()
+            .unwrap()
+            .is_empty());
 
         let mut pixels = vec![0u8; fb_info.byte_len];
         let mut written = 0usize;
@@ -322,16 +351,26 @@ fn test_c_dom_builders_signals_click_checked_rgba_and_png() {
         assert!(pixels.chunks(4).any(|p| p[0] > 180 && p[2] < 120));
 
         // PNG export verification
-        let png_path = std::env::temp_dir().join(format!("strata_ffi_test_{}.png", std::process::id()));
+        let png_path =
+            std::env::temp_dir().join(format!("strata_ffi_test_{}.png", std::process::id()));
         let png_c = CString::new(png_path.to_str().unwrap()).unwrap();
-        assert_eq!(strata_runtime_export_png(rt, png_c.as_ptr()), StrataStatus::Ok);
+        assert_eq!(
+            strata_runtime_export_png(rt, png_c.as_ptr()),
+            StrataStatus::Ok
+        );
         let png_bytes = std::fs::read(&png_path).unwrap();
         assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&png_path);
 
         // Resize + headless native window launch
-        assert_eq!(strata_runtime_resize(rt, 200.0, 140.0, 1.0), StrataStatus::Ok);
-        assert_eq!(strata_runtime_framebuffer_info(rt, &mut fb_info), StrataStatus::Ok);
+        assert_eq!(
+            strata_runtime_resize(rt, 200.0, 140.0, 1.0),
+            StrataStatus::Ok
+        );
+        assert_eq!(
+            strata_runtime_framebuffer_info(rt, &mut fb_info),
+            StrataStatus::Ok
+        );
         assert_eq!(fb_info.width, 200);
         assert_eq!(fb_info.height, 140);
 
@@ -356,7 +395,12 @@ fn test_standards_compliant_css_serializer_no_debug_tokens() {
         let classes = CString::new("flex flex-col w-64 h-32 p-4 bg-blue-500 rounded-md").unwrap();
         let mut needed = 0usize;
         assert_eq!(
-            strata_eval_tailwind_css_checked(classes.as_ptr(), std::ptr::null_mut(), 0, &mut needed),
+            strata_eval_tailwind_css_checked(
+                classes.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut needed
+            ),
             StrataStatus::Ok
         );
         assert!(needed > 20);
@@ -364,7 +408,12 @@ fn test_standards_compliant_css_serializer_no_debug_tokens() {
         let mut buf = vec![0 as c_char; needed];
         let mut written = 0usize;
         assert_eq!(
-            strata_eval_tailwind_css_checked(classes.as_ptr(), buf.as_mut_ptr(), buf.len(), &mut written),
+            strata_eval_tailwind_css_checked(
+                classes.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written
+            ),
             StrataStatus::Ok
         );
         let css = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
@@ -372,8 +421,14 @@ fn test_standards_compliant_css_serializer_no_debug_tokens() {
         assert!(css.contains("flex-direction: column;"), "css was: {css}");
         assert!(css.contains("width: 256px;"), "css was: {css}");
         assert!(css.contains("height: 128px;"), "css was: {css}");
-        assert!(css.contains("background-color: rgba(59, 130, 246, 1);"), "css was: {css}");
-        assert!(!css.contains("Px("), "Must never leak Rust Debug syntax: {css}");
+        assert!(
+            css.contains("background-color: rgba(59, 130, 246, 1);"),
+            "css was: {css}"
+        );
+        assert!(
+            !css.contains("Px("),
+            "Must never leak Rust Debug syntax: {css}"
+        );
     }
 }
 
@@ -409,7 +464,10 @@ fn test_typed_f64_bool_str_signals_and_null_error_diagnostics() {
         assert_eq!(CStr::from_ptr(buf.as_ptr()).to_str().unwrap(), "hello ffi");
 
         let updated = CString::new("updated text").unwrap();
-        assert_eq!(strata_signal_set_str(s_sig, updated.as_ptr()), StrataStatus::Ok);
+        assert_eq!(
+            strata_signal_set_str(s_sig, updated.as_ptr()),
+            StrataStatus::Ok
+        );
         let mut tiny = [0 as c_char; 4];
         assert_eq!(
             strata_signal_get_str(s_sig, tiny.as_mut_ptr(), tiny.len(), &mut needed),
@@ -423,9 +481,11 @@ fn test_typed_f64_bool_str_signals_and_null_error_diagnostics() {
             strata_signal_set_f64(std::ptr::null_mut(), 1.0),
             StrataStatus::NullPointer
         );
-        assert!(CStr::from_ptr(strata_last_error()).to_str().unwrap().contains("NULL"));
+        assert!(CStr::from_ptr(strata_last_error())
+            .to_str()
+            .unwrap()
+            .contains("NULL"));
         strata_clear_last_error();
         assert_eq!(CStr::from_ptr(strata_last_error()).to_str().unwrap(), "");
     }
 }
-

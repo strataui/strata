@@ -51,11 +51,8 @@ impl HotReloader {
     pub fn new() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let staging_dir = std::env::temp_dir().join(format!(
-            "strata_hmr_pid{}_{}",
-            std::process::id(),
-            id
-        ));
+        let staging_dir =
+            std::env::temp_dir().join(format!("strata_hmr_pid{}_{}", std::process::id(), id));
         Self {
             current_epoch: 0,
             last_snapshot: None,
@@ -100,9 +97,11 @@ impl HotReloader {
     pub fn capture_dom_signals(&mut self) -> HotReloadSnapshot {
         if let Some(ref lib) = self.active_library {
             unsafe {
-                if let Ok(snap_sym) = lib.get::<unsafe extern "C" fn(*mut *mut u8, *mut usize) -> i32>(
-                    b"strata_hot_reload_snapshot\0",
-                ) {
+                if let Ok(snap_sym) = lib
+                    .get::<unsafe extern "C" fn(*mut *mut u8, *mut usize) -> i32>(
+                        b"strata_hot_reload_snapshot\0",
+                    )
+                {
                     let mut ptr: *mut u8 = std::ptr::null_mut();
                     let mut len: usize = 0;
                     if snap_sym(&mut ptr, &mut len) == 0 && !ptr.is_null() && len > 0 {
@@ -123,12 +122,10 @@ impl HotReloader {
         }
 
         let mut snap = HotReloadSnapshot::new(self.current_epoch);
-        for (idx, (key, type_name, bytes)) in strata_dom::export_hmr_signals().into_iter().enumerate() {
-            snap.insert_signal(
-                idx as u64 + 1,
-                format!("hmr:{key}:{type_name}"),
-                bytes,
-            );
+        for (idx, (key, type_name, bytes)) in
+            strata_dom::export_hmr_signals().into_iter().enumerate()
+        {
+            snap.insert_signal(idx as u64 + 1, format!("hmr:{key}:{type_name}"), bytes);
         }
         self.last_snapshot = Some(snap.clone());
         snap
@@ -222,8 +219,12 @@ impl HotReloader {
     /// Copies the compiled artifact to a unique epoch-stamped path so OS dynamic linkers
     /// always load the fresh build instead of returning a cached inode handle.
     fn stage_library_copy(&mut self, source: &Path, next_epoch: u64) -> Result<PathBuf, String> {
-        std::fs::create_dir_all(&self.staging_dir)
-            .map_err(|e| format!("Failed creating HMR staging dir '{}': {e}", self.staging_dir.display()))?;
+        std::fs::create_dir_all(&self.staging_dir).map_err(|e| {
+            format!(
+                "Failed creating HMR staging dir '{}': {e}",
+                self.staging_dir.display()
+            )
+        })?;
         let stem = source
             .file_stem()
             .and_then(|s| s.to_str())
@@ -383,9 +384,7 @@ impl HotReloader {
             .ok_or_else(|| "No active dynamic library loaded".to_string())?;
         unsafe {
             let sym = lib
-                .get::<unsafe extern "C" fn() -> *mut strata_dom::View>(
-                    b"strata_hmr_render_view\0",
-                )
+                .get::<unsafe extern "C" fn() -> *mut strata_dom::View>(b"strata_hmr_render_view\0")
                 .map_err(|err| format!("Symbol strata_hmr_render_view not found: {err}"))?;
             let raw = sym();
             if raw.is_null() {

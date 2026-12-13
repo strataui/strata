@@ -217,8 +217,17 @@ pub enum GridTrackBreadth {
     MaxContent,
 }
 
+/// Repetition mode for responsive CSS Grid `repeat(auto-fill | auto-fit, ...)` tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridAutoRepeatMode {
+    /// Fills the container with as many tracks as fit; empty trailing tracks retain their size.
+    AutoFill,
+    /// Fills the container with as many tracks as fit; empty auto-repeated tracks collapse to `0px`.
+    AutoFit,
+}
+
 /// CSS Grid track sizing definition (W3C CSS Grid Layout Level 2).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
     Auto,
     Px(f32),
@@ -228,6 +237,7 @@ pub enum GridTrack {
     MaxContent,
     Subgrid,
     MinMax(GridTrackBreadth, GridTrackBreadth),
+    AutoRepeat(GridAutoRepeatMode, Vec<GridTrack>),
 }
 
 /// CSS grid-auto-flow property (W3C CSS Grid Level 2).
@@ -443,6 +453,21 @@ pub enum Overflow {
     Hidden,
     Scroll,
     Auto,
+}
+
+/// CSS `scrollbar-gutter` reservation behavior (W3C CSS Overflow Module Level 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarGutter {
+    /// Default overlay scrollbar behavior; no space is reserved in layout.
+    #[default]
+    Auto,
+    /// Reserves space for the vertical scrollbar gutter on the inline-end (right) edge
+    /// whenever `overflow-y` is `auto` or `scroll`, preventing overlay scrollbars from
+    /// overlapping right-aligned child content.
+    Stable,
+    /// Reserves matching scrollbar gutters on both inline-start (left) and inline-end (right)
+    /// edges whenever `overflow-y` is `auto` or `scroll`.
+    StableBothEdges,
 }
 
 /// Typographic font weight.
@@ -1509,6 +1534,7 @@ pub struct ComputedStyle {
     pub box_shadow: Vec<BoxShadow>,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub scrollbar_gutter: ScrollbarGutter,
 
     // Typography (Inheritable)
     pub color: Color,
@@ -1647,6 +1673,7 @@ impl Default for ComputedStyle {
             box_shadow: Vec::new(),
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
+            scrollbar_gutter: ScrollbarGutter::Auto,
 
             color: Color::BLACK,
             font_family: AtomId::FONT_SANS,
@@ -1829,5 +1856,40 @@ impl ComputedStyle {
             list.push((key, value));
         }
         self.custom_properties = Some(Arc::new(list));
+    }
+
+    /// Standard vertical scrollbar gutter width in CSS pixels (matches runtime overlay track width).
+    pub const SCROLLBAR_GUTTER_PX: f32 = 10.0;
+
+    /// Returns `(left_gutter, right_gutter)` reserved by CSS `scrollbar-gutter` for vertical
+    /// scroll containers (`overflow-y: auto | scroll`).
+    #[inline]
+    pub fn effective_scrollbar_gutter_h(&self) -> (f32, f32) {
+        if !matches!(self.overflow_y, Overflow::Auto | Overflow::Scroll) {
+            return (0.0, 0.0);
+        }
+        match self.scrollbar_gutter {
+            ScrollbarGutter::Auto => (0.0, 0.0),
+            ScrollbarGutter::Stable => (0.0, Self::SCROLLBAR_GUTTER_PX),
+            ScrollbarGutter::StableBothEdges => {
+                (Self::SCROLLBAR_GUTTER_PX, Self::SCROLLBAR_GUTTER_PX)
+            }
+        }
+    }
+
+    /// Returns `self.padding` augmented with any horizontal `scrollbar-gutter` reservation so
+    /// child content laid out inside `content_box` never overlaps the vertical scrollbar track.
+    #[inline]
+    pub fn effective_padding_with_scrollbar_gutter(&self) -> EdgeInsets<f32> {
+        let (gl, gr) = self.effective_scrollbar_gutter_h();
+        if gl == 0.0 && gr == 0.0 {
+            return self.padding;
+        }
+        EdgeInsets {
+            top: self.padding.top,
+            right: self.padding.right + gr,
+            bottom: self.padding.bottom,
+            left: self.padding.left + gl,
+        }
     }
 }

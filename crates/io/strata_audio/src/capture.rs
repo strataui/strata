@@ -353,7 +353,9 @@ impl AudioInputStream {
                         .map(|n| n == *wanted || n.contains(wanted.as_str()))
                         .unwrap_or(false)
                 })
-                .ok_or_else(|| AudioError::DeviceNotFound(format!("Input device '{wanted}' not found")))?
+                .ok_or_else(|| {
+                    AudioError::DeviceNotFound(format!("Input device '{wanted}' not found"))
+                })?
         } else if config.loopback {
             // Linux PulseAudio/PipeWire exposes loopback monitors as input devices containing "monitor".
             // On macOS/Windows, virtual loopback devices often contain "loopback", "monitor", or "blackhole".
@@ -373,10 +375,13 @@ impl AudioInputStream {
                     })
                 })
                 .or_else(|| host.default_input_device())
-                .ok_or_else(|| AudioError::DeviceNotFound("No loopback/input device available".into()))?
+                .ok_or_else(|| {
+                    AudioError::DeviceNotFound("No loopback/input device available".into())
+                })?
         } else {
-            host.default_input_device()
-                .ok_or_else(|| AudioError::DeviceNotFound("No default input device on host".into()))?
+            host.default_input_device().ok_or_else(|| {
+                AudioError::DeviceNotFound("No default input device on host".into())
+            })?
         };
 
         let device_name = device
@@ -401,10 +406,7 @@ impl AudioInputStream {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let ring_cap = config
-            .ring_capacity_samples
-            .max(1024)
-            .next_power_of_two();
+        let ring_cap = config.ring_capacity_samples.max(1024).next_power_of_two();
         let (mut producer, consumer) = SpscRingBuffer::<f32>::new(ring_cap).split();
 
         let muted = Arc::new(AtomicBool::new(false));
@@ -632,10 +634,7 @@ pub struct MockAudioInput {
 
 impl MockAudioInput {
     pub fn new(config: AudioInputConfig) -> Self {
-        let cap = config
-            .ring_capacity_samples
-            .max(1024)
-            .next_power_of_two();
+        let cap = config.ring_capacity_samples.max(1024).next_power_of_two();
         let (producer, consumer) = SpscRingBuffer::<f32>::new(cap).split();
         Self {
             sample_rate: config.sample_rate.max(8_000),

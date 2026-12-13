@@ -342,3 +342,60 @@ pub fn take_pending_scroll_commands() -> Vec<ProgrammaticScrollCommand> {
 pub fn has_pending_scroll_commands() -> bool {
     PENDING_SCROLL_COMMANDS.with(|q| !q.borrow().is_empty())
 }
+
+/// Queued programmatic focus operation executed by `AppRuntime` immediately after layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgrammaticFocusCommand {
+    /// Focuses the element matching DOM `id` (activating text input caret state when applicable).
+    FocusById { id: String },
+    /// Clears active input focus and DOM `:focus` state.
+    ClearFocus,
+}
+
+thread_local! {
+    static PENDING_FOCUS_COMMANDS: RefCell<Vec<ProgrammaticFocusCommand>> =
+        const { RefCell::new(Vec::new()) };
+    static CANVAS2D_DIRTY_FLAG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Requests that `AppRuntime` focus the DOM element with `id` immediately after the next layout
+/// rebuild (safe to call from `rsx!` components, `onclick`, keyboard shortcuts, or `use_effect`).
+pub fn request_focus_by_id(id: impl Into<String>) {
+    PENDING_FOCUS_COMMANDS.with(|q| {
+        q.borrow_mut()
+            .push(ProgrammaticFocusCommand::FocusById { id: id.into() });
+    });
+}
+
+/// Requests that `AppRuntime` clear active text input focus and DOM `:focus` state.
+pub fn clear_focus() {
+    PENDING_FOCUS_COMMANDS.with(|q| {
+        q.borrow_mut().push(ProgrammaticFocusCommand::ClearFocus);
+    });
+}
+
+/// Drains all queued programmatic focus commands for execution by `AppRuntime`.
+pub fn take_pending_focus_commands() -> Vec<ProgrammaticFocusCommand> {
+    PENDING_FOCUS_COMMANDS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+/// Returns `true` if any programmatic focus commands are queued.
+pub fn has_pending_focus_commands() -> bool {
+    PENDING_FOCUS_COMMANDS.with(|q| !q.borrow().is_empty())
+}
+
+/// Marks retained/callback `Canvas2D` elements dirty so `AppRuntime` re-rasterizes them in place
+/// without rebuilding the DOM tree or recalculating flex layout.
+pub fn mark_canvas2d_dirty() {
+    CANVAS2D_DIRTY_FLAG.with(|f| f.set(true));
+}
+
+/// Atomically takes and clears the pending `Canvas2D` dirty flag.
+pub fn take_canvas2d_dirty() -> bool {
+    CANVAS2D_DIRTY_FLAG.with(|f| f.replace(false))
+}
+
+/// Returns `true` if a lightweight `Canvas2D` repaint has been requested.
+pub fn has_canvas2d_dirty() -> bool {
+    CANVAS2D_DIRTY_FLAG.with(|f| f.get())
+}

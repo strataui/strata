@@ -180,7 +180,10 @@ impl std::fmt::Debug for PointerCaptureTarget {
             .field("pointer_id", &self.pointer_id)
             .field("button", &self.button)
             .field("had_move_or_up_listener", &self.had_move_or_up_listener)
-            .field("has_lost_capture_handler", &self.lost_capture_handler.is_some())
+            .field(
+                "has_lost_capture_handler",
+                &self.lost_capture_handler.is_some(),
+            )
             .finish()
     }
 }
@@ -240,7 +243,10 @@ impl WindowPointerListeners {
     }
 
     pub fn snapshot(&self) -> Vec<std::rc::Rc<dyn Fn(strata_dom::Event)>> {
-        self.entries.iter().map(|(_, cb)| std::rc::Rc::clone(cb)).collect()
+        self.entries
+            .iter()
+            .map(|(_, cb)| std::rc::Rc::clone(cb))
+            .collect()
     }
 }
 
@@ -672,7 +678,8 @@ impl StylesheetSelectorIndex {
         }
         if let Some(id_str) = id {
             let ib = Self::bloom_bits(id_str);
-            if (self.hover_bloom & ib) == ib && self.hover_ids.contains(&id_str.to_ascii_lowercase())
+            if (self.hover_bloom & ib) == ib
+                && self.hover_ids.contains(&id_str.to_ascii_lowercase())
             {
                 return true;
             }
@@ -703,7 +710,8 @@ impl StylesheetSelectorIndex {
         }
         if let Some(id_str) = id {
             let ib = Self::bloom_bits(id_str);
-            if (self.focus_bloom & ib) == ib && self.focus_ids.contains(&id_str.to_ascii_lowercase())
+            if (self.focus_bloom & ib) == ib
+                && self.focus_ids.contains(&id_str.to_ascii_lowercase())
             {
                 return true;
             }
@@ -738,6 +746,8 @@ pub enum RebuildReason {
     HoverFastPathFailed(String),
     LayoutReconcileBailout(String),
     RepaintCanvas3D,
+    RepaintCanvas2D,
+    RepaintCanvases,
     AnimationTick,
     JsTimerOrMutation,
     FrameHookDirty,
@@ -757,6 +767,8 @@ impl std::fmt::Display for RebuildReason {
             Self::HoverFastPathFailed(r) => write!(f, "HoverFastPathFailed({r})"),
             Self::LayoutReconcileBailout(r) => write!(f, "LayoutReconcileBailout({r})"),
             Self::RepaintCanvas3D => write!(f, "RepaintCanvas3D"),
+            Self::RepaintCanvas2D => write!(f, "RepaintCanvas2D"),
+            Self::RepaintCanvases => write!(f, "RepaintCanvases"),
             Self::AnimationTick => write!(f, "AnimationTick"),
             Self::JsTimerOrMutation => write!(f, "JsTimerOrMutation"),
             Self::FrameHookDirty => write!(f, "FrameHookDirty"),

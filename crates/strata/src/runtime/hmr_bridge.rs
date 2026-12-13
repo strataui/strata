@@ -35,10 +35,7 @@ pub struct HmrRuntimeController {
 impl HmrRuntimeController {
     /// Binds an HMR IPC endpoint at `socket_path`, invoking `on_notify` on incoming commands
     /// so the platform event loop wakes immediately.
-    pub fn bind<F>(
-        socket_path: impl Into<PathBuf>,
-        on_notify: F,
-    ) -> Result<Self, std::io::Error>
+    pub fn bind<F>(socket_path: impl Into<PathBuf>, on_notify: F) -> Result<Self, std::io::Error>
     where
         F: Fn() + Send + Sync + 'static,
     {

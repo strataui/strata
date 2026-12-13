@@ -380,15 +380,8 @@ fn test_pointer_events_tailwind_and_inheritance() {
     let overlay = CascadeSolver::resolve("div", &["overlay"], None, None, &[&sheet], None, &state);
     assert_eq!(overlay.pointer_events, PointerEvents::None);
 
-    let inherited_child = CascadeSolver::resolve(
-        "div",
-        &[],
-        None,
-        None,
-        &[&sheet],
-        Some(&overlay),
-        &state,
-    );
+    let inherited_child =
+        CascadeSolver::resolve("div", &[], None, None, &[&sheet], Some(&overlay), &state);
     assert_eq!(inherited_child.pointer_events, PointerEvents::None);
 
     let explicit_inherit = CascadeSolver::resolve(
@@ -467,4 +460,3 @@ fn test_directional_resize_cursors_css_and_tailwind() {
     let arbitrary = TailwindEngine::resolve_classes("cursor-[nwse-resize]");
     assert_eq!(arbitrary.cursor, Cursor::NwseResize);
 }
-

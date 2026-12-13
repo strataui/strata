@@ -379,19 +379,13 @@ fn split_generics(tokens: &[proc_macro::TokenTree]) -> SplitGenerics {
         // Extract bare argument token (`'a`, `N` from `const N: usize`, or `T` from `T: Bound`).
         let ty_arg = if matches!(param.first(), Some(proc_macro::TokenTree::Ident(id)) if id.to_string() == "const")
         {
-            param
-                .get(1)
-                .map(|t| t.to_string())
-                .unwrap_or_default()
+            param.get(1).map(|t| t.to_string()).unwrap_or_default()
         } else if matches!(param.first(), Some(proc_macro::TokenTree::Punct(p)) if p.as_char() == '\'')
         {
             let name = param.get(1).map(|t| t.to_string()).unwrap_or_default();
             format!("'{name}")
         } else {
-            param
-                .first()
-                .map(|t| t.to_string())
-                .unwrap_or_default()
+            param.first().map(|t| t.to_string()).unwrap_or_default()
         };
         if !ty_arg.is_empty() {
             ty_parts.push(ty_arg);

@@ -177,8 +177,8 @@ impl VoiceActivityDetector {
             self.noise_floor_power = 0.998 * self.noise_floor_power + 0.002 * band_power_sum;
         }
 
-        let snr_db =
-            (10.0 * (band_power_sum / self.noise_floor_power.max(1e-12)).log10()).clamp(-20.0, 60.0);
+        let snr_db = (10.0 * (band_power_sum / self.noise_floor_power.max(1e-12)).log10())
+            .clamp(-20.0, 60.0);
 
         // 5. Combine acoustic cues into continuous speech probability [0, 1]
         let energy_ok = speech_band_energy_db >= self.config.min_energy_dbfs;

@@ -20,9 +20,7 @@ fn blueprint_nonempty_attr<'a>(bp: &'a NodeBlueprint, attr_name: &str) -> Option
         return None;
     };
     attributes.iter().find_map(|attr| match attr {
-        strata_dom::Attribute::Property { key, value }
-            if key == attr_name && !value.is_empty() =>
-        {
+        strata_dom::Attribute::Property { key, value } if key == attr_name && !value.is_empty() => {
             Some(value.as_str())
         }
         _ => None,
@@ -134,7 +132,8 @@ impl AppRuntime {
         if pred(&self.root_blueprint, &self.layout_root) {
             out.push(Vec::new());
         }
-        let root_children = Self::paired_blueprint_children(&self.root_blueprint, &self.layout_root);
+        let root_children =
+            Self::paired_blueprint_children(&self.root_blueprint, &self.layout_root);
         if root_children.is_empty() {
             return out;
         }
@@ -358,7 +357,10 @@ impl AppRuntime {
                 let anc_id = blueprint_nonempty_attr(anc_bp, "id").map(str::to_string);
                 let anc_key = blueprint_explicit_key(anc_bp);
                 let anc_uid = anc_bp.dom_uid();
-                let anc_eid = anc_layout.entity_id.is_valid().then_some(anc_layout.entity_id);
+                let anc_eid = anc_layout
+                    .entity_id
+                    .is_valid()
+                    .then_some(anc_layout.entity_id);
                 let relative_tail = target_path[depth..].to_vec();
                 let (listener_rank, total_listener_siblings) =
                     if let Some(&first_child_idx) = relative_tail.first() {
@@ -414,10 +416,7 @@ impl AppRuntime {
             Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, cand_path);
         let tag_bonus = usize::from(
             expected_tag.is_some()
-                && chain
-                    .last()
-                    .and_then(|(bp, _)| blueprint_tag(bp))
-                    == expected_tag,
+                && chain.last().and_then(|(bp, _)| blueprint_tag(bp)) == expected_tag,
         );
         let cand_ancestors = &chain[..chain.len().saturating_sub(1)];
         let mut explicit_anc_score = 0usize;
@@ -479,8 +478,7 @@ impl AppRuntime {
         }
         // 3. Explicit dom_uid
         if let Some(uid) = anchor.dom_uid {
-            let candidates =
-                self.collect_matching_layout_paths(|bp, _| bp.dom_uid() == Some(uid));
+            let candidates = self.collect_matching_layout_paths(|bp, _| bp.dom_uid() == Some(uid));
             return Some(
                 candidates
                     .into_iter()
@@ -519,10 +517,7 @@ impl AppRuntime {
     /// 4. Explicit `key="..."` / `data-key="..."` (disambiguated by ancestor chain)
     /// 5. Nearest stable ancestor anchor + relative child tail (with non-listening overlay shift recovery)
     /// 6. Raw `path` / root listener-rank fallback ONLY when no stable identity was recorded
-    pub(crate) fn resolve_pointer_capture(
-        &self,
-        cap: &PointerCaptureTarget,
-    ) -> CaptureResolution {
+    pub(crate) fn resolve_pointer_capture(&self, cap: &PointerCaptureTarget) -> CaptureResolution {
         // 1. Surviving EntityId
         if let Some(eid) = cap.entity_id {
             if let Some(path) = self.layout_root.find_path_by_entity_id(eid) {
@@ -557,8 +552,7 @@ impl AppRuntime {
 
         // 3. Explicit data-strata-node-uid
         if let Some(uid) = cap.dom_uid {
-            let candidates =
-                self.collect_matching_layout_paths(|bp, _| bp.dom_uid() == Some(uid));
+            let candidates = self.collect_matching_layout_paths(|bp, _| bp.dom_uid() == Some(uid));
             return candidates
                 .into_iter()
                 .next()
@@ -1027,7 +1021,9 @@ impl AppRuntime {
                                         target.input_id.as_deref(),
                                         target.entity_id,
                                     )
-                                    .map(|n| (n.geometry.scroll_offset.x, n.geometry.scroll_offset.y))
+                                    .map(|n| {
+                                        (n.geometry.scroll_offset.x, n.geometry.scroll_offset.y)
+                                    })
                                 })
                                 .filter(|(_, y)| *y > 0.0)
                         } else {
@@ -1057,20 +1053,19 @@ impl AppRuntime {
                 );
 
                 let now = self.now();
-                let click_count = if let Some((last_time, last_x, last_y, count)) =
-                    self.last_click_info
-                {
-                    if now.duration_since(last_time).as_millis() < 400
-                        && (px - last_x).abs() < 5.0
-                        && (py - last_y).abs() < 5.0
-                    {
-                        count + 1
+                let click_count =
+                    if let Some((last_time, last_x, last_y, count)) = self.last_click_info {
+                        if now.duration_since(last_time).as_millis() < 400
+                            && (px - last_x).abs() < 5.0
+                            && (py - last_y).abs() < 5.0
+                        {
+                            count + 1
+                        } else {
+                            1
+                        }
                     } else {
                         1
-                    }
-                } else {
-                    1
-                };
+                    };
                 self.last_click_info = Some((now, px, py, click_count));
                 self.reset_caret_blink();
 
@@ -1230,6 +1225,41 @@ impl AppRuntime {
         }
 
         // Also dispatch PointerDown and MouseDown to DOM listeners
+        self.last_pointer_down_dismissed_transient_backdrop
+            .set(false);
+        let pre_hit_path =
+            Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
+        let (is_backdrop_hit, is_modal_backdrop) = pre_hit_path
+            .as_deref()
+            .map(|path| {
+                let chain =
+                    Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, path);
+                let mut backdrop = false;
+                let mut modal = false;
+                for (bp, _) in chain.into_iter().rev() {
+                    if Self::is_portal_backdrop_bp(bp) {
+                        backdrop = true;
+                        if Self::bp_attr_is_true(bp, "data-portal-modal") {
+                            modal = true;
+                        }
+                        break;
+                    }
+                }
+                (backdrop, modal)
+            })
+            .unwrap_or((false, false));
+
+        let passthrough_transient_backdrop = if !is_backdrop_hit {
+            Self::find_passthrough_transient_backdrop_at(
+                &self.root_blueprint,
+                &self.layout_root,
+                px,
+                py,
+            )
+        } else {
+            None
+        };
+
         let pre_open_outside_ids = strata_dom::hooks::snapshot_open_click_outside_ids();
         let mut inside_click_stopped = self.point_hits_non_backdrop_top_layer_portal(px, py);
         self.pointer_capture_target = None;
@@ -1256,6 +1286,22 @@ impl AppRuntime {
         self.last_dom_click = Some((now_click, px, py, button, dom_click_detail));
         let mut dom_handled = false;
         let mut captured_target: Option<PointerCaptureTarget> = None;
+
+        if let Some(ref transient_bp_path) = passthrough_transient_backdrop {
+            let pass_outcome = self.dispatch_bubbling_event_from_path(
+                strata_dom::EventType::MouseDown,
+                transient_bp_path,
+                px,
+                py,
+                button,
+                dom_click_detail,
+                |_| {},
+            );
+            if pass_outcome.handled {
+                dom_handled = true;
+            }
+        }
+
         let pd_outcome = self.dispatch_bubbling_event_detailed_at(
             strata_dom::EventType::PointerDown,
             px,
@@ -1333,16 +1379,30 @@ impl AppRuntime {
         }
         self.pointer_capture_target = captured_target;
 
+        if is_backdrop_hit && (pd_outcome.handled || md_outcome.handled) {
+            // The backdrop already handled dismissal on MouseDown; cancel the pending Click so
+            // MouseUp cannot fire the backdrop's fallback Click listener a second time (or leak
+            // onto a shared ancestor after the portal closes).
+            self.cancel_pending_click();
+            if button == 2 && !is_modal_backdrop {
+                // Allow the paired `ContextMenu` event from this same outside right-click to
+                // pierce the just-dismissed transient backdrop and open a new context menu on
+                // the first click.
+                self.last_pointer_down_dismissed_transient_backdrop
+                    .set(true);
+            }
+        }
+
         if button == 0 {
-            self.active_dom_drag = self.find_draggable_path_at(px, py).map(|source_path| {
-                ActiveDomDrag {
-                    source_path,
-                    start_pos: (px, py),
-                    started: false,
-                    last_over_path: None,
-                    data_transfer: Default::default(),
-                }
-            });
+            self.active_dom_drag =
+                self.find_draggable_path_at(px, py)
+                    .map(|source_path| ActiveDomDrag {
+                        source_path,
+                        start_pos: (px, py),
+                        started: false,
+                        last_over_path: None,
+                        data_transfer: Default::default(),
+                    });
         }
 
         if !pre_open_outside_ids.is_empty()
@@ -1559,7 +1619,8 @@ impl AppRuntime {
                     ) {
                         let suppressed_by_bubble_stop = outcome.propagation_stopped
                             && outcome.chain_entities.contains(&cap_eid);
-                        if !outcome.invoked_entities.contains(&cap_eid) && !suppressed_by_bubble_stop
+                        if !outcome.invoked_entities.contains(&cap_eid)
+                            && !suppressed_by_bubble_stop
                         {
                             let target_box_copy = *target_box;
                             let mut ev = self.create_mouse_event(
@@ -1739,12 +1800,13 @@ impl AppRuntime {
 
         let lost_capture_during_press = std::mem::take(&mut self.capture_lost_while_mouse_down);
         let capture = self.pointer_capture_target.take();
-        let resolved_capture: Option<(Vec<usize>, bool, i32)> = capture.as_ref().and_then(|cap| {
-            match self.resolve_pointer_capture(cap) {
-                CaptureResolution::Resolved(path) => Some((path, cap.explicit, cap.pointer_id)),
-                CaptureResolution::Unmounted => None,
-            }
-        });
+        let resolved_capture: Option<(Vec<usize>, bool, i32)> =
+            capture
+                .as_ref()
+                .and_then(|cap| match self.resolve_pointer_capture(cap) {
+                    CaptureResolution::Resolved(path) => Some((path, cap.explicit, cap.pointer_id)),
+                    CaptureResolution::Unmounted => None,
+                });
         let mut dom_handled = false;
         for ev_type in [
             strata_dom::EventType::PointerUp,
@@ -1785,7 +1847,8 @@ impl AppRuntime {
                     ) {
                         let suppressed_by_bubble_stop = outcome.propagation_stopped
                             && outcome.chain_entities.contains(&cap_eid);
-                        if !outcome.invoked_entities.contains(&cap_eid) && !suppressed_by_bubble_stop
+                        if !outcome.invoked_entities.contains(&cap_eid)
+                            && !suppressed_by_bubble_stop
                         {
                             let mut ev = self.create_mouse_event(
                                 ev_type,
@@ -1843,7 +1906,9 @@ impl AppRuntime {
         if button == 0 {
             if let Some(drag) = self.active_dom_drag.take() {
                 if drag.started {
-                    let drop_path = self.find_drop_target_path_at(px, py).or(drag.last_over_path);
+                    let drop_path = self
+                        .find_drop_target_path_at(px, py)
+                        .or(drag.last_over_path);
                     let mut drop_dispatched = false;
                     if let Some(ref target_path) = drop_path {
                         let (invoked, _) = self.dispatch_drag_event_at_path(
@@ -1906,14 +1971,8 @@ impl AppRuntime {
         if !self.window_pointer_up_listeners.is_empty()
             || strata_dom::hooks::has_global_pointer_up_listeners()
         {
-            let mut up_ev = self.create_mouse_event(
-                strata_dom::EventType::PointerUp,
-                px,
-                py,
-                button,
-                1,
-                None,
-            );
+            let mut up_ev =
+                self.create_mouse_event(strata_dom::EventType::PointerUp, px, py, button, 1, None);
             if let Some(ref cap) = capture {
                 up_ev.pointer_id = cap.pointer_id;
             }
@@ -2169,6 +2228,14 @@ impl AppRuntime {
                     if dom_default_prevented || dom_stopped {
                         return KeyDispatchResult::NeedsRebuild;
                     }
+                    if matches!(key, strata_platform::KeyCode::Escape)
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta
+                        && self.dismiss_topmost_portal_on_escape()
+                    {
+                        return KeyDispatchResult::NeedsRebuild;
+                    }
                     if Self::dispatch_global_shortcut_for_key(*key, *modifiers) || dom_handled {
                         return KeyDispatchResult::NeedsRebuild;
                     }
@@ -2207,8 +2274,7 @@ impl AppRuntime {
                     if !ch.is_control() && self.current_focus_path.is_some() {
                         if let Some((prev, ts)) = self.last_dom_keydown_consumed_char.take() {
                             if Self::chars_eq_ignore_case(prev, *ch)
-                                && self.elapsed_since(ts)
-                                    < Self::KEY_TEXT_DEDUP_WINDOW
+                                && self.elapsed_since(ts) < Self::KEY_TEXT_DEDUP_WINDOW
                             {
                                 return KeyDispatchResult::Ignored;
                             }
@@ -2218,13 +2284,14 @@ impl AppRuntime {
                         key_ev.key = text.clone();
                         key_ev.data = Some(text.clone());
                         key_ev.input_type = "insertText".to_string();
-                        let (key_handled, _, _) =
-                            self.dispatch_dom_event_along_focus_path(key_ev);
+                        let (key_handled, _, _) = self.dispatch_dom_event_along_focus_path(key_ev);
                         if key_handled {
                             return KeyDispatchResult::NeedsRebuild;
                         }
-                        let mut input_ev =
-                            strata_dom::Event::with_value(strata_dom::EventType::Input, text.clone());
+                        let mut input_ev = strata_dom::Event::with_value(
+                            strata_dom::EventType::Input,
+                            text.clone(),
+                        );
                         input_ev.data = Some(text);
                         input_ev.input_type = "insertText".to_string();
                         if self.dispatch_dom_event_along_focus_path(input_ev).0 {
@@ -2329,9 +2396,18 @@ impl AppRuntime {
                 }
             }
             PlatformEvent::KeyDown { key, modifiers } => {
-                let (dom_handled, dom_default_prevented, _) =
+                let (dom_handled, dom_default_prevented, dom_stopped) =
                     self.dispatch_dom_key_event(strata_dom::EventType::KeyDown, *key, *modifiers);
-                if dom_default_prevented {
+                if dom_default_prevented || dom_stopped {
+                    return KeyDispatchResult::NeedsRebuild;
+                }
+
+                if matches!(key, strata_platform::KeyCode::Escape)
+                    && !modifiers.ctrl
+                    && !modifiers.alt
+                    && !modifiers.meta
+                    && self.dismiss_topmost_portal_on_escape()
+                {
                     return KeyDispatchResult::NeedsRebuild;
                 }
 
@@ -2683,6 +2759,14 @@ impl AppRuntime {
             Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)?;
         let mut chain =
             Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, &visual_path);
+        // Isolate portal backdrops from underlying document ancestors so clicks/context-menus on
+        // a backdrop never leak out into the workspace container that mounted the `<Portal>`.
+        if let Some(backdrop_idx) = chain
+            .iter()
+            .rposition(|(bp, _)| Self::is_portal_backdrop_bp(bp))
+        {
+            chain.drain(..backdrop_idx);
+        }
         let listener_idx = chain.iter().rposition(|(bp, _)| {
             matches!(
                 bp,
@@ -2806,8 +2890,13 @@ impl AppRuntime {
         detail: i32,
         configure: impl Fn(&mut strata_dom::Event),
     ) -> BubblingOutcome {
-        let mut chain =
-            Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, path);
+        let mut chain = Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, path);
+        if let Some(backdrop_idx) = chain
+            .iter()
+            .rposition(|(bp, _)| Self::is_portal_backdrop_bp(bp))
+        {
+            chain.drain(..backdrop_idx);
+        }
         let Some(listener_idx) = chain.iter().rposition(|(bp, _)| {
             matches!(
                 bp,
@@ -2821,9 +2910,7 @@ impl AppRuntime {
             return BubblingOutcome::default();
         };
         chain.truncate(listener_idx + 1);
-        self.dispatch_bubbling_event_on_chain(
-            chain, event_type, px, py, button, detail, configure,
-        )
+        self.dispatch_bubbling_event_on_chain(chain, event_type, px, py, button, detail, configure)
     }
 
     /// Detailed outcome from a W3C bubbling DOM dispatch wave, preserving side-channel flags
@@ -2841,9 +2928,7 @@ impl AppRuntime {
         let Some(chain) = self.hit_test_event_chain_at(px, py, event_type) else {
             return BubblingOutcome::default();
         };
-        self.dispatch_bubbling_event_on_chain(
-            chain, event_type, px, py, button, detail, configure,
-        )
+        self.dispatch_bubbling_event_on_chain(chain, event_type, px, py, button, detail, configure)
     }
 
     /// Dispatches a synthetic mouse/wheel event for `event_type` at `(px, py)` starting from
@@ -3114,21 +3199,50 @@ impl AppRuntime {
     /// ancestor chain and honoring `stop_propagation()`. Returns false when nothing listens,
     /// leaving platform default behavior untouched.
     pub fn dispatch_context_menu(&self, px: f32, py: f32) -> bool {
-        self.dispatch_bubbling_event_at(
-            strata_dom::EventType::ContextMenu,
-            px,
-            py,
-            2,
-            1,
-            |_| {},
-        )
-        .0
+        if self
+            .last_pointer_down_dismissed_transient_backdrop
+            .replace(false)
+        {
+            if let Some(target_path) = Self::hit_test_node_path_skipping_backdrops(
+                &self.root_blueprint,
+                &self.layout_root,
+                px,
+                py,
+            ) {
+                return self
+                    .dispatch_bubbling_event_from_path(
+                        strata_dom::EventType::ContextMenu,
+                        &target_path,
+                        px,
+                        py,
+                        2,
+                        1,
+                        |_| {},
+                    )
+                    .handled;
+            }
+            return false;
+        }
+        self.dispatch_bubbling_event_at(strata_dom::EventType::ContextMenu, px, py, 2, 1, |_| {})
+            .0
     }
 
     /// Records a possible window drag when a primary press lands on a `data-app-region="drag"`
     /// surface (the equivalent of `-webkit-app-region: drag`). Interactive children opt out with
     /// `data-app-region="no-drag"`. A quick second press toggles maximize, as native title bars do.
     pub fn begin_window_drag_candidate(&mut self, px: f32, py: f32) -> bool {
+        let hit_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
+        if hit_path.as_deref().is_some_and(|path| {
+            Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, path)
+                .into_iter()
+                .rev()
+                .any(|(bp, _)| Self::is_portal_backdrop_bp(bp))
+        }) {
+            // The hit landed on a blocking portal backdrop (not a passed-through titlebar drag
+            // area or window control); never fall back to the CSD top-strip heuristic.
+            self.pending_window_drag = None;
+            return false;
+        }
         let region = Self::hit_test_property(
             &self.root_blueprint,
             &self.layout_root,
@@ -3164,6 +3278,419 @@ impl AppRuntime {
         self.last_drag_click = Some((now, px, py));
         self.pending_window_drag = Some((px, py));
         false
+    }
+
+    fn find_portal_dismiss_listener(
+        bp: &NodeBlueprint,
+        allow_backdrop_children: bool,
+    ) -> Option<&std::rc::Rc<dyn Fn(strata_dom::Event)>> {
+        let NodeBlueprint::Element {
+            attributes,
+            children,
+            ..
+        } = bp
+        else {
+            return None;
+        };
+        let mut click_cb = None;
+        for attr in attributes {
+            if let strata_dom::Attribute::EventListener { event, handler } = attr {
+                if *event == strata_dom::EventType::MouseDown {
+                    return Some(handler);
+                }
+                if *event == strata_dom::EventType::Click && click_cb.is_none() {
+                    click_cb = Some(handler);
+                }
+            }
+        }
+        if click_cb.is_some() {
+            return click_cb;
+        }
+        if allow_backdrop_children {
+            for child in children {
+                if Self::is_portal_backdrop_bp(child) {
+                    if let Some(cb) = Self::find_portal_dismiss_listener(child, false) {
+                        return Some(cb);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn portal_node_escape_dismiss_enabled(bp: &NodeBlueprint) -> bool {
+        let NodeBlueprint::Element {
+            attributes,
+            children,
+            ..
+        } = bp
+        else {
+            return false;
+        };
+        for attr in attributes {
+            if let strata_dom::Attribute::Property { key, value } = attr {
+                if key == "data-portal-dismissable" {
+                    let v = value.trim();
+                    if v.eq_ignore_ascii_case("false")
+                        || v == "0"
+                        || v.eq_ignore_ascii_case("no")
+                        || v.eq_ignore_ascii_case("off")
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        }
+        Self::is_portal_backdrop_bp(bp) || children.iter().any(Self::is_portal_backdrop_bp)
+    }
+
+    /// Returns `true` when at least one visible Top-Layer portal carries an Escape-dismissable handler.
+    pub fn has_dismissable_portal(&self) -> bool {
+        let mut portals = Vec::new();
+        let mut scan_path = Vec::new();
+        Self::collect_top_layer_hover_portals(
+            &self.root_blueprint,
+            &self.layout_root,
+            &mut scan_path,
+            &mut portals,
+        );
+        portals.into_iter().rev().any(|(p_bp, _, _)| {
+            Self::portal_node_escape_dismiss_enabled(p_bp)
+                && Self::find_portal_dismiss_listener(p_bp, true).is_some()
+        })
+    }
+
+    /// Dismisses the topmost visible Top-Layer portal (LIFO stacking order) that exposes a dismiss
+    /// handler (`data-portal-dismissable="true"` or `data-portal-backdrop="true"`).
+    ///
+    /// Returns `true` when a portal dismiss callback was invoked so the caller consumes `Escape`
+    /// before propagating to lower portals, global shortcuts, or background input blur.
+    pub(crate) fn dismiss_topmost_portal_on_escape(&self) -> bool {
+        let mut portals = Vec::new();
+        let mut scan_path = Vec::new();
+        Self::collect_top_layer_hover_portals(
+            &self.root_blueprint,
+            &self.layout_root,
+            &mut scan_path,
+            &mut portals,
+        );
+        for (p_bp, _, _) in portals.into_iter().rev() {
+            if !Self::portal_node_escape_dismiss_enabled(p_bp) {
+                continue;
+            }
+            if let Some(cb) = Self::find_portal_dismiss_listener(p_bp, true) {
+                let mut ev = strata_dom::Event::new(strata_dom::EventType::KeyDown);
+                ev.key = "Escape".to_string();
+                cb(ev);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_autofocus_input_bp(bp: &NodeBlueprint) -> bool {
+        let NodeBlueprint::Element {
+            tag, attributes, ..
+        } = bp
+        else {
+            return false;
+        };
+        if !matches!(tag, Tag::Input | Tag::Textarea) {
+            return false;
+        }
+        let mut has_autofocus = false;
+        let mut is_disabled = false;
+        for attr in attributes {
+            if let strata_dom::Attribute::Property { key, value } = attr {
+                if key == "autofocus" {
+                    let v = value.trim();
+                    has_autofocus = !v.eq_ignore_ascii_case("false")
+                        && v != "0"
+                        && !v.eq_ignore_ascii_case("no")
+                        && !v.eq_ignore_ascii_case("off");
+                } else if key == "disabled" {
+                    let v = value.trim();
+                    is_disabled = !v.eq_ignore_ascii_case("false")
+                        && v != "0"
+                        && !v.eq_ignore_ascii_case("no")
+                        && !v.eq_ignore_ascii_case("off");
+                }
+            }
+        }
+        has_autofocus && !is_disabled
+    }
+
+    fn collect_mounted_autofocus_inputs(
+        blueprint: &NodeBlueprint,
+        layout: &LayoutNode,
+        parent_hash: u64,
+        child_index: usize,
+        cur_path: &mut Vec<usize>,
+        out: &mut Vec<(u64, Vec<usize>)>,
+        depth: usize,
+    ) {
+        if depth >= 256 || matches!(layout.style.display, strata_style::types::Display::None) {
+            return;
+        }
+        let node_id = super::animation::blueprint_node_identity_hash(
+            parent_hash,
+            child_index,
+            Some(blueprint),
+        );
+        if Self::is_autofocus_input_bp(blueprint) {
+            out.push((node_id, cur_path.clone()));
+        }
+        for (idx, child_bp, child_layout) in Self::paired_blueprint_children(blueprint, layout) {
+            cur_path.push(idx);
+            Self::collect_mounted_autofocus_inputs(
+                child_bp,
+                child_layout,
+                node_id,
+                idx,
+                cur_path,
+                out,
+                depth + 1,
+            );
+            cur_path.pop();
+        }
+    }
+
+    fn blur_active_input(&mut self) -> bool {
+        let Some(active) = self.active_focus.take() else {
+            return false;
+        };
+        if !active.is_multiline {
+            active.state.scroll_x.set(0.0);
+            if let Some(layout) = Self::find_layout_for_focus_mut(
+                &self.root_blueprint,
+                &mut self.layout_root,
+                active.input_index,
+                active.input_id.as_deref(),
+                active.entity_id,
+            ) {
+                layout.geometry.scroll_offset.x = 0.0;
+            }
+        }
+        active.state.is_focused.set(false);
+        let key = active
+            .input_id
+            .clone()
+            .unwrap_or_else(|| format!("input:{}", active.input_index));
+        self.input_states.insert(key.clone(), active.state.clone());
+        if let Some(prev_prop) = self.active_input_last_prop_value.take() {
+            self.input_last_prop_values.insert(key, prev_prop);
+        }
+        self.drag_selection_active = false;
+        self.last_click_info = None;
+        if let Some(ref blur_cb) = active.on_blur {
+            blur_cb(strata_dom::Event::new(strata_dom::EventType::Blur));
+        }
+        self.sync_active_input_layout();
+        true
+    }
+
+    fn activate_input_target(&mut self, target: InputHitTarget, cursor_at_end: bool) {
+        let target_key = target
+            .input_id
+            .clone()
+            .unwrap_or_else(|| format!("input:{}", target.input_index));
+
+        if let Some(ref active) = self.active_focus {
+            let current_key = active
+                .input_id
+                .clone()
+                .unwrap_or_else(|| format!("input:{}", active.input_index));
+            if current_key == target_key {
+                self.reset_caret_blink();
+                self.sync_active_input_layout_and_scroll_caret();
+                return;
+            }
+        }
+
+        self.blur_active_input();
+
+        let state = self.input_states.remove(&target_key).unwrap_or_else(|| {
+            strata_dom::text_input::TextInputState::with_text(&target.current_value)
+        });
+        let prev_saved_prop = self.input_last_prop_values.remove(&target_key);
+        let prop_changed_while_blurred = target.has_value_prop
+            && prev_saved_prop
+                .as_ref()
+                .is_some_and(|prev| prev != &target.current_value);
+        if prop_changed_while_blurred
+            || (state.text.get().is_empty() && !target.current_value.is_empty())
+        {
+            let new_char_len = target.current_value.chars().count();
+            state.text.set(target.current_value.clone());
+            state
+                .cursor_index
+                .set(state.cursor_index.get().min(new_char_len));
+            if new_char_len == 0 {
+                state.selection_anchor.set(None);
+                state.scroll_x.set(0.0);
+                state.scroll_y.set(0.0);
+            }
+        }
+
+        let char_len = state.text.get().chars().count();
+        if cursor_at_end {
+            state.cursor_index.set(char_len);
+        } else {
+            state
+                .cursor_index
+                .set(state.cursor_index.get().min(char_len));
+        }
+        state.selection_anchor.set(None);
+        state.is_focused.set(true);
+
+        if let Some(ref focus_cb) = target.on_focus {
+            focus_cb(strata_dom::Event::new(strata_dom::EventType::Focus));
+        }
+
+        self.active_input_last_prop_value = if target.has_value_prop {
+            Some(target.current_value)
+        } else {
+            None
+        };
+        self.active_focus = Some(ActiveInput {
+            input_index: target.input_index,
+            input_id: target.input_id,
+            entity_id: target.entity_id,
+            is_multiline: target.is_multiline,
+            state,
+            on_input: target.on_input,
+            on_change: target.on_change,
+            on_submit: target.on_submit,
+            on_blur: target.on_blur,
+        });
+        self.drag_selection_active = false;
+        self.reset_caret_blink();
+        self.sync_active_input_layout_and_scroll_caret();
+    }
+
+    /// Focuses the element at `path`, activating [`ActiveInput`] caret/IME state automatically
+    /// when targeting an `<input>` or `<textarea>` and updating `:focus`/`:focus-within` styles.
+    pub fn focus_node_at_path(&mut self, path: Vec<usize>) -> bool {
+        let chain = Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, &path);
+        if chain.is_empty()
+            || chain
+                .iter()
+                .any(|(_, ln)| matches!(ln.style.display, strata_style::types::Display::None))
+        {
+            return false;
+        }
+        let mut cur_path = Vec::new();
+        let mut counter = 0usize;
+        if let Some(target) = Self::find_input_target_at_path_guarded(
+            &self.root_blueprint,
+            &self.layout_root,
+            &path,
+            &mut cur_path,
+            &mut counter,
+            0,
+        ) {
+            self.activate_input_target(target, true);
+            let _ = self.set_focus_path(Some(path));
+            self.compile_display_list();
+            return true;
+        }
+        let blurred = self.blur_active_input();
+        let changed = self.set_focus_path(Some(path));
+        if blurred && !changed {
+            self.compile_display_list();
+        }
+        true
+    }
+
+    /// Programmatically focuses the element with `id="<id>"`, activating input caret/keyboard
+    /// state if it is an `<input>` or `<textarea>` and updating `:focus` styles.
+    pub fn focus_by_id(&mut self, id: &str) -> bool {
+        let mut path_buf = Vec::new();
+        let Some(path) = Self::find_element_path_by_id(
+            &self.root_blueprint,
+            &self.layout_root,
+            id,
+            &mut path_buf,
+        ) else {
+            return false;
+        };
+        self.focus_node_at_path(path)
+    }
+
+    /// Programmatically clears both text-input focus (`active_focus`) and DOM `:focus` state.
+    pub fn clear_focus(&mut self) -> bool {
+        let had_input = self.blur_active_input();
+        let had_path = self.set_focus_path(None);
+        if had_input && !had_path {
+            self.compile_display_list();
+        }
+        had_input || had_path
+    }
+
+    /// Drains any deferred focus requests queued via [`strata_dom::request_focus_by_id`] or
+    /// [`strata_dom::clear_focus`] and applies them against the current layout tree.
+    pub fn flush_pending_focus_commands(&mut self) -> bool {
+        if self.flushing_focus_commands {
+            return false;
+        }
+        let cmds = strata_dom::take_pending_focus_commands();
+        if cmds.is_empty() {
+            return false;
+        }
+        self.flushing_focus_commands = true;
+        let mut changed = false;
+        let has_pending_rebuild = strata_dom::reactive::has_dirty_signals();
+        for cmd in cmds {
+            match cmd {
+                strata_dom::ProgrammaticFocusCommand::FocusById { id } => {
+                    if self.focus_by_id(&id) {
+                        changed = true;
+                    } else if has_pending_rebuild {
+                        // Target element may be mounted by the upcoming signal-driven `update_view()`.
+                        strata_dom::request_focus_by_id(id);
+                    }
+                }
+                strata_dom::ProgrammaticFocusCommand::ClearFocus => {
+                    if self.clear_focus() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.flushing_focus_commands = false;
+        changed
+    }
+
+    /// Inspects newly mounted `<input autofocus />` / `<textarea autofocus />` elements and
+    /// activates focus on the first newly mounted candidate without stealing focus on subsequent
+    /// rebuilds once already seen.
+    pub(crate) fn apply_initial_mount_autofocus(&mut self) -> bool {
+        let mut mounted = Vec::new();
+        let mut cur_path = Vec::new();
+        Self::collect_mounted_autofocus_inputs(
+            &self.root_blueprint,
+            &self.layout_root,
+            0xcbf29ce484222325u64,
+            0,
+            &mut cur_path,
+            &mut mounted,
+            0,
+        );
+        let mut next_keys = std::collections::HashSet::with_capacity(mounted.len());
+        let mut newly_mounted_path: Option<Vec<usize>> = None;
+        for (key, path) in mounted {
+            next_keys.insert(key);
+            if !self.mounted_autofocus_keys.contains(&key) && newly_mounted_path.is_none() {
+                newly_mounted_path = Some(path);
+            }
+        }
+        self.mounted_autofocus_keys = next_keys;
+        if let Some(path) = newly_mounted_path {
+            self.focus_node_at_path(path)
+        } else {
+            false
+        }
     }
 
     /// Starts a native window move once the pointer travelled past the drag threshold.
@@ -3264,9 +3791,7 @@ impl AppRuntime {
         event_type: strata_dom::EventType,
         px: f32,
         py: f32,
-        data_transfer: &std::rc::Rc<
-            std::cell::RefCell<std::collections::HashMap<String, String>>,
-        >,
+        data_transfer: &std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
     ) -> (bool, bool) {
         if let Some((handler, target_box, _)) = Self::find_event_at_or_above_path(
             &self.root_blueprint,
@@ -3275,8 +3800,7 @@ impl AppRuntime {
             event_type,
         ) {
             let target_box_copy = *target_box;
-            let mut ev =
-                self.create_mouse_event(event_type, px, py, 0, 1, Some(&target_box_copy));
+            let mut ev = self.create_mouse_event(event_type, px, py, 0, 1, Some(&target_box_copy));
             ev.data_transfer = std::rc::Rc::clone(data_transfer);
             ev.data = data_transfer
                 .borrow()

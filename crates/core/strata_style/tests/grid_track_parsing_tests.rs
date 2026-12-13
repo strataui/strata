@@ -76,9 +76,39 @@ fn test_parse_strips_named_lines() {
 }
 
 #[test]
-fn test_parse_auto_fill_expands_once() {
-    let tracks = parse_grid_tracks("repeat(auto-fill, 80px)");
-    assert_eq!(tracks, vec![GridTrack::Px(80.0)]);
+fn test_parse_auto_fill_and_auto_fit_preserve_auto_repeat() {
+    let fill_tracks = parse_grid_tracks("repeat(auto-fill, 80px)");
+    assert_eq!(
+        fill_tracks,
+        vec![GridTrack::AutoRepeat(
+            GridAutoRepeatMode::AutoFill,
+            vec![GridTrack::Px(80.0)]
+        )]
+    );
+
+    let fit_tracks = parse_grid_tracks("repeat(auto-fit, minmax(160px, 1fr))");
+    assert_eq!(
+        fit_tracks,
+        vec![GridTrack::AutoRepeat(
+            GridAutoRepeatMode::AutoFit,
+            vec![GridTrack::MinMax(
+                GridTrackBreadth::Px(160.0),
+                GridTrackBreadth::Fr(1.0)
+            )]
+        )]
+    );
+
+    let tw = TailwindEngine::resolve_classes("grid grid-cols-[repeat(auto-fill,minmax(140px,1fr))]");
+    assert_eq!(
+        tw.grid_template_columns,
+        vec![GridTrack::AutoRepeat(
+            GridAutoRepeatMode::AutoFill,
+            vec![GridTrack::MinMax(
+                GridTrackBreadth::Px(140.0),
+                GridTrackBreadth::Fr(1.0)
+            )]
+        )]
+    );
 }
 
 #[test]

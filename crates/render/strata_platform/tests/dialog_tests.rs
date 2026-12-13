@@ -172,9 +172,12 @@ fn test_dialog_async_apis_deliver_mock_and_headless_responses() {
     )))));
     let saved = Arc::new(Mutex::new(None));
     let saved_cb = Arc::clone(&saved);
-    save_file_async(SaveFileOptions::new().with_default_name("export.json"), move |res| {
-        *saved_cb.lock().unwrap() = Some(res);
-    });
+    save_file_async(
+        SaveFileOptions::new().with_default_name("export.json"),
+        move |res| {
+            *saved_cb.lock().unwrap() = Some(res);
+        },
+    );
     assert_eq!(
         *saved.lock().unwrap(),
         Some(Some(PathBuf::from("/mock/async/export.json")))
@@ -206,4 +209,3 @@ fn test_dialog_async_apis_deliver_mock_and_headless_responses() {
         assert_eq!(*headless_res.lock().unwrap(), Some(None));
     }
 }
-

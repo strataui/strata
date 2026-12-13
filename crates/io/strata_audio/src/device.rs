@@ -1,8 +1,8 @@
 //! Hardware soundcard integration and real-time audio output stream via `cpal`.
 
+use crate::ring_buffer::Producer;
 #[cfg(feature = "hardware")]
 use crate::ring_buffer::{Consumer, SpscRingBuffer};
-use crate::ring_buffer::Producer;
 use crate::sample::AudioBuffer;
 #[cfg(feature = "hardware")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -256,9 +256,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
     #[cfg(feature = "hardware")]
     {
         let host = cpal::default_host();
-        let default_name = host
-            .default_input_device()
-            .and_then(|d| d.name().ok());
+        let default_name = host.default_input_device().and_then(|d| d.name().ok());
         let mut out = Vec::new();
         if let Ok(devices) = host.input_devices() {
             for dev in devices {
@@ -309,9 +307,7 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
     #[cfg(feature = "hardware")]
     {
         let host = cpal::default_host();
-        let default_name = host
-            .default_output_device()
-            .and_then(|d| d.name().ok());
+        let default_name = host.default_output_device().and_then(|d| d.name().ok());
         let mut out = Vec::new();
         if let Ok(devices) = host.output_devices() {
             for dev in devices {
@@ -570,8 +566,9 @@ impl AudioHardwareStream {
                     AudioError::DeviceNotFound(format!("Output device '{wanted}' not found"))
                 })?
         } else {
-            host.default_output_device()
-                .ok_or_else(|| AudioError::DeviceNotFound("No default output device on host".into()))?
+            host.default_output_device().ok_or_else(|| {
+                AudioError::DeviceNotFound("No default output device on host".into())
+            })?
         };
 
         let device_name = device

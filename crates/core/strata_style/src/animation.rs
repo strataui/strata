@@ -774,6 +774,20 @@ impl AnimationManager {
             .collect()
     }
 
+    /// Returns all node IDs currently driven by at least one unfinished keyframe animation.
+    pub fn active_node_ids(&self) -> Vec<u64> {
+        self.node_animations
+            .iter()
+            .filter_map(|(&node_id, list)| {
+                if list.iter().any(|a| !a.is_finished) {
+                    Some(node_id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Returns true if there are any active time-based animations (requiring continuous timer ticks).
     pub fn has_time_based_animations(&self) -> bool {
         self.node_animations.values().any(|list| {

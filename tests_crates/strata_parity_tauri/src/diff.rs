@@ -188,7 +188,12 @@ pub fn compare_images_detailed(
     let raw_reference = crop_rgba(&reference, width, height);
     let raw_candidate = crop_rgba(&candidate, width, height);
 
-    let ssim_score = compute_rgba_ssim(&raw_reference, &raw_candidate, width as usize, height as usize);
+    let ssim_score = compute_rgba_ssim(
+        &raw_reference,
+        &raw_candidate,
+        width as usize,
+        height as usize,
+    );
 
     for y in 0..height {
         for x in 0..width {

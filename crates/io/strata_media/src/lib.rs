@@ -15,8 +15,7 @@ pub use pixel_format::{
     PixelFormat, VideoFrame,
 };
 pub use screen_capture::{
-    list_screen_sources, MockScreenCapture, ScreenCaptureConfig, ScreenSourceInfo,
-    ScreenSourceKind,
+    list_screen_sources, MockScreenCapture, ScreenCaptureConfig, ScreenSourceInfo, ScreenSourceKind,
 };
 pub use video_player::{
     AvClock, FrameSequenceDecoder, FrameSyncDecision, VideoDecoder, VideoPlayer,

@@ -187,9 +187,7 @@ fn test_pointer_capture_survives_sibling_overlay_insert_and_remove_by_id() {
                         strata_dom::Attribute::event_listener(
                             strata_dom::EventType::MouseMove,
                             move |ev: Event| {
-                                log_ov_move
-                                    .borrow_mut()
-                                    .push(("overlay-move", ev.client_x));
+                                log_ov_move.borrow_mut().push(("overlay-move", ev.client_x));
                             },
                         ),
                         strata_dom::Attribute::event_listener(
@@ -252,7 +250,10 @@ fn test_pointer_capture_survives_sibling_overlay_insert_and_remove_by_id() {
     // 1. Press on #split-divider at index [0]
     assert!(runtime.dispatch_pointer_down(50.0, 100.0));
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[0usize][..])
     );
 
@@ -260,7 +261,10 @@ fn test_pointer_capture_survives_sibling_overlay_insert_and_remove_by_id() {
     show_overlay.set(true);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[1usize][..])
     );
 
@@ -271,7 +275,10 @@ fn test_pointer_capture_survives_sibling_overlay_insert_and_remove_by_id() {
     show_overlay.set(false);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[0usize][..])
     );
 
@@ -370,7 +377,10 @@ fn test_pointer_capture_survives_sibling_shift_by_key_and_ancestor_key() {
     // Press inside unkeyed header at [0, 0]
     assert!(runtime.dispatch_pointer_down(40.0, 20.0));
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[0usize, 0usize][..])
     );
 
@@ -378,7 +388,10 @@ fn test_pointer_capture_survives_sibling_shift_by_key_and_ancestor_key() {
     show_ghost.set(true);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[1usize, 0usize][..])
     );
 
@@ -461,7 +474,10 @@ fn test_pointer_capture_survives_sibling_shift_by_entity_id() {
     show_overlay.set(true);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[1usize][..])
     );
 
@@ -620,9 +636,11 @@ fn test_unmount_clears_capture_without_misrouting_and_guarantees_global_pointer_
                     strata_dom::Attribute::event_listener(
                         strata_dom::EventType::MouseMove,
                         move |ev: Event| {
-                            log_other_move
-                                .borrow_mut()
-                                .push(("neighbor-move", ev.client_x, ev.button));
+                            log_other_move.borrow_mut().push((
+                                "neighbor-move",
+                                ev.client_x,
+                                ev.button,
+                            ));
                         },
                     ),
                     strata_dom::Attribute::event_listener(
@@ -885,7 +903,10 @@ fn test_pointer_capture_survives_unkeyed_descendant_shift_under_identified_paren
     // 1. Capture unkeyed header at [0, 0]
     assert!(runtime.dispatch_pointer_down(40.0, 20.0));
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[0usize, 0usize][..])
     );
 
@@ -893,7 +914,10 @@ fn test_pointer_capture_survives_unkeyed_descendant_shift_under_identified_paren
     show_overlay.set(true);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[1usize, 0usize][..])
     );
     assert!(runtime.dispatch_pointer_move(300.0, 150.0));
@@ -902,7 +926,10 @@ fn test_pointer_capture_survives_unkeyed_descendant_shift_under_identified_paren
     show_overlay.set(false);
     runtime.update_view(build_view());
     assert_eq!(
-        runtime.pointer_capture_target.as_ref().map(|c| c.path.as_slice()),
+        runtime
+            .pointer_capture_target
+            .as_ref()
+            .map(|c| c.path.as_slice()),
         Some(&[0usize, 0usize][..])
     );
     assert!(runtime.dispatch_pointer_move(450.0, 220.0));
@@ -921,7 +948,8 @@ fn test_pointer_capture_survives_unkeyed_descendant_shift_under_identified_paren
 }
 
 #[test]
-fn test_unmounting_captured_subtree_delivers_lostpointercapture_and_rebuilds_on_global_pointer_up() {
+fn test_unmounting_captured_subtree_delivers_lostpointercapture_and_rebuilds_on_global_pointer_up()
+{
     let mounted = strata_dom::Signal::new(true);
     let lost_reasons: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
     let non_signal_drag_active = Rc::new(std::cell::Cell::new(false));
@@ -1091,7 +1119,8 @@ fn test_directional_resize_cursors_tailwind_and_inline_css_hit_test() {
 
     for (idx, exp) in expected.iter().enumerate() {
         let x = idx as f32 * 50.0 + 25.0;
-        let got = AppRuntime::hit_test_cursor(&runtime.root_blueprint, &runtime.layout_root, x, 50.0);
+        let got =
+            AppRuntime::hit_test_cursor(&runtime.root_blueprint, &runtime.layout_root, x, 50.0);
         assert_eq!(got, *exp, "slot #{idx} at x={x} should resolve {:?}", exp);
     }
 }
@@ -1258,7 +1287,10 @@ fn test_strata_dom_current_cursor_override_takes_precedence_in_resolved_cursor_a
     strata_dom::set_current_cursor(strata_dom::CursorIcon::NwseResize);
     runtime.step_event(&PlatformEvent::MouseMove { x: 300.0, y: 50.0 });
     assert_eq!(runtime.current_cursor, PlatCursor::ResizeNw);
-    assert_eq!(runtime.resolved_cursor_at(300.0, 50.0), PlatCursor::ResizeNw);
+    assert_eq!(
+        runtime.resolved_cursor_at(300.0, 50.0),
+        PlatCursor::ResizeNw
+    );
 
     // Clearing override returns control to active pointer capture (button -> Pointer)
     strata_dom::clear_cursor_override();
@@ -1282,7 +1314,10 @@ fn test_strata_dom_current_cursor_override_takes_precedence_in_resolved_cursor_a
 
     resizing.set(true);
     assert_eq!(runtime.resolved_cursor_at(50.0, 50.0), PlatCursor::ResizeNe);
-    assert_eq!(runtime.resolved_cursor_at(300.0, 50.0), PlatCursor::ResizeNe);
+    assert_eq!(
+        runtime.resolved_cursor_at(300.0, 50.0),
+        PlatCursor::ResizeNe
+    );
 
     resizing.set(false);
     assert_eq!(runtime.resolved_cursor_at(50.0, 50.0), PlatCursor::Pointer);
@@ -1302,7 +1337,13 @@ fn test_wheel_event_honors_active_pointer_capture_over_sibling_panel() {
 
     let root = strata_dom::NodeBlueprint::Element {
         tag: strata_dom::Tag::Div,
-        classes: vec!["flex".into(), "flex-row".into(), "w-[600px]".into(), "h-[400px]".into()].into(),
+        classes: vec![
+            "flex".into(),
+            "flex-row".into(),
+            "w-[600px]".into(),
+            "h-[400px]".into(),
+        ]
+        .into(),
         attributes: Vec::new(),
         children: vec![
             strata_dom::NodeBlueprint::Element {
@@ -1368,7 +1409,10 @@ fn test_wheel_event_honors_active_pointer_capture_over_sibling_panel() {
         std::time::Duration::from_millis(16),
     );
     assert!(handled);
-    assert!(!scrolled, "captured Canvas3D must not leak wheel into sibling scrollbar");
+    assert!(
+        !scrolled,
+        "captured Canvas3D must not leak wheel into sibling scrollbar"
+    );
     assert_eq!(*canvas_wheels.borrow(), vec![-64.0, 64.0]);
     assert!(sidebar_wheels.borrow().is_empty());
 

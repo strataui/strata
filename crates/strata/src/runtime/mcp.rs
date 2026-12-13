@@ -146,13 +146,14 @@ impl AppRuntime {
             }
         } else if button == strata_platform::MouseButton::Middle {
             self.record_pending_click(btn_idx, px, py);
-            if self.dispatch_pointer_down_action_with_button_and_modifiers(
-                px,
-                py,
-                btn_idx,
-                strata_platform::Modifiers::default(),
-            )
-            .is_handled()
+            if self
+                .dispatch_pointer_down_action_with_button_and_modifiers(
+                    px,
+                    py,
+                    btn_idx,
+                    strata_platform::Modifiers::default(),
+                )
+                .is_handled()
             {
                 let retained_only = !signals_before
                     && !strata_dom::reactive::has_dirty_signals()
@@ -633,10 +634,8 @@ impl AppRuntime {
                         found
                     };
 
-                if let Some((
-                    NodeBlueprint::Element { attributes, .. },
-                    meta_layout,
-                )) = meta_source.take()
+                if let Some((NodeBlueprint::Element { attributes, .. }, meta_layout)) =
+                    meta_source.take()
                 {
                     for attr in attributes {
                         if let strata_dom::Attribute::Property { key, value } = attr {

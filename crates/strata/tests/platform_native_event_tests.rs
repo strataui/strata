@@ -638,7 +638,14 @@ fn test_canvas3d_pointer_events_none_overlay_fast_path_and_hover_reconcile() {
 fn test_reconcile_preserves_and_propagates_inherited_text_color() {
     use strata_render::compositor::DrawCommand;
 
-    let build = |cls: &str, r: u8, g: u8, b: u8, alpha: &str, label: &str, with_dot: bool| -> View {
+    let build = |cls: &str,
+                 r: u8,
+                 g: u8,
+                 b: u8,
+                 alpha: &str,
+                 label: &str,
+                 with_dot: bool|
+     -> View {
         let style_str = format!(
             "left: 120px; top: 80px; background-color: rgba(0,0,0,0.25); color: rgba({r},{g},{b},{alpha}); font-size: 13px;"
         );
@@ -682,7 +689,15 @@ fn test_reconcile_preserves_and_propagates_inherited_text_color() {
 
     // 1. Start near horizon (faint white alpha=0.05) with Continent class.
     let mut rt = AppRuntime::new(
-        build("font-semibold tracking-widest", 255, 255, 255, "0.05", "EUROPE", false),
+        build(
+            "font-semibold tracking-widest",
+            255,
+            255,
+            255,
+            "0.05",
+            "EUROPE",
+            false,
+        ),
         1440.0,
         900.0,
         1.0,
@@ -753,4 +768,3 @@ fn test_reconcile_preserves_and_propagates_inherited_text_color() {
         assert!(c.a > 220);
     }
 }
-

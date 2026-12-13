@@ -76,7 +76,8 @@ fn test_directory_watcher_detects_src_and_ignores_target() {
 #[test]
 fn test_hmr_ipc_server_client_roundtrip() {
     #[cfg(unix)]
-    let sock = std::path::PathBuf::from("/tmp").join(format!("s_hmr_ipc_{}.sock", std::process::id()));
+    let sock =
+        std::path::PathBuf::from("/tmp").join(format!("s_hmr_ipc_{}.sock", std::process::id()));
     #[cfg(not(unix))]
     let sock = std::env::temp_dir().join(format!("s_hmr_ipc_{}.sock", std::process::id()));
     let notified = Arc::new(AtomicBool::new(false));
@@ -126,7 +127,10 @@ fn test_hmr_ipc_server_client_roundtrip() {
 
     let client = HmrIpcClient::new(&sock);
     assert_eq!(client.ping().unwrap(), 3);
-    assert!(notified.load(Ordering::SeqCst), "on_notify wake hook must fire");
+    assert!(
+        notified.load(Ordering::SeqCst),
+        "on_notify wake hook must fire"
+    );
 
     let ack = client
         .apply_patch(std::path::Path::new("/tmp/fake.so"), 4, 150)

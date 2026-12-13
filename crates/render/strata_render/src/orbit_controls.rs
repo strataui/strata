@@ -562,8 +562,14 @@ mod tests {
         );
         horiz.enable_damping = false;
         horiz.pan_by(0.0, 100.0, 800.0, 600.0, 60.0);
-        assert!(horiz.target.z.abs() > 0.1, "Z-up vertical pan should shift Z");
-        assert!(horiz.target.y.abs() < 1e-4, "Z-up vertical pan should not drift Y");
+        assert!(
+            horiz.target.z.abs() > 0.1,
+            "Z-up vertical pan should shift Z"
+        );
+        assert!(
+            horiz.target.y.abs() < 1e-4,
+            "Z-up vertical pan should not drift Y"
+        );
     }
 
     #[test]

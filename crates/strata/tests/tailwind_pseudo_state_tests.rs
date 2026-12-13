@@ -58,7 +58,8 @@ fn test_tailwind_engine_pseudo_state_resolution() {
 
     // 6. group-hover state (`hidden group-hover:flex`)
     let tip_classes = "hidden group-hover:flex";
-    let style_tip_off = TailwindEngine::resolve_classes_with_pseudo_state(tip_classes, &state_default);
+    let style_tip_off =
+        TailwindEngine::resolve_classes_with_pseudo_state(tip_classes, &state_default);
     assert_eq!(style_tip_off.display, strata_style::types::Display::None);
     let state_gh = PseudoState {
         is_group_hovered: true,
@@ -283,4 +284,3 @@ fn test_native_hover_tooltip_for_title_and_alt_attributes() {
     assert!(!runtime.hover_tooltip_visible);
     assert!(!has_text(&runtime, "Toggle Terrain Wireframe"));
 }
-

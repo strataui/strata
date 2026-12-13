@@ -1,6 +1,7 @@
 //! Phase 2 integration tests: full-duplex capture, A-weighted SPL metering, hot-plug device
 //! monitoring, pure-Rust WAV encoding/decoding, and reactive Strata audio hooks.
 
+use std::f32::consts::PI;
 use strata_audio::capture::{
     clear_latest_ambient_spl_dba, latest_ambient_spl_dba, AudioInputConfig, MockAudioInput,
 };
@@ -10,7 +11,6 @@ use strata_audio::device::{
 };
 use strata_audio::sample::AudioBuffer;
 use strata_audio::wav::{decode_wav_bytes, encode_wav_bytes, WavSampleFormat, WavWriter};
-use std::f32::consts::PI;
 
 fn make_stereo_sine(sample_rate: u32, frames: usize, freq_l: f32, freq_r: f32) -> AudioBuffer {
     let mut left = Vec::with_capacity(frames);
@@ -113,10 +113,26 @@ fn test_mock_microphone_capture_metering_spl_and_inline_processor() {
     mic.inject_sine(1_000.0, 0.8, 1024);
 
     let snap = mic.meter().snapshot();
-    assert!(snap.rms > 0.25 && snap.rms < 0.32, "unexpected rms: {}", snap.rms);
-    assert!(snap.peak > 0.38 && snap.peak < 0.42, "unexpected peak: {}", snap.peak);
-    assert!(snap.dbfs > -13.0 && snap.dbfs < -9.0, "unexpected dbfs: {}", snap.dbfs);
-    assert!(snap.spl_dba > 70.0 && snap.spl_dba < 90.0, "unexpected spl: {}", snap.spl_dba);
+    assert!(
+        snap.rms > 0.25 && snap.rms < 0.32,
+        "unexpected rms: {}",
+        snap.rms
+    );
+    assert!(
+        snap.peak > 0.38 && snap.peak < 0.42,
+        "unexpected peak: {}",
+        snap.peak
+    );
+    assert!(
+        snap.dbfs > -13.0 && snap.dbfs < -9.0,
+        "unexpected dbfs: {}",
+        snap.dbfs
+    );
+    assert!(
+        snap.spl_dba > 70.0 && snap.spl_dba < 90.0,
+        "unexpected spl: {}",
+        snap.spl_dba
+    );
     assert!(!snap.clipped);
     assert!(latest_ambient_spl_dba().is_some());
 

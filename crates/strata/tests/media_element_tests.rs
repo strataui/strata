@@ -16,13 +16,19 @@ fn test_rsx_audio_and_video_tags_and_media_host_reconciliation() {
     host.sync_from_view(&view);
 
     assert_eq!(host.elements().len(), 2);
-    let audio = host.elements().get("bg-music").expect("missing audio element");
+    let audio = host
+        .elements()
+        .get("bg-music")
+        .expect("missing audio element");
     assert_eq!(audio.kind, MediaElementKind::Audio);
     assert!(audio.looping);
     assert!(audio.controls);
     assert!((audio.volume - 0.75).abs() < 1e-5);
 
-    let video = host.elements().get("cam-feed").expect("missing video element");
+    let video = host
+        .elements()
+        .get("cam-feed")
+        .expect("missing video element");
     assert_eq!(video.kind, MediaElementKind::Video);
     assert_eq!(video.camera.as_deref(), Some("default"));
     assert!(video.autoplay);

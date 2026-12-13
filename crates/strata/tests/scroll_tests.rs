@@ -509,12 +509,7 @@ fn test_onscroll_event_and_programmatic_scroll_to_bottom_and_scroll_into_view() 
     let observed_scroll = Rc::new(RefCell::new((0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64)));
     let observed_clone = Rc::clone(&observed_scroll);
     let on_scroll = move |e: Event| {
-        *observed_clone.borrow_mut() = (
-            e.scroll_top,
-            e.scroll_height,
-            e.client_height,
-            e.delta_y,
-        );
+        *observed_clone.borrow_mut() = (e.scroll_top, e.scroll_height, e.client_height, e.delta_y);
     };
 
     let mut runtime = AppRuntime::new(
@@ -949,9 +944,13 @@ fn test_smooth_scroll_continuous_deltas_no_runaway_flick_and_zero_delta_skips_re
     );
 
     // Settle and verify scrolled child bounds moved while sibling panel stays unaffected.
-    runtime.poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
+    runtime
+        .poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
     assert!((runtime.active_scrollbars[0].scroll_y - expected_sum).abs() < 0.05);
-    let scrolled_y = runtime.layout_root.children[0].children[0].geometry.border_box.y;
+    let scrolled_y = runtime.layout_root.children[0].children[0]
+        .geometry
+        .border_box
+        .y;
     assert!((scrolled_y + expected_sum).abs() < 0.1);
     assert_eq!(runtime.layout_root.children[1].geometry.border_box.x, 400.0);
 
@@ -1027,7 +1026,10 @@ fn wheel_over_canvas3d_or_covering_modal_does_not_scroll_unrelated_dock() {
 
     // Wheel over #dock-body below Canvas3D DOES scroll #dock-scroll.
     let scrolled_body = rt.dispatch_scroll(100.0, 220.0, 0.0, 60.0);
-    assert!(scrolled_body, "wheel over #dock-body must scroll #dock-scroll");
+    assert!(
+        scrolled_body,
+        "wheel over #dock-body must scroll #dock-scroll"
+    );
     assert!((rt.active_scrollbars[0].scroll_y - 60.0).abs() < 0.1);
 
     // 2. Non-scrollable overlay covering #dock-scroll blocks wheel fallthrough to underlying dock.
@@ -1264,7 +1266,9 @@ fn test_smooth_scroll_frame_zero_immediate_step_and_stable_id_across_sibling_ins
 
     // 3. Unmounting `#stable-scroller` mid-scroll must cleanly drop the tracker on next poll.
     rt.update_view(build(false, false));
-    assert!(!rt.poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(16)));
+    assert!(
+        !rt.poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(16))
+    );
     assert!(
         rt.active_smooth_scroll.is_none(),
         "Tracker must be pruned cleanly when its scroll container unmounts"
@@ -1307,7 +1311,11 @@ fn test_vsync_aligned_scroll_eliminates_frame0_jump_phase_collision_hitch_and_ha
     let t_vblank1 = t_scroll + std::time::Duration::from_millis(1);
     assert!(rt.poll_smooth_scroll_at(t_vblank1));
     let y1 = rt.scroll_offset_by_id("smooth-list").1;
-    assert_eq!(y1.fract(), 0.0, "Visual scroll offset must snap to exact device pixels");
+    assert_eq!(
+        y1.fract(),
+        0.0,
+        "Visual scroll offset must snap to exact device pixels"
+    );
     assert!(
         (2.0..=5.0).contains(&y1),
         "First 144 Hz VBlank step should be smooth ~2-4 px, got {y1}"
@@ -1430,7 +1438,12 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
     for i in 0..40 {
         rows.push(NodeBlueprint::element(
             Tag::Div,
-            vec!["h-[28px]".into(), "w-full".into(), "shrink-0".into(), "px-2".into()],
+            vec![
+                "h-[28px]".into(),
+                "w-full".into(),
+                "shrink-0".into(),
+                "px-2".into(),
+            ],
             vec![],
             vec![NodeBlueprint::text(format!("Telemetry Entry #{i:02}"))],
         ));
@@ -1445,7 +1458,12 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
 
     let view = View::new(NodeBlueprint::element(
         Tag::Div,
-        vec!["w-full".into(), "h-full".into(), "relative".into(), "bg-slate-950".into()],
+        vec![
+            "w-full".into(),
+            "h-full".into(),
+            "relative".into(),
+            "bg-slate-950".into(),
+        ],
         vec![],
         vec![
             NodeBlueprint::element(
@@ -1479,7 +1497,12 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
             ),
             NodeBlueprint::element(
                 Tag::Div,
-                vec!["fixed".into(), "bottom-4".into(), "right-4".into(), "z-20".into()],
+                vec![
+                    "fixed".into(),
+                    "bottom-4".into(),
+                    "right-4".into(),
+                    "z-20".into(),
+                ],
                 vec![],
                 vec![NodeBlueprint::text("HUD OK")],
             ),
@@ -1500,7 +1523,10 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
         rt.scroll_display_list_patches, 1,
         "Scroll tick must splice ONLY the scrolled container's display-list slot without a full recompile"
     );
-    assert!(!rt.is_paint_dirty(), "In-place scroll splice must keep paint_dirty == false");
+    assert!(
+        !rt.is_paint_dirty(),
+        "In-place scroll splice must keep paint_dirty == false"
+    );
     assert_eq!(rt.display_list_generation(), initial_gen + 1);
 
     // Must emit a pixel-exact ScrollBlitHint for Cairo surface row-shifting.
@@ -1534,9 +1560,3 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
         "Scroll-patched display list must match a fresh full compile_display_list() exactly"
     );
 }
-
-
-
-
-
-

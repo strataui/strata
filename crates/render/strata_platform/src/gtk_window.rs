@@ -1332,15 +1332,36 @@ pub fn blend_mode_to_cairo_operator(mode: strata_style::types::BlendMode) -> cai
     }
 }
 
-///// One rasterized 3D viewport frame, keyed by scene identity, retained generations, and pixel size.
+///// One rasterized 3D viewport frame, keyed by stable retained handle ID (or scene Arc pointer), retained generations, and pixel size.
 struct Viewport3DCacheEntry {
     /// Held so the allocation, and therefore the pointer identity, stays valid.
     scene: std::sync::Arc<strata_render::scene3d::Scene3D>,
+    /// Stable [`RetainedScene3D::identity_id`] when the scene carries a retained handle, allowing
+    /// cache hits even when a fresh wrapper `Arc<Scene3D>` is built across ancestor reparenting.
+    retained_id: Option<usize>,
     generations: (u64, u64, u64),
     width: usize,
     height: usize,
     is_half_res: bool,
     surface: cairo::ImageSurface,
+}
+
+#[inline]
+fn scene_retained_id(scene: &strata_render::scene3d::Scene3D) -> Option<usize> {
+    scene.retained_handle().map(|h| h.identity_id())
+}
+
+#[inline]
+fn cache_entry_matches_scene(
+    entry: &Viewport3DCacheEntry,
+    scene: &std::sync::Arc<strata_render::scene3d::Scene3D>,
+    retained_id: Option<usize>,
+) -> bool {
+    if let (Some(a), Some(b)) = (entry.retained_id, retained_id) {
+        a == b
+    } else {
+        std::sync::Arc::ptr_eq(&entry.scene, scene)
+    }
 }
 
 #[inline]
@@ -1497,13 +1518,14 @@ fn viewport_3d_surface_with_fallback(
 ) -> Option<Viewport3DSurfaceResult> {
     let now = std::time::Instant::now();
     let gens = scene_retained_generations(scene);
+    let retained_id = scene_retained_id(scene);
     let is_gpu_retained = scene.retained_handle().is_some() || scene.retained_terrain().is_some();
 
     // 1. Exact full-res cache hit.
     let exact_hit = VIEWPORT_3D_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let idx = cache.iter().position(|e| {
-            std::sync::Arc::ptr_eq(&e.scene, scene)
+            cache_entry_matches_scene(e, scene, retained_id)
                 && e.generations == gens
                 && e.width == w
                 && e.height == h
@@ -1524,7 +1546,7 @@ fn viewport_3d_surface_with_fallback(
         return exact_hit;
     }
 
-    // 2. Interactive resize fallback: same Arc<Scene3D> + generations at a different cached size.
+    // 2. Interactive resize fallback: same scene identity + generations at a different cached size.
     if allow_interactive_fallback {
         let debounce_elapsed = VIEWPORT_3D_RESIZE_DEBOUNCE.with(|d| {
             let cur = d.get();
@@ -1553,7 +1575,9 @@ fn viewport_3d_surface_with_fallback(
                 cache
                     .iter()
                     .rev()
-                    .find(|e| std::sync::Arc::ptr_eq(&e.scene, scene) && e.generations == gens)
+                    .find(|e| {
+                        cache_entry_matches_scene(e, scene, retained_id) && e.generations == gens
+                    })
                     .map(|e| Viewport3DSurfaceResult {
                         surface: e.surface.clone(),
                         src_width: e.width,
@@ -1596,6 +1620,7 @@ fn viewport_3d_surface_with_fallback(
         }
         cache.push(Viewport3DCacheEntry {
             scene: std::sync::Arc::clone(scene),
+            retained_id,
             generations: gens,
             width: raster_w,
             height: raster_h,
@@ -2738,12 +2763,25 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                                 layout.set_alignment(pango::Alignment::Left);
                                 layout.set_justify(false);
                                 layout.set_spacing(0);
+                                let primary_family = font_family
+                                    .split(',')
+                                    .next()
+                                    .map(str::trim)
+                                    .map(|s| s.trim_matches(|c| c == '\'' || c == '"'))
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("sans-serif");
+                                let family_atom = strata_primitives::atom::intern(primary_family);
+                                let mono = strata_layout::text::is_monospace_family(family_atom)
+                                    || font_family.to_ascii_lowercase().contains("mono");
                                 let mut font_desc = pango::FontDescription::new();
-                                font_desc.set_family(font_family);
+                                let resolved_family = resolved_font_family(family_atom, mono);
+                                font_desc.set_family(&resolved_family);
                                 font_desc.set_absolute_size(
                                     (*font_size as f64).max(1.0) * pango::SCALE as f64,
                                 );
-                                font_desc.set_weight(pango::Weight::__Unknown(*font_weight as i32));
+                                font_desc.set_weight(pango_weight(
+                                    strata_style::types::FontWeight::from_u16(*font_weight),
+                                ));
                                 font_desc.set_style(if *italic {
                                     pango::Style::Italic
                                 } else {
@@ -2828,6 +2866,8 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                 path_data,
                 stroke_color,
                 fill_color,
+                fill_gradient,
+                stroke_gradient,
                 stroke_width,
                 stroke_linecap,
                 stroke_linejoin,
@@ -2850,49 +2890,115 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                     }
                     cairo_interpret_svg_path(cr, path_data);
 
-                    if let Some(fill) = fill_color {
+                    let build_svg_grad = |grad: &strata_render::SvgLinearGradient| -> Option<cairo::LinearGradient> {
+                        if grad.stops.is_empty() {
+                            return None;
+                        }
+                        let (gx1, gy1, gx2, gy2) = match grad.units {
+                            strata_render::SvgGradientUnits::ObjectBoundingBox => {
+                                let (px0, py0, px1, py1) = cr
+                                    .path_extents()
+                                    .unwrap_or((0.0, 0.0, view_box.0 as f64, view_box.1 as f64));
+                                let pw = (px1 - px0).max(1e-6);
+                                let ph = (py1 - py0).max(1e-6);
+                                (
+                                    px0 + grad.x1 as f64 * pw,
+                                    py0 + grad.y1 as f64 * ph,
+                                    px0 + grad.x2 as f64 * pw,
+                                    py0 + grad.y2 as f64 * ph,
+                                )
+                            }
+                            strata_render::SvgGradientUnits::UserSpaceOnUse => (
+                                grad.x1 as f64,
+                                grad.y1 as f64,
+                                grad.x2 as f64,
+                                grad.y2 as f64,
+                            ),
+                        };
+                        let pat = cairo::LinearGradient::new(gx1, gy1, gx2, gy2);
+                        pat.set_extend(match grad.spread {
+                            strata_render::SvgSpreadMethod::Pad => cairo::Extend::Pad,
+                            strata_render::SvgSpreadMethod::Reflect => cairo::Extend::Reflect,
+                            strata_render::SvgSpreadMethod::Repeat => cairo::Extend::Repeat,
+                        });
+                        for stop in &grad.stops {
+                            pat.add_color_stop_rgba(
+                                stop.offset as f64,
+                                stop.color.r() as f64,
+                                stop.color.g() as f64,
+                                stop.color.b() as f64,
+                                stop.color.a() as f64,
+                            );
+                        }
+                        Some(pat)
+                    };
+
+                    let has_stroke = stroke_color.is_some()
+                        || stroke_gradient.as_ref().is_some_and(|g| !g.stops.is_empty());
+
+                    if let Some(grad) = fill_gradient {
+                        if let Some(pat) = build_svg_grad(grad) {
+                            let _ = cr.set_source(&pat);
+                            if has_stroke {
+                                let _ = cr.fill_preserve();
+                            } else {
+                                let _ = cr.fill();
+                            }
+                        }
+                    } else if let Some(fill) = fill_color {
                         cr.set_source_rgba(
                             fill.r() as f64,
                             fill.g() as f64,
                             fill.b() as f64,
                             fill.a() as f64,
                         );
-                        if stroke_color.is_some() {
+                        if has_stroke {
                             let _ = cr.fill_preserve();
                         } else {
                             let _ = cr.fill();
                         }
                     }
-                    if let Some(stroke) = stroke_color {
-                        cr.set_source_rgba(
-                            stroke.r() as f64,
-                            stroke.g() as f64,
-                            stroke.b() as f64,
-                            stroke.a() as f64,
-                        );
-                        cr.set_line_width(*stroke_width as f64);
-
-                        match stroke_linecap {
-                            StrokeLineCap::Butt => cr.set_line_cap(cairo::LineCap::Butt),
-                            StrokeLineCap::Round => cr.set_line_cap(cairo::LineCap::Round),
-                            StrokeLineCap::Square => cr.set_line_cap(cairo::LineCap::Square),
+                    if has_stroke {
+                        let mut stroke_source_ready = false;
+                        if let Some(grad) = stroke_gradient {
+                            if let Some(pat) = build_svg_grad(grad) {
+                                let _ = cr.set_source(&pat);
+                                stroke_source_ready = true;
+                            }
+                        } else if let Some(stroke) = stroke_color {
+                            cr.set_source_rgba(
+                                stroke.r() as f64,
+                                stroke.g() as f64,
+                                stroke.b() as f64,
+                                stroke.a() as f64,
+                            );
+                            stroke_source_ready = true;
                         }
+                        if stroke_source_ready {
+                            cr.set_line_width(*stroke_width as f64);
 
-                        match stroke_linejoin {
-                            StrokeLineJoin::Miter => cr.set_line_join(cairo::LineJoin::Miter),
-                            StrokeLineJoin::Round => cr.set_line_join(cairo::LineJoin::Round),
-                            StrokeLineJoin::Bevel => cr.set_line_join(cairo::LineJoin::Bevel),
+                            match stroke_linecap {
+                                StrokeLineCap::Butt => cr.set_line_cap(cairo::LineCap::Butt),
+                                StrokeLineCap::Round => cr.set_line_cap(cairo::LineCap::Round),
+                                StrokeLineCap::Square => cr.set_line_cap(cairo::LineCap::Square),
+                            }
+
+                            match stroke_linejoin {
+                                StrokeLineJoin::Miter => cr.set_line_join(cairo::LineJoin::Miter),
+                                StrokeLineJoin::Round => cr.set_line_join(cairo::LineJoin::Round),
+                                StrokeLineJoin::Bevel => cr.set_line_join(cairo::LineJoin::Bevel),
+                            }
+
+                            if !stroke_dasharray.is_empty() {
+                                let dashes: Vec<f64> =
+                                    stroke_dasharray.iter().map(|&d| d as f64).collect();
+                                cr.set_dash(&dashes, 0.0);
+                            } else {
+                                cr.set_dash(&[], 0.0);
+                            }
+
+                            let _ = cr.stroke();
                         }
-
-                        if !stroke_dasharray.is_empty() {
-                            let dashes: Vec<f64> =
-                                stroke_dasharray.iter().map(|&d| d as f64).collect();
-                            cr.set_dash(&dashes, 0.0);
-                        } else {
-                            cr.set_dash(&[], 0.0);
-                        }
-
-                        let _ = cr.stroke();
                     }
                     let _ = cr.restore();
                 }
@@ -3853,6 +3959,58 @@ thread_local! {
     static ACTIVE_PRESENT_MODE: std::cell::Cell<crate::surface::PresentMode> = const { std::cell::Cell::new(crate::surface::PresentMode::Fifo) };
     static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     static GPU_2D_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_OVERLAY_DAMAGE: std::cell::RefCell<Option<(Vec<strata_layout::Rect>, bool)>> =
+        const { std::cell::RefCell::new(None) };
+    static PENDING_CAIRO_DAMAGE: std::cell::RefCell<Option<Vec<strata_layout::Rect>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Queues localized overlay dirty rectangles and a portal-only hint for the next GPU swapchain
+/// overlay update so hover changes inside top-layer `<Portal>` modals avoid full-surface scans
+/// and underlying 3D viewport re-renders.
+pub fn gtk_set_pending_overlay_damage(rects: Option<Vec<strata_layout::Rect>>, portal_only: bool) {
+    PENDING_OVERLAY_DAMAGE.with(|slot| {
+        *slot.borrow_mut() = match rects {
+            Some(r) if !r.is_empty() => Some((r, portal_only)),
+            _ if portal_only => Some((Vec::new(), true)),
+            _ => None,
+        };
+    });
+}
+
+/// Queues localized Cairo dirty rectangles so GTK invalidates only the affected regions via
+/// `queue_draw_area` instead of triggering a full-window redraw on portal hover changes.
+pub fn gtk_set_pending_cairo_damage(rects: Option<Vec<strata_layout::Rect>>) {
+    PENDING_CAIRO_DAMAGE.with(|slot| {
+        *slot.borrow_mut() = rects.filter(|r| !r.is_empty());
+    });
+}
+
+fn queue_draw_with_pending_damage(widget: &gtk::DrawingArea) {
+    use gtk::prelude::WidgetExt;
+    let rects = PENDING_CAIRO_DAMAGE.with(|slot| slot.borrow_mut().take());
+    if let Some(rects) = rects {
+        let alloc = widget.allocation();
+        let max_w = alloc.width();
+        let max_h = alloc.height();
+        if max_w > 0 && max_h > 0 {
+            let mut queued_any = false;
+            for r in rects {
+                let x1 = (r.x.floor() as i32).clamp(0, max_w);
+                let y1 = (r.y.floor() as i32).clamp(0, max_h);
+                let x2 = ((r.x + r.width).ceil() as i32).clamp(0, max_w);
+                let y2 = ((r.y + r.height).ceil() as i32).clamp(0, max_h);
+                if x2 > x1 && y2 > y1 {
+                    widget.queue_draw_area(x1, y1, x2 - x1, y2 - y1);
+                    queued_any = true;
+                }
+            }
+            if queued_any {
+                return;
+            }
+        }
+    }
+    widget.queue_draw();
 }
 
 #[inline]
@@ -3864,8 +4022,77 @@ fn normalize_msaa_samples(samples: u32) -> u32 {
     }
 }
 
+/// Pure, unit-testable state machine synchronizing X11 GPU child-window `XMapWindow` /
+/// `XUnmapWindow` transitions with compositor frame commits during 3D <-> 2D perspective switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GpuSurfaceMapLifecycle {
+    pub mapped: bool,
+    pub pending_unmap_after_cairo_draw: bool,
+    pub transition_overlay_presented: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuSurfaceTransitionAction {
+    /// Already unmapped and no 3D viewports are present — Cairo draws 2D normally.
+    NoOpUnmapped,
+    /// Transitioning 3D -> 2D outside `connect_draw` (e.g., inside `on_event`): present an
+    /// opaque 2D transition frame on the still-mapped swapchain, mark unmap pending, and let
+    /// GTK paint the parent `DrawingArea` before unmapping in `after-paint`.
+    Present2DTransitionAndDeferUnmap,
+    /// Transitioning 3D -> 2D inside `connect_draw`: keep child mapped until `gdk_window_end_paint`
+    /// commits the freshly painted Cairo 2D frame to the parent X11 window, then unmap in `after-paint`.
+    DeferUnmapUntilAfterPaint,
+    /// Rendering 3D (or GPU 2D): cancel any pending unmap, prepare overlay + 3D cache BEFORE
+    /// calling `XMapWindow` if currently unmapped, then map + present atomically.
+    PrepareAndPresent3D { needs_map_before_present: bool },
+}
+
+impl GpuSurfaceMapLifecycle {
+    pub(crate) fn plan_frame(
+        &mut self,
+        want_gpu_surface: bool,
+        in_live_gtk_draw: bool,
+    ) -> GpuSurfaceTransitionAction {
+        if !want_gpu_surface {
+            if !self.mapped {
+                self.pending_unmap_after_cairo_draw = false;
+                self.transition_overlay_presented = false;
+                return GpuSurfaceTransitionAction::NoOpUnmapped;
+            }
+            self.pending_unmap_after_cairo_draw = true;
+            if in_live_gtk_draw {
+                GpuSurfaceTransitionAction::DeferUnmapUntilAfterPaint
+            } else {
+                self.transition_overlay_presented = true;
+                GpuSurfaceTransitionAction::Present2DTransitionAndDeferUnmap
+            }
+        } else {
+            self.pending_unmap_after_cairo_draw = false;
+            self.transition_overlay_presented = false;
+            GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                needs_map_before_present: !self.mapped,
+            }
+        }
+    }
+
+    /// Commits a deferred `XUnmapWindow` after GTK's `after-paint` signal confirms the parent
+    /// `DrawingArea` now holds the painted 2D Cairo frame. Returns `true` when the caller should
+    /// execute `XUnmapWindow`.
+    pub(crate) fn commit_after_paint_unmap(&mut self) -> bool {
+        if self.pending_unmap_after_cairo_draw && self.mapped {
+            self.mapped = false;
+            self.pending_unmap_after_cairo_draw = false;
+            self.transition_overlay_presented = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
 mod gtk_gpu_x11 {
+    use super::{GpuSurfaceMapLifecycle, GpuSurfaceTransitionAction};
     use gtk::glib::translate::FromGlib;
     use gtk::prelude::*;
     use std::ffi::c_void;
@@ -3907,9 +4134,10 @@ mod gtk_gpu_x11 {
         presenter: crate::wgpu_surface::WgpuWindowPresenter,
         width: u32,
         height: u32,
-        mapped: bool,
+        lifecycle: GpuSurfaceMapLifecycle,
         overlay_uploaded: bool,
         last_transparent_bg: bool,
+        last_punch_viewport_hole: bool,
         last_overlay_hash: Option<u64>,
         overlay_surface: Option<(u32, u32, cairo::ImageSurface)>,
         tile_cols: usize,
@@ -3924,18 +4152,26 @@ mod gtk_gpu_x11 {
 
     impl GtkGpuSurfaceState {
         fn set_mapped(&mut self, want_mapped: bool) {
-            if self.mapped == want_mapped {
+            if self.lifecycle.mapped == want_mapped {
                 return;
             }
             unsafe {
                 if want_mapped {
                     xlib::XMapWindow(self.xdisplay, self.child_xid);
+                    // Sync so the X server completes child map before Vulkan swapchain present.
+                    xlib::XSync(self.xdisplay, 0);
                 } else {
+                    // Sync so pending parent DrawingArea Cairo blits land on the X server first.
+                    xlib::XSync(self.xdisplay, 0);
                     xlib::XUnmapWindow(self.xdisplay, self.child_xid);
+                    xlib::XFlush(self.xdisplay);
                 }
-                xlib::XFlush(self.xdisplay);
             }
-            self.mapped = want_mapped;
+            self.lifecycle.mapped = want_mapped;
+            if !want_mapped {
+                self.lifecycle.pending_unmap_after_cairo_draw = false;
+                self.lifecycle.transition_overlay_presented = false;
+            }
         }
 
         fn resize(&mut self, w: u32, h: u32) {
@@ -4000,7 +4236,7 @@ mod gtk_gpu_x11 {
         ((c.r as u64) << 24) | ((c.g as u64) << 16) | ((c.b as u64) << 8) | (c.a as u64)
     }
 
-    fn hash_single_draw_command(cmd: &DrawCommand, seed: u64) -> u64 {
+    pub(super) fn hash_single_draw_command(cmd: &DrawCommand, seed: u64) -> u64 {
         use std::fmt::Write as _;
         let mut h_acc = FnvFmtHasher(seed);
         let push_rect = |h: &mut FnvFmtHasher, r: &strata_layout::Rect| {
@@ -4186,16 +4422,48 @@ mod gtk_gpu_x11 {
                 path_data,
                 stroke_color,
                 fill_color,
+                fill_gradient,
+                stroke_gradient,
                 stroke_width,
+                stroke_linecap,
+                stroke_linejoin,
+                stroke_dasharray,
+                fill_rule,
                 view_box,
-                ..
             } => {
                 h_acc.push_u64(0x28);
                 push_rect(&mut h_acc, bounds);
                 let _ = h_acc.write_str(path_data);
                 h_acc.push_u64(stroke_color.map(rgba_to_u64).unwrap_or(0xdead_0001));
                 h_acc.push_u64(fill_color.map(rgba_to_u64).unwrap_or(0xdead_0002));
+                let hash_svg_grad =
+                    |h: &mut FnvFmtHasher, g: &Option<strata_render::SvgLinearGradient>| match g {
+                        None => h.push_u64(0xdead_0003),
+                        Some(grad) => {
+                            h.push_u64(0x1111_0003);
+                            h.push_u64(grad.x1.to_bits() as u64);
+                            h.push_u64(grad.y1.to_bits() as u64);
+                            h.push_u64(grad.x2.to_bits() as u64);
+                            h.push_u64(grad.y2.to_bits() as u64);
+                            h.push_u64(grad.units as u64);
+                            h.push_u64(grad.spread as u64);
+                            h.push_u64(grad.stops.len() as u64);
+                            for stop in &grad.stops {
+                                h.push_u64(stop.offset.to_bits() as u64);
+                                h.push_u64(rgba_to_u64(stop.color));
+                            }
+                        }
+                    };
+                hash_svg_grad(&mut h_acc, fill_gradient);
+                hash_svg_grad(&mut h_acc, stroke_gradient);
                 h_acc.push_u64(stroke_width.to_bits() as u64);
+                h_acc.push_u64(*stroke_linecap as u64);
+                h_acc.push_u64(*stroke_linejoin as u64);
+                h_acc.push_u64(stroke_dasharray.len() as u64);
+                for d in stroke_dasharray {
+                    h_acc.push_u64(d.to_bits() as u64);
+                }
+                h_acc.push_u64(*fill_rule as u64);
                 h_acc.push_u64(view_box.0.to_bits() as u64);
                 h_acc.push_u64(view_box.1.to_bits() as u64);
             }
@@ -4227,6 +4495,211 @@ mod gtk_gpu_x11 {
                 h_acc.push_u64(*isolate as u64);
             }
             DrawCommand::PopIsolation => h_acc.push_u64(0x3C),
+            DrawCommand::DrawCanvas2D { bounds, commands } => {
+                use strata_render::canvas2d::{CanvasCommand, CanvasPathVerb};
+                h_acc.push_u64(0x29);
+                push_rect(&mut h_acc, bounds);
+                h_acc.push_u64(commands.len() as u64);
+                let hash_verbs = |h: &mut FnvFmtHasher, verbs: &[CanvasPathVerb]| {
+                    h.push_u64(verbs.len() as u64);
+                    for v in verbs {
+                        match *v {
+                            CanvasPathVerb::MoveTo(x, y) => {
+                                h.push_u64(1);
+                                h.push_u64(x.to_bits() as u64);
+                                h.push_u64(y.to_bits() as u64);
+                            }
+                            CanvasPathVerb::LineTo(x, y) => {
+                                h.push_u64(2);
+                                h.push_u64(x.to_bits() as u64);
+                                h.push_u64(y.to_bits() as u64);
+                            }
+                            CanvasPathVerb::QuadraticCurveTo { cpx, cpy, x, y } => {
+                                h.push_u64(3);
+                                h.push_u64(cpx.to_bits() as u64);
+                                h.push_u64(cpy.to_bits() as u64);
+                                h.push_u64(x.to_bits() as u64);
+                                h.push_u64(y.to_bits() as u64);
+                            }
+                            CanvasPathVerb::BezierCurveTo {
+                                cp1x,
+                                cp1y,
+                                cp2x,
+                                cp2y,
+                                x,
+                                y,
+                            } => {
+                                h.push_u64(4);
+                                h.push_u64(cp1x.to_bits() as u64);
+                                h.push_u64(cp1y.to_bits() as u64);
+                                h.push_u64(cp2x.to_bits() as u64);
+                                h.push_u64(cp2y.to_bits() as u64);
+                                h.push_u64(x.to_bits() as u64);
+                                h.push_u64(y.to_bits() as u64);
+                            }
+                            CanvasPathVerb::Arc {
+                                cx,
+                                cy,
+                                radius,
+                                start_angle,
+                                end_angle,
+                                counter_clockwise,
+                            } => {
+                                h.push_u64(5);
+                                h.push_u64(cx.to_bits() as u64);
+                                h.push_u64(cy.to_bits() as u64);
+                                h.push_u64(radius.to_bits() as u64);
+                                h.push_u64(start_angle.to_bits() as u64);
+                                h.push_u64(end_angle.to_bits() as u64);
+                                h.push_u64(counter_clockwise as u64);
+                            }
+                            CanvasPathVerb::Close => h.push_u64(6),
+                        }
+                    }
+                };
+                for c in commands {
+                    match c {
+                        CanvasCommand::FillRect { bounds, color } => {
+                            h_acc.push_u64(0x101);
+                            push_rect(&mut h_acc, bounds);
+                            h_acc.push_u64(rgba_to_u64(*color));
+                        }
+                        CanvasCommand::StrokeRect {
+                            bounds,
+                            color,
+                            line_width,
+                        } => {
+                            h_acc.push_u64(0x102);
+                            push_rect(&mut h_acc, bounds);
+                            h_acc.push_u64(rgba_to_u64(*color));
+                            h_acc.push_u64(line_width.to_bits() as u64);
+                        }
+                        CanvasCommand::ClearRect { bounds } => {
+                            h_acc.push_u64(0x103);
+                            push_rect(&mut h_acc, bounds);
+                        }
+                        CanvasCommand::DrawLine {
+                            p0,
+                            p1,
+                            color,
+                            line_width,
+                        } => {
+                            h_acc.push_u64(0x104);
+                            h_acc.push_u64(p0.0.to_bits() as u64);
+                            h_acc.push_u64(p0.1.to_bits() as u64);
+                            h_acc.push_u64(p1.0.to_bits() as u64);
+                            h_acc.push_u64(p1.1.to_bits() as u64);
+                            h_acc.push_u64(rgba_to_u64(*color));
+                            h_acc.push_u64(line_width.to_bits() as u64);
+                        }
+                        CanvasCommand::DrawCircle {
+                            center,
+                            radius,
+                            fill_color,
+                            stroke_color,
+                            line_width,
+                        } => {
+                            h_acc.push_u64(0x105);
+                            h_acc.push_u64(center.0.to_bits() as u64);
+                            h_acc.push_u64(center.1.to_bits() as u64);
+                            h_acc.push_u64(radius.to_bits() as u64);
+                            h_acc.push_u64(fill_color.map(rgba_to_u64).unwrap_or(0xdead_0003));
+                            h_acc.push_u64(stroke_color.map(rgba_to_u64).unwrap_or(0xdead_0004));
+                            h_acc.push_u64(line_width.to_bits() as u64);
+                        }
+                        CanvasCommand::DrawPath {
+                            verbs,
+                            fill_color,
+                            stroke_color,
+                            line_width,
+                        } => {
+                            h_acc.push_u64(0x106);
+                            hash_verbs(&mut h_acc, verbs);
+                            h_acc.push_u64(fill_color.map(rgba_to_u64).unwrap_or(0xdead_0005));
+                            h_acc.push_u64(stroke_color.map(rgba_to_u64).unwrap_or(0xdead_0006));
+                            h_acc.push_u64(line_width.to_bits() as u64);
+                        }
+                        CanvasCommand::Save => h_acc.push_u64(0x107),
+                        CanvasCommand::Restore => h_acc.push_u64(0x108),
+                        CanvasCommand::SetLineDash { segments, offset } => {
+                            h_acc.push_u64(0x109);
+                            h_acc.push_u64(segments.len() as u64);
+                            for s in segments {
+                                h_acc.push_u64(s.to_bits() as u64);
+                            }
+                            h_acc.push_u64(offset.to_bits() as u64);
+                        }
+                        CanvasCommand::SetLineCap(cap) => {
+                            h_acc.push_u64(0x10A);
+                            h_acc.push_u64(*cap as u64);
+                        }
+                        CanvasCommand::SetLineJoin(join) => {
+                            h_acc.push_u64(0x10B);
+                            h_acc.push_u64(*join as u64);
+                        }
+                        CanvasCommand::ClipPath { verbs } => {
+                            h_acc.push_u64(0x10C);
+                            hash_verbs(&mut h_acc, verbs);
+                        }
+                        CanvasCommand::FillText {
+                            text,
+                            x,
+                            y,
+                            color,
+                            font_size,
+                            font_family,
+                            font_weight,
+                            italic,
+                            text_align,
+                            text_baseline,
+                            max_width,
+                            ..
+                        } => {
+                            h_acc.push_u64(0x10D);
+                            let _ = h_acc.write_str(text);
+                            h_acc.push_u64(x.to_bits() as u64);
+                            h_acc.push_u64(y.to_bits() as u64);
+                            h_acc.push_u64(rgba_to_u64(*color));
+                            h_acc.push_u64(font_size.to_bits() as u64);
+                            let _ = h_acc.write_str(font_family);
+                            h_acc.push_u64(*font_weight as u64);
+                            h_acc.push_u64(*italic as u64);
+                            h_acc.push_u64(*text_align as u64);
+                            h_acc.push_u64(*text_baseline as u64);
+                            h_acc.push_u64(max_width.map(f32::to_bits).unwrap_or(0) as u64);
+                        }
+                        CanvasCommand::StrokeText {
+                            text,
+                            x,
+                            y,
+                            color,
+                            line_width,
+                            font_size,
+                            font_family,
+                            font_weight,
+                            italic,
+                            text_align,
+                            text_baseline,
+                            max_width,
+                            ..
+                        } => {
+                            h_acc.push_u64(0x10E);
+                            let _ = h_acc.write_str(text);
+                            h_acc.push_u64(x.to_bits() as u64);
+                            h_acc.push_u64(y.to_bits() as u64);
+                            h_acc.push_u64(rgba_to_u64(*color));
+                            h_acc.push_u64(line_width.to_bits() as u64);
+                            h_acc.push_u64(font_size.to_bits() as u64);
+                            let _ = h_acc.write_str(font_family);
+                            h_acc.push_u64(*font_weight as u64);
+                            h_acc.push_u64(*italic as u64);
+                            h_acc.push_u64(*text_align as u64);
+                            h_acc.push_u64(*text_baseline as u64);
+                            h_acc.push_u64(max_width.map(f32::to_bits).unwrap_or(0) as u64);
+                        }
+                    }
+                }
+            }
             DrawCommand::PushBackdropFilter { .. } | DrawCommand::PopBackdropFilter => {}
             other => {
                 let _ = write!(h_acc, "{:?}", other);
@@ -4499,6 +4972,30 @@ mod gtk_gpu_x11 {
         static GPU_SURFACE_STATE: std::cell::RefCell<Option<GtkGpuSurfaceState>> =
             const { std::cell::RefCell::new(None) };
         static GPU_SURFACE_INIT_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static POST_PAINT_UNMAP_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Sets the X11 backing window's background pixmap to `None` (`0`) so X11 never auto-clears
+    /// the widget surface to a solid background color during expose/resize transitions.
+    pub(super) fn disable_x11_window_background(da: &gtk::DrawingArea) {
+        let Some(gdk_win) = da.window() else {
+            return;
+        };
+        let display = da.display();
+        let x11_disp_type = unsafe { gtk::glib::Type::from_glib(gdk_x11_display_get_type()) };
+        if display.type_() != x11_disp_type {
+            return;
+        }
+        unsafe {
+            let xdisplay = gdk_x11_display_get_xdisplay(
+                gtk::glib::translate::ToGlibPtr::to_glib_none(&display).0,
+            );
+            let xid =
+                gdk_x11_window_get_xid(gtk::glib::translate::ToGlibPtr::to_glib_none(&gdk_win).0);
+            if !xdisplay.is_null() && xid != 0 {
+                xlib::XSetWindowBackgroundPixmap(xdisplay, xid, 0);
+            }
+        }
     }
 
     fn init_state_from_drawing_area(
@@ -4507,6 +5004,7 @@ mod gtk_gpu_x11 {
         height: u32,
         present_mode: crate::surface::PresentMode,
         msaa_samples: u32,
+        transparent_bg: bool,
     ) -> Result<GtkGpuSurfaceState, String> {
         let gdk_win = da
             .window()
@@ -4533,10 +5031,14 @@ mod gtk_gpu_x11 {
             let mut attrs: xlib::XWindowAttributes = std::mem::zeroed();
             xlib::XGetWindowAttributes(xdisplay, parent_xid, &mut attrs);
             let child = xlib::XCreateSimpleWindow(xdisplay, parent_xid, 0, 0, w, h, 0, 0, 0);
+            // Set background pixmap to None (0) so XMapWindow/XResizeWindow never auto-clears
+            // the child window to black before Vulkan presents the first swapchain frame.
+            xlib::XSetWindowBackgroundPixmap(xdisplay, child, 0);
             // Zero event mask and empty input shape let all pointer/cursor events stay cleanly on GTK DrawingArea.
             xlib::XSelectInput(xdisplay, child, 0);
             XShapeCombineRectangles(xdisplay, child, 2, 0, 0, std::ptr::null(), 0, 0, 0);
-            xlib::XMapWindow(xdisplay, child);
+            // Keep child unmapped until overlay upload + initial 3D render are ready so the
+            // parent GTK 2D frame stays intact with zero black/uninitialized flash.
             xlib::XSync(xdisplay, 0);
             let scr = xlib::XDefaultScreen(xdisplay);
             let vid = if !attrs.visual.is_null() {
@@ -4555,12 +5057,13 @@ mod gtk_gpu_x11 {
         );
 
         let presenter = unsafe {
-            crate::wgpu_surface::WgpuWindowPresenter::from_raw_handles(
+            crate::wgpu_surface::WgpuWindowPresenter::from_raw_handles_with_transparency(
                 raw_window_handle::RawWindowHandle::Xlib(win_handle),
                 raw_window_handle::RawDisplayHandle::Xlib(disp_handle),
                 w,
                 h,
                 present_mode,
+                transparent_bg,
             )
         };
         let mut presenter = match presenter {
@@ -4577,11 +5080,12 @@ mod gtk_gpu_x11 {
 
         if super::gtk_perf_logging_enabled() {
             eprintln!(
-                "[perf] wgpu direct X11 swapchain ready ({}x{}, requested={:?}, active={:?}, msaa={}x)",
+                "[perf] wgpu direct X11 swapchain ready ({}x{}, requested={:?}, active={:?}, alpha={:?}, msaa={}x)",
                 w,
                 h,
                 present_mode,
                 presenter.active_wgpu_present_mode(),
+                presenter.active_wgpu_alpha_mode(),
                 active_msaa
             );
         }
@@ -4592,9 +5096,10 @@ mod gtk_gpu_x11 {
             presenter,
             width: w,
             height: h,
-            mapped: true,
+            lifecycle: GpuSurfaceMapLifecycle::default(),
             overlay_uploaded: false,
-            last_transparent_bg: false,
+            last_transparent_bg: transparent_bg,
+            last_punch_viewport_hole: false,
             last_overlay_hash: None,
             overlay_surface: None,
             tile_cols: 0,
@@ -5014,6 +5519,82 @@ mod gtk_gpu_x11 {
         Some(upload_rects)
     }
 
+    /// Marks all 64x64 overlay tiles intersecting `rects` into `dirty_tile_bits` and coalesces
+    /// contiguous runs into minimal `dirty_upload_rects`, returning the count of dirty tiles.
+    pub(super) fn mark_damage_rects_in_tile_grid(
+        rects: &[strata_layout::Rect],
+        w: u32,
+        h: u32,
+        cols: usize,
+        rows: usize,
+        dirty_tile_bits: &mut Vec<u64>,
+        dirty_upload_rects: &mut Vec<(u32, u32, u32, u32)>,
+    ) -> usize {
+        let total_tiles = cols * rows;
+        dirty_tile_bits.clear();
+        dirty_tile_bits.resize(total_tiles.div_ceil(64), 0);
+        dirty_upload_rects.clear();
+        if w == 0 || h == 0 || cols == 0 || rows == 0 || rects.is_empty() {
+            return 0;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        for rect in rects {
+            let rx1 = rect.x.max(0.0);
+            let ry1 = rect.y.max(0.0);
+            let rx2 = (rect.x + rect.width).min(wf);
+            let ry2 = (rect.y + rect.height).min(hf);
+            if rx2 <= rx1 || ry2 <= ry1 {
+                continue;
+            }
+            let c0 = ((rx1.floor() as usize) >> 6).min(cols - 1);
+            let r0 = ((ry1.floor() as usize) >> 6).min(rows - 1);
+            let c1 = (((rx2.ceil().max(1.0) as usize) - 1) >> 6).min(cols - 1);
+            let r1 = (((ry2.ceil().max(1.0) as usize) - 1) >> 6).min(rows - 1);
+            for r in r0..=r1 {
+                let row_off = r * cols;
+                for c in c0..=c1 {
+                    let bit_idx = row_off + c;
+                    dirty_tile_bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+                }
+            }
+        }
+        let mut dirty_tiles_count = 0usize;
+        for r in 0..rows {
+            let row_off = r * cols;
+            let mut c = 0usize;
+            while c < cols {
+                let idx = row_off + c;
+                if (dirty_tile_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    c += 1;
+                    continue;
+                }
+                let c_start = c;
+                while c < cols {
+                    let bit_idx = row_off + c;
+                    if (dirty_tile_bits[bit_idx >> 6] & (1u64 << (bit_idx & 63))) == 0 {
+                        break;
+                    }
+                    dirty_tiles_count += 1;
+                    c += 1;
+                }
+                let rx = (c_start * OVERLAY_TILE_PX) as u32;
+                let ry = (r * OVERLAY_TILE_PX) as u32;
+                let rw = ((c * OVERLAY_TILE_PX) as u32).min(w) - rx;
+                let rh = (((r + 1) * OVERLAY_TILE_PX) as u32).min(h) - ry;
+                if let Some(prev) = dirty_upload_rects.last_mut() {
+                    if prev.0 == rx && prev.2 == rw && prev.1 + prev.3 == ry {
+                        prev.3 += rh;
+                        continue;
+                    }
+                }
+                dirty_upload_rects.push((rx, ry, rw, rh));
+            }
+        }
+        dirty_tiles_count
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rasterize_and_upload_overlay(
         state: &mut GtkGpuSurfaceState,
         list: &DisplayList,
@@ -5021,6 +5602,8 @@ mod gtk_gpu_x11 {
         h: u32,
         transparent_bg: bool,
         cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        punch_viewport_hole: bool,
+        damage_rects: Option<&[strata_layout::Rect]>,
     ) -> bool {
         let scroll_blit_hint = super::PENDING_SCROLL_BLIT.with(|b| b.take());
         state.last_transparent_bg = transparent_bg;
@@ -5048,11 +5631,102 @@ mod gtk_gpu_x11 {
         // (bounded by child draw commands) are both scoped in `compute_overlay_tile_hashes`
         // and `render_display_list_to_cairo_with_dirty_tiles`, so the 64x64 incremental
         // tile cache stays active even when individual elements use opacity/blur/isolation.
-        let can_incremental = !needs_new_surf
+        // Disable incremental tile clipping when a 2D-only frame uses `PushBackdropFilter`
+        // since backdrop blur reads underlying pixels outside the mutated tile.
+        let has_backdrop_filter = !punch_viewport_hole
+            && list
+                .commands()
+                .iter()
+                .any(|c| matches!(c, DrawCommand::PushBackdropFilter { .. }));
+        let allow_tile_cache = !has_backdrop_filter;
+        let can_incremental = allow_tile_cache
+            && state.last_punch_viewport_hole == punch_viewport_hole
+            && !needs_new_surf
             && state.overlay_uploaded
             && state.tile_cols == cols
             && state.tile_rows == rows
             && state.last_tile_hashes.len() == total_tiles;
+
+        // Ultra-fast localized damage path (e.g., hover/transition or top-layer `<Portal>` updates):
+        // rasterize and upload ONLY the 64x64 tiles overlapping the mutated elements without
+        // scanning the entire display list or touching clean background/3D tiles.
+        let mcp_cursor_visible =
+            cursor_overlay.is_some_and(|(mc, _)| mc.fade_opacity > 0.001);
+        if can_incremental && scroll_blit_hint.is_none() && !mcp_cursor_visible {
+            if let Some(rects) = damage_rects {
+                if !rects.is_empty() {
+                    let dirty_tiles_count = mark_damage_rects_in_tile_grid(
+                        rects,
+                        w,
+                        h,
+                        cols,
+                        rows,
+                        &mut state.dirty_tile_bits,
+                        &mut state.dirty_upload_rects,
+                    );
+                    if dirty_tiles_count == 0 {
+                        super::record_tile_cache_stats(0, total_tiles as u32);
+                        return true;
+                    }
+                    if dirty_tiles_count * 4 <= total_tiles * 3 {
+                        super::record_tile_cache_stats(
+                            dirty_tiles_count as u32,
+                            total_tiles as u32,
+                        );
+                        let Some((_, _, ref mut surf)) = state.overlay_surface else {
+                            return false;
+                        };
+                        {
+                            let Ok(cr) = cairo::Context::new(&*surf) else {
+                                return false;
+                            };
+                            cr.set_font_options(&super::parity_font_options());
+                            for &(rx, ry, rw, rh) in &state.dirty_upload_rects {
+                                cr.rectangle(rx as f64, ry as f64, rw as f64, rh as f64);
+                            }
+                            cr.clip();
+                            if transparent_bg {
+                                cr.set_operator(cairo::Operator::Clear);
+                                let _ = cr.paint();
+                            } else {
+                                cr.set_operator(cairo::Operator::Source);
+                                cr.set_source_rgb(0.035, 0.035, 0.043);
+                                let _ = cr.paint();
+                            }
+                            cr.set_operator(cairo::Operator::Over);
+                            super::render_display_list_to_cairo_with_dirty_tiles(
+                                &cr,
+                                list,
+                                punch_viewport_hole,
+                                Some((&state.dirty_tile_bits, cols, rows)),
+                            );
+                        }
+                        surf.flush();
+                        let stride = surf.stride() as usize;
+                        let Ok(data) = surf.data() else {
+                            return false;
+                        };
+                        state.presenter.upload_ui_overlay_bgra_rects(
+                            w,
+                            h,
+                            stride,
+                            &data,
+                            &state.dirty_upload_rects,
+                            &mut state.upload_scratch,
+                        );
+                        // Invalidate only the patched tile hashes so a subsequent full tile-hash
+                        // pass stays 100% consistent without re-hashing clean tiles now.
+                        for (idx, h_slot) in state.last_tile_hashes.iter_mut().enumerate() {
+                            if (state.dirty_tile_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                                *h_slot = h_slot.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ 1;
+                            }
+                        }
+                        state.last_overlay_hash = None;
+                        return true;
+                    }
+                }
+            }
+        }
 
         if can_incremental {
             compute_overlay_tile_hashes(
@@ -5201,7 +5875,7 @@ mod gtk_gpu_x11 {
                     super::render_display_list_to_cairo_with_dirty_tiles(
                         &cr,
                         list,
-                        true,
+                        punch_viewport_hole,
                         Some((&state.dirty_tile_bits, cols, rows)),
                     );
                     if let Some((mcp_cursor, theme)) = cursor_overlay {
@@ -5234,7 +5908,7 @@ mod gtk_gpu_x11 {
                 state.last_overlay_hash = None;
                 return true;
             }
-        } else {
+        } else if allow_tile_cache {
             compute_overlay_tile_hashes(
                 list,
                 w,
@@ -5265,7 +5939,7 @@ mod gtk_gpu_x11 {
                 let _ = cr.paint();
             }
             cr.set_operator(cairo::Operator::Over);
-            super::render_display_list_to_cairo_impl(&cr, list, true);
+            super::render_display_list_to_cairo_impl(&cr, list, punch_viewport_hole);
             if let Some((mcp_cursor, theme)) = cursor_overlay {
                 if mcp_cursor.fade_opacity > 0.001 {
                     theme.render_cairo(
@@ -5301,9 +5975,16 @@ mod gtk_gpu_x11 {
                 .presenter
                 .upload_ui_overlay_bgra(w, h, &state.upload_scratch);
         }
-        state.tile_cols = cols;
-        state.tile_rows = rows;
-        std::mem::swap(&mut state.last_tile_hashes, &mut state.new_tile_hashes);
+        if allow_tile_cache {
+            state.tile_cols = cols;
+            state.tile_rows = rows;
+            std::mem::swap(&mut state.last_tile_hashes, &mut state.new_tile_hashes);
+        } else {
+            state.tile_cols = 0;
+            state.tile_rows = 0;
+            state.last_tile_hashes.clear();
+        }
+        state.last_punch_viewport_hole = punch_viewport_hole;
         state.last_overlay_hash = None;
         true
     }
@@ -5316,6 +5997,7 @@ mod gtk_gpu_x11 {
         transparent_bg: bool,
         cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
     ) -> crate::GpuPresentTimings {
+        let overlay_damage_hint = super::PENDING_OVERLAY_DAMAGE.with(|d| d.borrow_mut().take());
         if super::IS_CLOSING.with(|c| c.get()) {
             return crate::GpuPresentTimings::default();
         }
@@ -5332,21 +6014,62 @@ mod gtk_gpu_x11 {
         }
 
         let gpu_2d = super::gtk_gpu_2d_enabled();
-        if viewports.is_empty() && !gpu_2d {
+        let want_gpu_surface = super::should_use_gtk_x11_gpu_swapchain(
+            !viewports.is_empty(),
+            gpu_2d,
+            transparent_bg,
+            super::gtk_force_cairo_2d_enabled(),
+        );
+        let in_live_draw = super::IN_LIVE_GTK_DRAW.with(|live| live.get());
+        let w = width.max(1.0).round() as u32;
+        let h = height.max(1.0).round() as u32;
+
+        if !want_gpu_surface {
             GPU_SURFACE_STATE.with(|slot| {
                 if let Some(ref mut state) = *slot.borrow_mut() {
-                    state.set_mapped(false);
+                    match state.lifecycle.plan_frame(false, in_live_draw) {
+                        GpuSurfaceTransitionAction::NoOpUnmapped
+                        | GpuSurfaceTransitionAction::DeferUnmapUntilAfterPaint => {}
+                        GpuSurfaceTransitionAction::Present2DTransitionAndDeferUnmap => {
+                            // Render and present the new 2D frame onto the still-mapped swapchain
+                            // immediately so the user never sees a stale 3D buffer or an unpainted
+                            // GTK DrawingArea before GTK's Cairo draw + `after-paint` unmap commit.
+                            state.resize(w, h);
+                            state.last_tile_hashes.clear();
+                            if rasterize_and_upload_overlay(
+                                state,
+                                list,
+                                w,
+                                h,
+                                transparent_bg,
+                                cursor_overlay,
+                                false,
+                                None,
+                            ) {
+                                state.overlay_uploaded = true;
+                                let clear_color = if transparent_bg {
+                                    [0.0, 0.0, 0.0, 0.0]
+                                } else {
+                                    [0.035, 0.035, 0.043, 1.0]
+                                };
+                                let _ = state.presenter.present_overlay_to_surface(clear_color);
+                            }
+                        }
+                        GpuSurfaceTransitionAction::PrepareAndPresent3D { .. } => unreachable!(),
+                    }
                 }
             });
             return crate::GpuPresentTimings::default();
         }
 
-        let w = width.max(1.0).round() as u32;
-        let h = height.max(1.0).round() as u32;
         if GPU_SURFACE_INIT_FAILED.with(|f| f.get()) {
             return crate::GpuPresentTimings::default();
         }
 
+        let (damage_rects_opt, portal_only) = match overlay_damage_hint {
+            Some((rects, portal)) => (if rects.is_empty() { None } else { Some(rects) }, portal),
+            None => (None, false),
+        };
         let present_mode = super::ACTIVE_PRESENT_MODE.with(|m| m.get());
         let msaa_samples = super::ACTIVE_MSAA_SAMPLES.with(|m| m.get());
         GPU_SURFACE_STATE.with(|slot| {
@@ -5356,7 +6079,14 @@ mod gtk_gpu_x11 {
                 let Some(da) = da_opt else {
                     return crate::GpuPresentTimings::default();
                 };
-                match init_state_from_drawing_area(&da, w, h, present_mode, msaa_samples) {
+                match init_state_from_drawing_area(
+                    &da,
+                    w,
+                    h,
+                    present_mode,
+                    msaa_samples,
+                    transparent_bg,
+                ) {
                     Ok(state) => *cell = Some(state),
                     Err(e) => {
                         if super::gtk_perf_logging_enabled() {
@@ -5371,8 +6101,13 @@ mod gtk_gpu_x11 {
             let Some(ref mut state) = *cell else {
                 return crate::GpuPresentTimings::default();
             };
+            let needs_map_before_present = match state.lifecycle.plan_frame(true, in_live_draw) {
+                GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                    needs_map_before_present,
+                } => needs_map_before_present,
+                _ => false,
+            };
             state.resize(w, h);
-            state.set_mapped(true);
 
             if gpu_2d {
                 let clear_color = if transparent_bg {
@@ -5380,6 +6115,9 @@ mod gtk_gpu_x11 {
                 } else {
                     [0.035, 0.035, 0.043, 1.0]
                 };
+                if needs_map_before_present {
+                    state.set_mapped(true);
+                }
                 if let Ok((_, raster_2d, wgpu_3d_submit, swapchain_present)) =
                     state.presenter.present_display_list_to_surface_timed(
                         list,
@@ -5406,16 +6144,78 @@ mod gtk_gpu_x11 {
                     };
                 }
                 if viewports.is_empty() {
-                    state.set_mapped(false);
+                    state.lifecycle.pending_unmap_after_cairo_draw = true;
                     return crate::GpuPresentTimings::default();
                 }
             }
 
+            if viewports.is_empty() {
+                // Opaque 2D-only frame: rasterize via Cairo + Pango with 64x64 incremental
+                // dirty-tile caching and present atomically on the VSync Vulkan/wgpu swapchain
+                // so hover redraws and focus/compositor events never trigger X11 Cairo flicker.
+                let mode_changed = needs_map_before_present
+                    || !state.last_viewports.is_empty()
+                    || state.last_punch_viewport_hole;
+                if mode_changed {
+                    state.last_tile_hashes.clear();
+                }
+                let mut raster_2d = std::time::Duration::ZERO;
+                if overlay_dirty || mode_changed || !state.overlay_uploaded {
+                    let t_ov0 = std::time::Instant::now();
+                    let dmg_slice = if mode_changed {
+                        None
+                    } else {
+                        damage_rects_opt.as_deref()
+                    };
+                    state.overlay_uploaded = rasterize_and_upload_overlay(
+                        state,
+                        list,
+                        w,
+                        h,
+                        transparent_bg,
+                        cursor_overlay,
+                        false,
+                        dmg_slice,
+                    );
+                    raster_2d = t_ov0.elapsed();
+                }
+                state.last_viewports.clear();
+                if !state.overlay_uploaded {
+                    return crate::GpuPresentTimings::default();
+                }
+                if needs_map_before_present {
+                    state.set_mapped(true);
+                }
+                let clear_color = if transparent_bg {
+                    [0.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.035, 0.035, 0.043, 1.0]
+                };
+                return match state.presenter.present_overlay_to_surface_timed(clear_color) {
+                    Ok((wgpu_3d_submit, swapchain_present)) => {
+                        super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                        if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                            matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                        }) {
+                            super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                        }
+                        crate::GpuPresentTimings {
+                            presented: true,
+                            raster_2d,
+                            wgpu_3d_submit,
+                            swapchain_present,
+                        }
+                    }
+                    Err(_) => crate::GpuPresentTimings::default(),
+                };
+            }
+
             // Whenever any DrawViewport3D rect moves or resizes (for example when expanding
-            // or animating an adjacent split pane), force synchronous Cairo hole-punching +
-            // GPU overlay upload BEFORE presenting the new 3D viewport bounds so the 3D scene
-            // and 2D transparent hole never present one frame out of phase.
-            let viewports_bounds_changed = state.last_viewports.len() != viewports.len()
+            // or animating an adjacent split pane) or the child window is about to be mapped
+            // from 2D -> 3D, force synchronous Cairo hole-punching + GPU overlay upload BEFORE
+            // mapping and presenting so the 3D scene and 2D transparent hole stay in lockstep.
+            let viewports_bounds_changed = needs_map_before_present
+                || state.last_viewports.len() != viewports.len()
                 || state
                     .last_viewports
                     .iter()
@@ -5433,8 +6233,21 @@ mod gtk_gpu_x11 {
             let mut raster_2d = std::time::Duration::ZERO;
             if overlay_dirty || viewports_bounds_changed || !state.overlay_uploaded {
                 let t_ov0 = std::time::Instant::now();
-                state.overlay_uploaded =
-                    rasterize_and_upload_overlay(state, list, w, h, transparent_bg, cursor_overlay);
+                let dmg_slice = if viewports_bounds_changed {
+                    None
+                } else {
+                    damage_rects_opt.as_deref()
+                };
+                state.overlay_uploaded = rasterize_and_upload_overlay(
+                    state,
+                    list,
+                    w,
+                    h,
+                    transparent_bg,
+                    cursor_overlay,
+                    true,
+                    dmg_slice,
+                );
                 raster_2d = t_ov0.elapsed();
                 let t_ov = raster_2d.as_secs_f64() * 1000.0;
                 if super::gtk_perf_logging_enabled() && t_ov > 1.2 {
@@ -5443,6 +6256,24 @@ mod gtk_gpu_x11 {
             }
 
             state.last_viewports = viewports;
+
+            // Pre-render the 3D scene into the offscreen cache BEFORE calling XMapWindow so heavy
+            // first-frame rendering completes while the parent GTK 2D frame remains solid on screen.
+            let warmed_before_map = if needs_map_before_present {
+                let warmed = {
+                    let vp_refs: Vec<([f32; 4], &Scene3D)> = state
+                        .last_viewports
+                        .iter()
+                        .map(|(vp, sc)| (*vp, sc.as_ref()))
+                        .collect();
+                    state.presenter.warm_viewports_3d_cache(&vp_refs)
+                };
+                state.set_mapped(true);
+                warmed
+            } else {
+                false
+            };
+
             let vp_refs: Vec<([f32; 4], &Scene3D)> = state
                 .last_viewports
                 .iter()
@@ -5450,8 +6281,11 @@ mod gtk_gpu_x11 {
                 .collect();
             match state
                 .presenter
-                .present_viewports_to_surface_timed(&vp_refs, state.overlay_uploaded)
-            {
+                .present_viewports_to_surface_with_cache_hint_timed(
+                    &vp_refs,
+                    state.overlay_uploaded,
+                    portal_only || warmed_before_map,
+                ) {
                 Ok((wgpu_3d_submit, swapchain_present)) => {
                     super::record_gpu_telemetry(state.presenter.gpu_telemetry());
                     if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
@@ -5471,6 +6305,82 @@ mod gtk_gpu_x11 {
         })
     }
 
+    pub(super) fn has_pending_unmap() -> bool {
+        GPU_SURFACE_STATE
+            .try_with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|s| {
+                        s.as_ref()
+                            .map(|st| st.lifecycle.mapped && st.lifecycle.pending_unmap_after_cairo_draw)
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(super) fn commit_pending_unmap() {
+        let _ = POST_PAINT_UNMAP_SCHEDULED.try_with(|f| f.set(false));
+        let _ = GPU_SURFACE_STATE.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ref mut state) = *guard {
+                    if state.lifecycle.commit_after_paint_unmap() {
+                        unsafe {
+                            xlib::XSync(state.xdisplay, 0);
+                            xlib::XUnmapWindow(state.xdisplay, state.child_xid);
+                            xlib::XFlush(state.xdisplay);
+                        }
+                        state.last_viewports.clear();
+                        state.last_tile_hashes.clear();
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn schedule_post_paint_unmap(widget: &gtk::DrawingArea) {
+        if POST_PAINT_UNMAP_SCHEDULED.with(|f| f.replace(true)) {
+            return;
+        }
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let handler_id: std::rc::Rc<std::cell::RefCell<Option<gtk::glib::SignalHandlerId>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+
+        if let Some(fc) = widget.frame_clock() {
+            let fired_ap = fired.clone();
+            let handler_ap = handler_id.clone();
+            let widget_ap = widget.clone();
+            let id = fc.connect_after_paint(move |clock| {
+                if let Some(sig) = handler_ap.borrow_mut().take() {
+                    clock.disconnect(sig);
+                }
+                if !fired_ap.replace(true) {
+                    widget_ap.display().flush();
+                    commit_pending_unmap();
+                }
+            });
+            *handler_id.borrow_mut() = Some(id);
+        }
+
+        // Safety fallback at priority 125 (strictly after GDK_PRIORITY_REDRAW = 120) in case
+        // `frame_clock()` is unavailable or a synthetic draw does not emit `after-paint`.
+        let fired_idle = fired;
+        let handler_idle = handler_id;
+        let widget_idle = widget.clone();
+        gtk::glib::idle_add_local_full(gtk::glib::Priority::from(125), move || {
+            if let Some(sig) = handler_idle.borrow_mut().take() {
+                if let Some(fc) = widget_idle.frame_clock() {
+                    fc.disconnect(sig);
+                }
+            }
+            if !fired_idle.replace(true) {
+                widget_idle.display().flush();
+                commit_pending_unmap();
+            }
+            gtk::glib::ControlFlow::Break
+        });
+    }
+
     pub(super) fn present_active_now_timed() -> crate::GpuPresentTimings {
         if super::IS_CLOSING.with(|c| c.get()) {
             return crate::GpuPresentTimings::default();
@@ -5480,7 +6390,11 @@ mod gtk_gpu_x11 {
             let Some(ref mut state) = *cell else {
                 return crate::GpuPresentTimings::default();
             };
-            if !state.mapped || !state.overlay_uploaded || state.last_viewports.is_empty() {
+            if !state.lifecycle.mapped
+                || state.lifecycle.pending_unmap_after_cairo_draw
+                || !state.overlay_uploaded
+                || state.last_viewports.is_empty()
+            {
                 return crate::GpuPresentTimings::default();
             }
             let vp_refs: Vec<([f32; 4], &Scene3D)> = state
@@ -5525,13 +6439,27 @@ mod gtk_gpu_x11 {
         GPU_SURFACE_STATE.with(|slot| {
             let mut cell = slot.borrow_mut();
             let state = cell.as_mut()?;
-            if !state.mapped || state.width != w || state.height != h {
+            if !state.lifecycle.mapped
+                || state.lifecycle.pending_unmap_after_cairo_draw
+                || state.width != w
+                || state.height != h
+            {
                 return None;
             }
             // Refresh the live 64x64 incremental dirty-tile overlay surface so screenshot capture
             // exercises and reflects the exact live cached 2D surface composited onto the swapchain.
             let transparent_bg = state.last_transparent_bg;
-            if !rasterize_and_upload_overlay(state, list, w, h, transparent_bg, cursor_overlay) {
+            let punch_hole = !state.last_viewports.is_empty();
+            if !rasterize_and_upload_overlay(
+                state,
+                list,
+                w,
+                h,
+                transparent_bg,
+                cursor_overlay,
+                punch_hole,
+                None,
+            ) {
                 return None;
             }
             state.overlay_uploaded = true;
@@ -5602,7 +6530,7 @@ mod gtk_gpu_x11 {
             .try_with(|slot| {
                 slot.try_borrow()
                     .ok()
-                    .and_then(|s| s.as_ref().map(|st| st.mapped))
+                    .and_then(|s| s.as_ref().map(|st| st.lifecycle.mapped))
                     .unwrap_or(false)
             })
             .unwrap_or(false)
@@ -5649,6 +6577,7 @@ mod gtk_gpu_x11 {
 
     pub(super) fn destroy_active() {
         let _ = GPU_SURFACE_INIT_FAILED.try_with(|f| f.set(false));
+        let _ = POST_PAINT_UNMAP_SCHEDULED.try_with(|f| f.set(false));
         let state = GPU_SURFACE_STATE
             .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
             .ok()
@@ -6064,6 +6993,36 @@ pub fn gtk_gpu_2d_enabled() -> bool {
             Some("1" | "true" | "TRUE" | "yes" | "on")
         )
     })
+}
+
+/// Returns `true` when `STRATA_GTK_CAIRO_2D=1`/`true` forces legacy direct Xlib Cairo
+/// presentation for opaque 2D-only GTK views instead of the VSync Vulkan/wgpu swapchain.
+#[allow(dead_code)]
+fn gtk_force_cairo_2d_enabled() -> bool {
+    static ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV_DISABLED.get_or_init(|| {
+        matches!(
+            std::env::var("STRATA_GTK_CAIRO_2D").ok().as_deref(),
+            Some("1" | "true" | "TRUE" | "yes" | "on")
+        )
+    })
+}
+
+/// Determines whether the live primary GTK X11 window should present through the VSync
+/// `wgpu`/Vulkan swapchain child window.
+///
+/// Opaque 2D-only views (`!transparent_bg`) also use the swapchain (rasterized via Cairo+Pango
+/// with 64x64 incremental dirty-tile caching) so rapid hover redraws and `Alt+Tab` focus
+/// transitions never flicker via un-VSynced Xlib `XCopyArea` repaints, while transparent
+/// frameless 2D windows retain native GTK RGBA compositing unless 3D/GPU-2D is active.
+#[allow(dead_code)]
+pub(crate) fn should_use_gtk_x11_gpu_swapchain(
+    has_3d_viewports: bool,
+    gpu_2d_enabled: bool,
+    transparent_bg: bool,
+    force_cairo_2d: bool,
+) -> bool {
+    has_3d_viewports || gpu_2d_enabled || (!transparent_bg && !force_cairo_2d)
 }
 
 thread_local! {
@@ -7134,6 +8093,16 @@ fn clear_gtk_session_tls() {
     let _ = LAST_SCROLL_POINTER_POS.try_with(|p| p.set(None));
     let _ = LAST_SCROLL_IS_CONTINUOUS.try_with(|c| c.set(false));
     let _ = PENDING_SCROLL_BLIT.try_with(|b| b.set(None));
+    let _ = PENDING_OVERLAY_DAMAGE.try_with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    let _ = PENDING_CAIRO_DAMAGE.try_with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            *g = None;
+        }
+    });
     let _ = CURR_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
     let _ = PREV_TICK_VSYNC_PRESENTED.try_with(|v| v.set(false));
     let _ = FRAME_CLOCK_EMPIRICAL_SLOW.try_with(|s| s.set(false));
@@ -7174,8 +8143,7 @@ where
     let effective_anchor = config.effective_anchor();
     let docked = config.is_docked();
     let decorated = config.decoration == crate::window::WindowDecoration::NativeOs;
-    let transparent = config.transparent
-        || config.decoration == crate::window::WindowDecoration::FramelessTransparent;
+    let transparent = config.uses_transparent_surface();
     let resizable = if docked { false } else { config.resizable };
     let always_on_top = docked || config.always_on_top;
 
@@ -7260,9 +8228,7 @@ where
     }
 
     let drawing_area = gtk::DrawingArea::new();
-    if transparent {
-        drawing_area.set_app_paintable(true);
-    }
+    drawing_area.set_app_paintable(true);
     drawing_area.add_events(
         gtk::gdk::EventMask::BUTTON_PRESS_MASK
             | gtk::gdk::EventMask::BUTTON_RELEASE_MASK
@@ -7303,6 +8269,8 @@ where
         if let Some(gdk_win) = widget.window() {
             im_realize.set_client_window(Some(&gdk_win));
         }
+        #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+        gtk_gpu_x11::disable_x11_window_background(widget);
     });
 
     let im_unrealize = im_context.clone();
@@ -7350,7 +8318,11 @@ where
         IN_LIVE_GTK_DRAW.with(|live| live.set(true));
         (on_draw_cb.borrow_mut())(w, h, cr);
         IN_LIVE_GTK_DRAW.with(|live| live.set(false));
-        gtk::glib::Propagation::Proceed
+        #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+        if is_primary && gtk_gpu_x11::has_pending_unmap() {
+            gtk_gpu_x11::schedule_post_paint_unmap(widget);
+        }
+        gtk::glib::Propagation::Stop
     });
 
     let tick_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
@@ -7427,8 +8399,7 @@ where
                 let tick_ev = crate::events::PlatformEvent::AnimationTick;
                 let changed = (on_event_strong.borrow_mut())(&tick_ev);
                 if changed {
-                    use gtk::prelude::WidgetExt;
-                    da.queue_draw();
+                    queue_draw_with_pending_damage(&da);
                 }
                 arm_next_tick(
                     da,
@@ -7513,7 +8484,7 @@ where
                     let tick_ev = crate::events::PlatformEvent::AnimationTick;
                     let changed = (on_event_strong.borrow_mut())(&tick_ev);
                     if changed {
-                        widget.queue_draw();
+                        queue_draw_with_pending_damage(widget);
                     }
                     if IS_CLOSING.with(|c| c.get())
                         || win_closing.get()
@@ -7570,7 +8541,7 @@ where
                         let tick_ev = crate::events::PlatformEvent::AnimationTick;
                         let changed = (on_event_strong.borrow_mut())(&tick_ev);
                         if changed {
-                            da.queue_draw();
+                            queue_draw_with_pending_damage(&da);
                         }
                         arm_next_tick(
                             da,
@@ -7770,8 +8741,7 @@ where
     }
 
     // Mouse button click handler
-    let frameless_resizable =
-        resizable && config.decoration == crate::window::WindowDecoration::FramelessTransparent;
+    let frameless_resizable = config.supports_frameless_resize();
     let window_for_resize = window.clone();
     let active_gtk_buttons = std::rc::Rc::new(std::cell::Cell::new(0u8));
 
@@ -7791,6 +8761,8 @@ where
 
     let on_event_mouse = on_event_rc.clone();
     let active_btns_press = active_gtk_buttons.clone();
+    let win_maximized_press = win_maximized.clone();
+    let win_fullscreen_press = win_fullscreen.clone();
     drawing_area.connect_button_press_event(move |widget, event| {
         use gtk::prelude::GtkWindowExt;
         use gtk::prelude::WidgetExt;
@@ -7798,6 +8770,8 @@ where
         let (root_x, root_y) = event.root();
 
         if frameless_resizable
+            && !win_maximized_press.get()
+            && !win_fullscreen_press.get()
             && event.button() == 1
             && event.event_type() == gtk::gdk::EventType::ButtonPress
         {
@@ -7857,7 +8831,7 @@ where
         };
 
         if (on_event_mouse.borrow_mut())(&plat_event) {
-            widget.queue_draw();
+            queue_draw_with_pending_damage(widget);
         }
 
         gtk::glib::Propagation::Proceed
@@ -7902,7 +8876,7 @@ where
         };
 
         if (on_event_release.borrow_mut())(&plat_event) {
-            widget.queue_draw();
+            queue_draw_with_pending_damage(widget);
         }
 
         gtk::glib::Propagation::Proceed
@@ -7911,6 +8885,8 @@ where
     // Pointer motion handler
     let on_event_motion = on_event_rc.clone();
     let active_btns_motion = active_gtk_buttons.clone();
+    let win_maximized_motion = win_maximized.clone();
+    let win_fullscreen_motion = win_fullscreen.clone();
     drawing_area.connect_motion_notify_event(move |widget, event| {
         use gtk::prelude::WidgetExt;
         let (x, y) = event.position();
@@ -7957,7 +8933,7 @@ where
                         y: y as f32,
                     };
                     if (on_event_motion.borrow_mut())(&up_event) {
-                        widget.queue_draw();
+                        queue_draw_with_pending_damage(widget);
                     }
                 }
             }
@@ -8001,10 +8977,10 @@ where
         };
 
         if (on_event_motion.borrow_mut())(&plat_event) {
-            widget.queue_draw();
+            queue_draw_with_pending_damage(widget);
         }
 
-        if frameless_resizable {
+        if frameless_resizable && !win_maximized_motion.get() && !win_fullscreen_motion.get() {
             let alloc = widget.allocation();
             if let Some((_, cursor)) = frameless_resize_edge(x, y, alloc.width(), alloc.height()) {
                 gtk_set_cursor(cursor);
@@ -8021,7 +8997,7 @@ where
         }
         let plat_event = crate::events::PlatformEvent::CursorLeft;
         if (on_event_leave.borrow_mut())(&plat_event) {
-            widget.queue_draw();
+            queue_draw_with_pending_damage(widget);
         }
         gtk::glib::Propagation::Proceed
     });
@@ -8293,17 +9269,20 @@ where
         gtk::glib::Propagation::Proceed
     });
 
-    // Maximize-state tracking so the UI can swap its maximize / restore affordance.
+    // Maximize & fullscreen state tracking so the UI can swap its affordance and disable
+    // frameless edge resizing while maximized or fullscreen.
     let on_event_state = on_event_rc.clone();
     let da_state = drawing_area.clone();
     let win_maximized_state = win_maximized.clone();
+    let win_fullscreen_state = win_fullscreen.clone();
     window.connect_window_state_event(move |_widget, event| {
-        let maximized = event
-            .new_window_state()
-            .contains(gtk::gdk::WindowState::MAXIMIZED);
-        let changed = event
-            .changed_mask()
-            .contains(gtk::gdk::WindowState::MAXIMIZED);
+        let new_state = event.new_window_state();
+        let changed_mask = event.changed_mask();
+        if changed_mask.contains(gtk::gdk::WindowState::FULLSCREEN) {
+            win_fullscreen_state.set(new_state.contains(gtk::gdk::WindowState::FULLSCREEN));
+        }
+        let maximized = new_state.contains(gtk::gdk::WindowState::MAXIMIZED);
+        let changed = changed_mask.contains(gtk::gdk::WindowState::MAXIMIZED);
         if changed {
             win_maximized_state.set(maximized);
             if is_primary {
@@ -8883,6 +9862,189 @@ mod frameless_resize_tests {
             Some((gtk::gdk::WindowEdge::South, CursorIcon::ResizeS))
         );
         assert_eq!(frameless_resize_edge(400.0, 300.0, 800, 600), None);
+    }
+
+    #[test]
+    fn test_client_side_decorations_supports_opaque_frameless_resize() {
+        use crate::window::{WindowConfig, WindowDecoration};
+
+        let csd = WindowConfig {
+            decoration: WindowDecoration::ClientSideDecorations,
+            resizable: true,
+            transparent: false,
+            ..Default::default()
+        };
+        assert!(
+            csd.supports_frameless_resize(),
+            "ClientSideDecorations must enable frameless resize without FramelessTransparent"
+        );
+        assert!(
+            !csd.uses_transparent_surface(),
+            "ClientSideDecorations must remain opaque by default"
+        );
+
+        let transparent_frameless = WindowConfig {
+            decoration: WindowDecoration::FramelessTransparent,
+            resizable: true,
+            transparent: false,
+            ..Default::default()
+        };
+        assert!(transparent_frameless.supports_frameless_resize());
+        assert!(transparent_frameless.uses_transparent_surface());
+
+        let native = WindowConfig {
+            decoration: WindowDecoration::NativeOs,
+            resizable: true,
+            transparent: false,
+            ..Default::default()
+        };
+        assert!(!native.supports_frameless_resize());
+        assert!(!native.uses_transparent_surface());
+
+        let non_resizable_csd = WindowConfig {
+            decoration: WindowDecoration::ClientSideDecorations,
+            resizable: false,
+            ..Default::default()
+        };
+        assert!(!non_resizable_csd.supports_frameless_resize());
+
+        let docked_csd = WindowConfig {
+            decoration: WindowDecoration::ClientSideDecorations,
+            resizable: true,
+            dock_bottom_right: true,
+            ..Default::default()
+        };
+        assert!(!docked_csd.supports_frameless_resize());
+    }
+
+    #[test]
+    fn test_should_use_gtk_x11_gpu_swapchain_policy() {
+        use super::should_use_gtk_x11_gpu_swapchain;
+
+        // Opaque 2D-only views (e.g., ClientSideDecorations / NativeOs) use the VSync GPU
+        // swapchain by default so rapid hover redraws and focus events never flicker.
+        assert!(should_use_gtk_x11_gpu_swapchain(false, false, false, false));
+        // Explicit STRATA_GTK_CAIRO_2D opt-out falls back to GTK Cairo for 2D-only views.
+        assert!(!should_use_gtk_x11_gpu_swapchain(false, false, false, true));
+        // 3D viewports or GPU-2D always use the swapchain even when force_cairo_2d is set.
+        assert!(should_use_gtk_x11_gpu_swapchain(true, false, false, true));
+        assert!(should_use_gtk_x11_gpu_swapchain(false, true, false, true));
+        // Transparent frameless 2D-only views stay on GTK RGBA Cairo unless 3D/GPU-2D is active.
+        assert!(!should_use_gtk_x11_gpu_swapchain(false, false, true, false));
+        assert!(should_use_gtk_x11_gpu_swapchain(true, false, true, false));
+        assert!(should_use_gtk_x11_gpu_swapchain(false, true, true, false));
+    }
+
+    #[test]
+    fn test_gpu_surface_map_lifecycle_synchronizes_3d_2d_transitions() {
+        use super::{GpuSurfaceMapLifecycle, GpuSurfaceTransitionAction};
+
+        let mut lc = GpuSurfaceMapLifecycle::default();
+        assert!(!lc.mapped);
+
+        // 1. Staying in 2D while unmapped is a clean no-op.
+        assert_eq!(
+            lc.plan_frame(false, false),
+            GpuSurfaceTransitionAction::NoOpUnmapped
+        );
+        assert!(!lc.commit_after_paint_unmap());
+
+        // 2. 2D -> 3D: must prepare overlay & 3D cache BEFORE mapping, then map.
+        assert_eq!(
+            lc.plan_frame(true, true),
+            GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                needs_map_before_present: true
+            }
+        );
+        lc.mapped = true;
+
+        // 3. Steady-state 3D frame: already mapped, no map/unmap churn.
+        assert_eq!(
+            lc.plan_frame(true, false),
+            GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                needs_map_before_present: false
+            }
+        );
+
+        // 4. 3D -> 2D triggered inside `on_event` (outside `connect_draw`): must NOT unmap
+        // immediately — presents an opaque 2D transition frame and defers unmap until after-paint.
+        assert_eq!(
+            lc.plan_frame(false, false),
+            GpuSurfaceTransitionAction::Present2DTransitionAndDeferUnmap
+        );
+        assert!(lc.mapped);
+        assert!(lc.pending_unmap_after_cairo_draw);
+
+        // 5. GTK `connect_draw` paints the 2D Cairo frame while child stays mapped, deferring unmap.
+        assert_eq!(
+            lc.plan_frame(false, true),
+            GpuSurfaceTransitionAction::DeferUnmapUntilAfterPaint
+        );
+        assert!(lc.mapped);
+        assert!(lc.pending_unmap_after_cairo_draw);
+
+        // 6. `after-paint` fires after `gdk_window_end_paint`: commits XUnmapWindow cleanly.
+        assert!(lc.commit_after_paint_unmap());
+        assert!(!lc.mapped);
+        assert!(!lc.pending_unmap_after_cairo_draw);
+
+        // 7. Subsequent 2D -> 3D remap requests map-before-present again.
+        assert_eq!(
+            lc.plan_frame(true, false),
+            GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                needs_map_before_present: true
+            }
+        );
+        lc.mapped = true;
+
+        // 8. Rapid 3D -> 2D -> 3D flip before `after-paint` fires cancels pending unmap cleanly.
+        assert_eq!(
+            lc.plan_frame(false, false),
+            GpuSurfaceTransitionAction::Present2DTransitionAndDeferUnmap
+        );
+        assert!(lc.pending_unmap_after_cairo_draw);
+        assert_eq!(
+            lc.plan_frame(true, false),
+            GpuSurfaceTransitionAction::PrepareAndPresent3D {
+                needs_map_before_present: false
+            }
+        );
+        assert!(!lc.pending_unmap_after_cairo_draw);
+        assert!(!lc.commit_after_paint_unmap());
+        assert!(lc.mapped);
+    }
+
+    #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+    #[test]
+    fn test_localized_portal_damage_marks_only_intersecting_64px_tiles() {
+        let w = 1280u32;
+        let h = 720u32;
+        let cols = (w as usize).div_ceil(64); // 20
+        let rows = (h as usize).div_ceil(64); // 12 -> 240 total tiles
+        let mut bits = Vec::new();
+        let mut rects = Vec::new();
+
+        // Two disjoint hovered modal buttons on opposite sides of a centered dialog.
+        let cancel_btn = strata_layout::Rect::new(420.0, 410.0, 96.0, 32.0);
+        let confirm_btn = strata_layout::Rect::new(720.0, 410.0, 96.0, 32.0);
+        let dirty = super::gtk_gpu_x11::mark_damage_rects_in_tile_grid(
+            &[cancel_btn, confirm_btn],
+            w,
+            h,
+            cols,
+            rows,
+            &mut bits,
+            &mut rects,
+        );
+        assert!(
+            dirty > 0 && dirty <= 6,
+            "disjoint modal buttons should dirty at most 6 tiles out of 240, got {dirty}"
+        );
+        assert_eq!(
+            rects.len(),
+            2,
+            "disjoint buttons must stay two separate tight upload rects instead of merging across the dialog"
+        );
     }
 
     #[test]
@@ -9786,5 +10948,54 @@ mod frameless_resize_tests {
 
         super::clear_gtk_session_tls();
         assert_eq!(super::ACTIVE_MSAA_SAMPLES.with(|m| m.get()), 1);
+    }
+
+    #[test]
+    fn test_hash_single_draw_command_distinguishes_svg_gradients() {
+        use strata_layout::Rect;
+        use strata_render::{
+            DrawCommand, FillRule, StrokeLineCap, StrokeLineJoin, SvgGradientStop,
+            SvgGradientUnits, SvgLinearGradient, SvgSpreadMethod,
+        };
+        use strata_style::types::Color;
+
+        let make_cmd = |end_color: Color| DrawCommand::DrawSvgPath {
+            bounds: Rect::new(0.0, 0.0, 32.0, 32.0),
+            path_data: "M 0 0 h 32 v 32 h -32 Z".to_string(),
+            stroke_color: None,
+            fill_color: None,
+            fill_gradient: Some(SvgLinearGradient {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 0.0,
+                units: SvgGradientUnits::ObjectBoundingBox,
+                spread: SvgSpreadMethod::Pad,
+                stops: vec![
+                    SvgGradientStop {
+                        offset: 0.0,
+                        color: Color::rgb(255, 0, 0),
+                    },
+                    SvgGradientStop {
+                        offset: 1.0,
+                        color: end_color,
+                    },
+                ],
+            }),
+            stroke_gradient: None,
+            stroke_width: 0.0,
+            stroke_linecap: StrokeLineCap::Butt,
+            stroke_linejoin: StrokeLineJoin::Miter,
+            stroke_dasharray: Vec::new(),
+            fill_rule: FillRule::NonZero,
+            view_box: (32.0, 32.0),
+        };
+
+        let h1 = super::gtk_gpu_x11::hash_single_draw_command(&make_cmd(Color::rgb(0, 0, 255)), 0);
+        let h2 = super::gtk_gpu_x11::hash_single_draw_command(&make_cmd(Color::rgb(0, 255, 0)), 0);
+        assert_ne!(
+            h1, h2,
+            "64x64 overlay tile cache hash must distinguish SVG linearGradient stop colors"
+        );
     }
 }

@@ -107,11 +107,13 @@ impl HidDevice {
     pub fn read_report(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         #[cfg(target_os = "linux")]
         {
-            let n = unsafe {
-                libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-            };
+            let n =
+                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
-                Err(format!("HID read error: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "HID read error: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(n as usize)
             }
@@ -134,7 +136,10 @@ impl HidDevice {
                 )
             };
             if n < 0 {
-                Err(format!("HID write error: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "HID write error: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(n as usize)
             }
@@ -157,7 +162,10 @@ impl HidDevice {
                 )
             };
             if rc < 0 {
-                Err(format!("HIDIOCSFEATURE failed: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "HIDIOCSFEATURE failed: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(rc as usize)
             }
@@ -180,7 +188,10 @@ impl HidDevice {
                 )
             };
             if rc < 0 {
-                Err(format!("HIDIOCGFEATURE failed: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "HIDIOCGFEATURE failed: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(rc as usize)
             }
@@ -238,7 +249,10 @@ impl MockHidDevice {
     }
 
     pub fn written_reports(&self) -> Vec<Vec<u8>> {
-        self.out_reports.lock().map(|v| v.clone()).unwrap_or_default()
+        self.out_reports
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default()
     }
 
     pub fn send_feature_report(&self, report_id: u8, payload: Vec<u8>) {

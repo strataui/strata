@@ -408,21 +408,29 @@ impl HudController {
         let x = self.state.x + 16.0;
         let w = self.state.width - 32.0;
 
-        let (avg_cpu, p50_cpu, p95_cpu, p99_cpu, jank_count, total_samples, budget_us, latest_sample) =
-            if let Some(p) = profiler {
-                (
-                    p.average_cpu_time_us(),
-                    p.p50_cpu_time_us(),
-                    p.p95_cpu_time_us(),
-                    p.p99_cpu_time_us(),
-                    p.jank_frame_count(),
-                    p.sample_count(),
-                    p.frame_budget_us(),
-                    p.samples().last().copied(),
-                )
-            } else {
-                (0.0, 0, 0, 0, 0, 0, 16666, None)
-            };
+        let (
+            avg_cpu,
+            p50_cpu,
+            p95_cpu,
+            p99_cpu,
+            jank_count,
+            total_samples,
+            budget_us,
+            latest_sample,
+        ) = if let Some(p) = profiler {
+            (
+                p.average_cpu_time_us(),
+                p.p50_cpu_time_us(),
+                p.p95_cpu_time_us(),
+                p.p99_cpu_time_us(),
+                p.jank_frame_count(),
+                p.sample_count(),
+                p.frame_budget_us(),
+                p.samples().last().copied(),
+            )
+        } else {
+            (0.0, 0, 0, 0, 0, 0, 16666, None)
+        };
 
         let budget_ms = budget_us as f32 / 1000.0;
         let gpu_tag = latest_sample
@@ -884,13 +892,25 @@ impl HudController {
         };
 
         let total = tt.len();
-        let cur_idx = if total == 0 { 0 } else { tt.current_index() + 1 };
+        let cur_idx = if total == 0 {
+            0
+        } else {
+            tt.current_index() + 1
+        };
         let header = format!(
             "Time-Travel Snapshots: {}/{}  |  Back: {}  |  Forward: {}",
             cur_idx,
             total,
-            if tt.can_step_back() { "available" } else { "start" },
-            if tt.can_step_forward() { "available" } else { "head" },
+            if tt.can_step_back() {
+                "available"
+            } else {
+                "start"
+            },
+            if tt.can_step_forward() {
+                "available"
+            } else {
+                "head"
+            },
         );
         display_list.push(DrawCommand::DrawText {
             origin: (x, content_y),

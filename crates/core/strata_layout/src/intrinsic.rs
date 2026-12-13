@@ -116,7 +116,8 @@ pub fn compute_min_max_sizes_guarded(
         if depth > crate::tree::MAX_LAYOUT_DEPTH {
             continue;
         }
-        if node.intrinsic_cache.get(parent_size).is_some() || memo_lookup(node, parent_size).is_some()
+        if node.intrinsic_cache.get(parent_size).is_some()
+            || memo_lookup(node, parent_size).is_some()
         {
             continue;
         }
@@ -162,7 +163,11 @@ pub fn compute_min_max_sizes_guarded(
 }
 
 #[inline]
-fn lookup_child_min_max(child: &LayoutNode, parent_size: Option<f32>, child_depth: usize) -> MinMaxSizes {
+fn lookup_child_min_max(
+    child: &LayoutNode,
+    parent_size: Option<f32>,
+    child_depth: usize,
+) -> MinMaxSizes {
     if child_depth > crate::tree::MAX_LAYOUT_DEPTH {
         return MinMaxSizes::zero();
     }
@@ -271,11 +276,7 @@ fn try_compute_leaf_or_definite_min_max(
     Some(finish_node_min_max(node, parent_size, 0))
 }
 
-fn finish_node_min_max(
-    node: &LayoutNode,
-    parent_size: Option<f32>,
-    depth: usize,
-) -> MinMaxSizes {
+fn finish_node_min_max(node: &LayoutNode, parent_size: Option<f32>, depth: usize) -> MinMaxSizes {
     let avail = parent_size.unwrap_or(0.0);
 
     if node.text.is_none()
@@ -288,8 +289,9 @@ fn finish_node_min_max(
         }
     }
 
-    let inline_insets = node.style.padding.left
-        + node.style.padding.right
+    let eff_pad = node.style.effective_padding_with_scrollbar_gutter();
+    let inline_insets = eff_pad.left
+        + eff_pad.right
         + node.style.border_width.left
         + node.style.border_width.right;
 
@@ -454,7 +456,19 @@ fn finish_grid_min_max_sizes(
     let gap_col = node.style.gap_col.max(node.style.gap);
 
     if !node.style.grid_template_columns.is_empty() {
-        let num_tracks = node.style.grid_template_columns.len();
+        let mut flat_cols: Vec<&GridTrack> =
+            Vec::with_capacity(node.style.grid_template_columns.len());
+        for track in &node.style.grid_template_columns {
+            match track {
+                GridTrack::AutoRepeat(_, pattern) => {
+                    for t in pattern {
+                        flat_cols.push(t);
+                    }
+                }
+                other => flat_cols.push(other),
+            }
+        }
+        let num_tracks = flat_cols.len().max(1);
         let mut track_items: Vec<Vec<&LayoutNode>> = vec![Vec::new(); num_tracks];
 
         for (idx, child) in in_flow_children.iter().enumerate() {
@@ -473,7 +487,7 @@ fn finish_grid_min_max_sizes(
         let mut sum_min = 0.0f32;
         let mut sum_max = 0.0f32;
 
-        for (col_idx, track) in node.style.grid_template_columns.iter().enumerate() {
+        for (col_idx, track) in flat_cols.iter().enumerate() {
             let items = &track_items[col_idx];
             let mut items_min = 0.0f32;
             let mut items_max = 0.0f32;
@@ -534,7 +548,7 @@ fn finish_grid_min_max_sizes(
                     sum_min += t_min;
                     sum_max += t_max.max(t_min);
                 }
-                GridTrack::Subgrid => {
+                GridTrack::Subgrid | GridTrack::AutoRepeat(_, _) => {
                     sum_min += items_min;
                     sum_max += items_max;
                 }

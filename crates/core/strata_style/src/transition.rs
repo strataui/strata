@@ -700,6 +700,14 @@ impl TransitionManager {
             .collect()
     }
 
+    /// Returns all node IDs that currently have at least one active transition.
+    pub fn active_node_ids(&self) -> Vec<u64> {
+        self.node_transitions
+            .iter()
+            .filter_map(|(&node_id, list)| if list.is_empty() { None } else { Some(node_id) })
+            .collect()
+    }
+
     /// Diffs the previous computed style against the new style for `node_id`,
     /// initiating, retargeting, or reversing transitions per W3C specification.
     pub fn update_styles(
@@ -967,23 +975,24 @@ impl TransitionManager {
                 other => other.resolve_px(parent_axis, 16.0, font_size),
             }
         };
-        let detect_lock = |prop: TransitionProperty, parent_axis: f32, vp_axis: f32| -> Option<f32> {
-            let trans = transitions.iter().find(|t| t.property == prop)?;
-            let (AnimatableValue::Dimension(from_d), AnimatableValue::Dimension(to_d)) =
-                (&trans.from_value, &trans.to_value)
-            else {
-                return None;
+        let detect_lock =
+            |prop: TransitionProperty, parent_axis: f32, vp_axis: f32| -> Option<f32> {
+                let trans = transitions.iter().find(|t| t.property == prop)?;
+                let (AnimatableValue::Dimension(from_d), AnimatableValue::Dimension(to_d)) =
+                    (&trans.from_value, &trans.to_value)
+                else {
+                    return None;
+                };
+                let a = resolve_dim_px(*from_d, parent_axis, vp_axis)?;
+                let b = resolve_dim_px(*to_d, parent_axis, vp_axis)?;
+                let lo = a.min(b).max(0.0);
+                let hi = a.max(b).max(0.0);
+                if hi > 1.0 && (lo <= 1.0 || (lo <= 48.0 && hi >= lo * 2.0)) {
+                    Some(hi)
+                } else {
+                    None
+                }
             };
-            let a = resolve_dim_px(*from_d, parent_axis, vp_axis)?;
-            let b = resolve_dim_px(*to_d, parent_axis, vp_axis)?;
-            let lo = a.min(b).max(0.0);
-            let hi = a.max(b).max(0.0);
-            if hi > 1.0 && (lo <= 1.0 || (lo <= 48.0 && hi >= lo * 2.0)) {
-                Some(hi)
-            } else {
-                None
-            }
-        };
 
         let lock_w = detect_lock(TransitionProperty::Width, parent_w, viewport_w)
             .or_else(|| detect_lock(TransitionProperty::MaxWidth, parent_w, viewport_w));

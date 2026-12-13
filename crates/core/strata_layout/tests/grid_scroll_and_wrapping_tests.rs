@@ -1,7 +1,5 @@
 use strata_layout::prelude::*;
-use strata_style::types::{
-    ComputedStyle, Dimension, Display, FlexDirection, GridTrack, Overflow,
-};
+use strata_style::types::{ComputedStyle, Dimension, Display, FlexDirection, GridTrack, Overflow};
 
 #[test]
 fn test_grid_definite_height_overflow_auto_sizes_rows_by_content_and_scrolls() {

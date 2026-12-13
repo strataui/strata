@@ -11,7 +11,9 @@ use strata::prelude::*;
 
 #[test]
 fn test_stylus_pressure_tilt_twist_and_hover_dispatch_to_dom() {
-    let captured = Rc::new(RefCell::new(Vec::<(&'static str, f32, f32, f32, f32)>::new()));
+    let captured = Rc::new(RefCell::new(
+        Vec::<(&'static str, f32, f32, f32, f32)>::new(),
+    ));
     let cap_down = captured.clone();
     let cap_move = captured.clone();
 

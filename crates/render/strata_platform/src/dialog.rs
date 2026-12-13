@@ -1371,10 +1371,7 @@ mod macos_backend {
             return;
         }
         let arc_ref = &*(*blk).payload;
-        let state_opt = arc_ref
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let state_opt = arc_ref.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut state) = state_opt {
             let panel = state.panel as *mut c_void;
             let result = if response == 1 && !panel.is_null() {
@@ -1788,8 +1785,7 @@ mod macos_backend {
                 std::mem::transmute(objc_msgSend as *const ());
             msg_set_str(alert, set_msg_sel, ns_title);
 
-            let set_info_sel =
-                sel_registerName(b"setInformativeText:\0".as_ptr() as *const c_char);
+            let set_info_sel = sel_registerName(b"setInformativeText:\0".as_ptr() as *const c_char);
             let ns_msg = ns_string(&message_owned);
             msg_set_str(alert, set_info_sel, ns_msg);
 

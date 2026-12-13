@@ -196,7 +196,11 @@ impl DirectoryWatcher {
             || path
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| extensions.iter().any(|allowed| allowed.eq_ignore_ascii_case(e)))
+                .map(|e| {
+                    extensions
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(e))
+                })
                 .unwrap_or(false);
         if !ext_ok {
             return;

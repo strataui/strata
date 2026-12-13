@@ -102,8 +102,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<AudioBuffer, AudioError> {
 
     while pos + 8 <= bytes.len() {
         let chunk_id = &bytes[pos..pos + 4];
-        let chunk_size =
-            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let chunk_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         pos += 8;
 
         let available = bytes.len().saturating_sub(pos);
@@ -118,8 +117,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<AudioBuffer, AudioError> {
             }
             let audio_format = u16::from_le_bytes([payload[0], payload[1]]);
             let channels = u16::from_le_bytes([payload[2], payload[3]]);
-            let sample_rate =
-                u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
 
             // Support WAVE_FORMAT_EXTENSIBLE (0xFFFE) by inspecting subformat GUID first 2 bytes.
@@ -312,7 +310,8 @@ impl<W: Write + Seek> WavWriter<W> {
 
     /// Appends interleaved `f32` samples in `[-1.0, 1.0]` to the WAV stream.
     pub fn write_interleaved_f32(&mut self, samples: &[f32]) -> Result<(), AudioError> {
-        let mut scratch = Vec::with_capacity(samples.len() * self.format.bytes_per_sample() as usize);
+        let mut scratch =
+            Vec::with_capacity(samples.len() * self.format.bytes_per_sample() as usize);
         match self.format {
             WavSampleFormat::Pcm16 => {
                 for &s in samples {

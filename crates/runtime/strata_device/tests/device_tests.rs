@@ -417,8 +417,14 @@ fn test_reactive_geolocation_and_hardware_sensor_hooks() {
     let imu_val = ImuReading::from_accel_gyro([0.0, 4.9033, 8.4928], [0.01, -0.02, 0.03]);
     let [qx, qy, qz, qw] = imu_val.quaternion;
     let q_norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
-    assert!((q_norm - 1.0).abs() < 1e-4, "IMU quaternion must be unit length");
-    assert!((imu_val.attitude_deg[0] - 30.0).abs() < 0.2, "Expected ~30 deg roll");
+    assert!(
+        (q_norm - 1.0).abs() < 1e-4,
+        "IMU quaternion must be unit length"
+    );
+    assert!(
+        (imu_val.attitude_deg[0] - 30.0).abs() < 0.2,
+        "Expected ~30 deg roll"
+    );
     controller.set_imu(imu_val);
     assert!(imu.get().available);
 
@@ -455,10 +461,8 @@ fn test_linux_iio_sysfs_parsers_and_nmea_file_probe() {
         probe_linux_iio_compass_in_dir, probe_linux_iio_imu_in_dir, probe_nmea_file,
     };
 
-    let tmp_root = std::env::temp_dir().join(format!(
-        "strata_device_iio_test_{}",
-        std::process::id()
-    ));
+    let tmp_root =
+        std::env::temp_dir().join(format!("strata_device_iio_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
 
     // Synthetic Linux IIO sysfs tree (`:` is illegal on Windows NTFS, so use `iio_device*` there)
@@ -536,4 +540,3 @@ fn test_linux_iio_sysfs_parsers_and_nmea_file_probe() {
 
     let _ = fs::remove_dir_all(&tmp_root);
 }
-

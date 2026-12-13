@@ -674,7 +674,12 @@ pub fn refresh_sensors_from_hardware(allow_ip_fallback: bool) -> bool {
 // ---------------------------------------------------------------------------
 
 fn read_f32_file(path: &Path) -> Option<f32> {
-    fs::read_to_string(path).ok()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 fn iter_iio_device_dirs(root: &Path) -> Vec<std::path::PathBuf> {
@@ -703,8 +708,8 @@ pub fn probe_linux_iio_compass_in_dir(iio_root: &Path) -> Option<CompassReading>
     for dev in iter_iio_device_dirs(iio_root) {
         if let Some(raw_hdg) = read_f32_file(&dev.join("in_rot_from_north_magnetic_tilt_comp_raw"))
         {
-            let scale =
-                read_f32_file(&dev.join("in_rot_from_north_magnetic_tilt_comp_scale")).unwrap_or(1.0);
+            let scale = read_f32_file(&dev.join("in_rot_from_north_magnetic_tilt_comp_scale"))
+                .unwrap_or(1.0);
             let hdg = (raw_hdg * scale).rem_euclid(360.0);
             return Some(CompassReading {
                 available: true,
@@ -787,7 +792,13 @@ pub fn probe_linux_iio_barometer_in_dir(iio_root: &Path) -> Option<BarometerRead
                 p_kpa * 10.0
             };
             let temp_c = read_f32_file(&dev.join("in_temp_input"))
-                .map(|milli_c| if milli_c.abs() > 200.0 { milli_c / 1000.0 } else { milli_c })
+                .map(|milli_c| {
+                    if milli_c.abs() > 200.0 {
+                        milli_c / 1000.0
+                    } else {
+                        milli_c
+                    }
+                })
                 .or_else(|| {
                     let raw = read_f32_file(&dev.join("in_temp_raw"))?;
                     let scale = read_f32_file(&dev.join("in_temp_scale")).unwrap_or(1.0);

@@ -113,6 +113,8 @@ pub enum DrawCommand {
         path_data: String,
         stroke_color: Option<Color>,
         fill_color: Option<Color>,
+        fill_gradient: Option<strata_layout::SvgLinearGradient>,
+        stroke_gradient: Option<strata_layout::SvgLinearGradient>,
         stroke_width: f32,
         stroke_linecap: strata_layout::StrokeLineCap,
         stroke_linejoin: strata_layout::StrokeLineJoin,
@@ -710,7 +712,15 @@ impl Compositor {
         let mut list = DisplayList::new();
         let cull_rect = Self::cull_rect_for_viewport(viewport);
         Self::paint_stacking_context_inner(
-            root, &mut list, cull_rect, cull_rect, &[], true, scrollbars, 0, None,
+            root,
+            &mut list,
+            cull_rect,
+            cull_rect,
+            &[],
+            true,
+            scrollbars,
+            0,
+            None,
         );
         list
     }
@@ -739,12 +749,34 @@ impl Compositor {
         viewport: Option<Rect>,
         scrollbars: &[ScrollbarOverlay],
     ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<ScrollPaintSlot>) {
+        let (list, isolated, scroll, _canvas2d) =
+            Self::build_document_display_list_with_all_slots_and_canvases(
+                root, viewport, scrollbars,
+            );
+        (list, isolated, scroll)
+    }
+
+    /// Compiles the document stacking contexts and records command slots for isolated stacking
+    /// contexts, scroll containers, and callback-driven `<Canvas2D>` elements so lightweight
+    /// dirty-canvas repaints can update `DrawCommand::DrawCanvas2D` commands in place.
+    pub fn build_document_display_list_with_all_slots_and_canvases(
+        root: &LayoutNode,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+    ) {
         let mut list = DisplayList::new();
         let mut isolated = Vec::new();
         let mut scroll = Vec::new();
+        let mut canvas2d = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut isolated,
             scroll: &mut scroll,
+            canvas2d: &mut canvas2d,
         };
         let cull_rect = Self::cull_rect_for_viewport(viewport);
         Self::paint_stacking_context_inner(
@@ -758,7 +790,7 @@ impl Compositor {
             0,
             Some(&mut recorder),
         );
-        (list, isolated, scroll)
+        (list, isolated, scroll, canvas2d)
     }
 
     /// Re-paints a single isolated stacking context node using the exact clip/cull/depth context
@@ -768,12 +800,26 @@ impl Compositor {
         slot: &IsolatedPaintSlot,
         scrollbars: &[ScrollbarOverlay],
     ) -> (DisplayList, Vec<IsolatedPaintSlot>) {
+        let (list, child_slots, _child_canvas2d) =
+            Self::paint_isolated_slot_with_canvases(node, slot, scrollbars);
+        (list, child_slots)
+    }
+
+    /// Re-paints a single isolated stacking context node and also returns any callback-driven
+    /// [`Canvas2DPaintSlot`]s emitted inside the re-painted subtree.
+    pub fn paint_isolated_slot_with_canvases(
+        node: &LayoutNode,
+        slot: &IsolatedPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<Canvas2DPaintSlot>) {
         let mut list = DisplayList::new();
         let mut child_slots = Vec::new();
         let mut child_scroll = Vec::new();
+        let mut child_canvas2d = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut child_slots,
             scroll: &mut child_scroll,
+            canvas2d: &mut child_canvas2d,
         };
         Self::paint_stacking_context_inner(
             node,
@@ -786,7 +832,7 @@ impl Compositor {
             slot.depth,
             Some(&mut recorder),
         );
-        (list, child_slots)
+        (list, child_slots, child_canvas2d)
     }
 
     /// Re-paints a single scrollable container slot using the exact clip/cull/depth context
@@ -796,12 +842,31 @@ impl Compositor {
         slot: &ScrollPaintSlot,
         scrollbars: &[ScrollbarOverlay],
     ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<ScrollPaintSlot>) {
+        let (list, isolated, scroll, _canvas2d) =
+            Self::paint_scroll_slot_with_canvases(node, slot, scrollbars);
+        (list, isolated, scroll)
+    }
+
+    /// Re-paints a single scrollable container slot and also returns any callback-driven
+    /// [`Canvas2DPaintSlot`]s emitted inside the scrolled subtree.
+    pub fn paint_scroll_slot_with_canvases(
+        node: &LayoutNode,
+        slot: &ScrollPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+    ) {
         let mut list = DisplayList::new();
         let mut isolated = Vec::new();
         let mut scroll = Vec::new();
+        let mut canvas2d = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut isolated,
             scroll: &mut scroll,
+            canvas2d: &mut canvas2d,
         };
         if slot.is_stacking_context {
             Self::paint_stacking_context_inner(
@@ -826,7 +891,7 @@ impl Compositor {
                 Some(&mut recorder),
             );
         }
-        (list, isolated, scroll)
+        (list, isolated, scroll, canvas2d)
     }
 
     /// Appends all Top-Layer `<Portal>` overlays to an existing DisplayList.
@@ -847,7 +912,81 @@ impl Compositor {
         scrollbars: &[ScrollbarOverlay],
     ) {
         let cull_rect = Self::cull_rect_for_viewport(viewport);
-        Self::paint_top_layer_portals(root, list, cull_rect, scrollbars);
+        Self::paint_top_layer_portals(root, list, cull_rect, scrollbars, None, None);
+    }
+
+    /// Appends all Top-Layer `<Portal>` overlays to `list` and appends any callback-driven
+    /// [`Canvas2DPaintSlot`]s inside portals to `canvas2d_slots`.
+    pub fn append_top_layer_portals_with_scrollbars_and_canvases(
+        root: &LayoutNode,
+        list: &mut DisplayList,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+        canvas2d_slots: &mut Vec<Canvas2DPaintSlot>,
+    ) {
+        let cull_rect = Self::cull_rect_for_viewport(viewport);
+        Self::paint_top_layer_portals(
+            root,
+            list,
+            cull_rect,
+            scrollbars,
+            Some(canvas2d_slots),
+            None,
+        );
+    }
+
+    /// Appends all Top-Layer `<Portal>` overlays to `list`, recording exact [`PortalPaintSlot`]
+    /// command ranges for each portal root alongside any callback-driven [`Canvas2DPaintSlot`]s
+    /// so portal-local hover and transition updates can patch only the affected portal in place.
+    pub fn append_top_layer_portals_with_slots(
+        root: &LayoutNode,
+        list: &mut DisplayList,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+        canvas2d_slots: &mut Vec<Canvas2DPaintSlot>,
+    ) -> Vec<PortalPaintSlot> {
+        let cull_rect = Self::cull_rect_for_viewport(viewport);
+        let mut portal_slots = Vec::new();
+        Self::paint_top_layer_portals(
+            root,
+            list,
+            cull_rect,
+            scrollbars,
+            Some(canvas2d_slots),
+            Some(&mut portal_slots),
+        );
+        portal_slots
+    }
+
+    /// Re-paints a single Top-Layer `<Portal>` root stacking context using the exact cull context
+    /// captured during display-list compilation, returning its new draw commands and any
+    /// callback-driven [`Canvas2DPaintSlot`]s emitted inside the portal.
+    pub fn paint_portal_slot_with_canvases(
+        node: &LayoutNode,
+        slot: &PortalPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<Canvas2DPaintSlot>) {
+        let mut list = DisplayList::new();
+        let mut ignored_isolated = Vec::new();
+        let mut ignored_scroll = Vec::new();
+        let mut canvas2d = Vec::new();
+        let mut recorder = SlotRecorder {
+            isolated: &mut ignored_isolated,
+            scroll: &mut ignored_scroll,
+            canvas2d: &mut canvas2d,
+        };
+        Self::paint_stacking_context_inner(
+            node,
+            &mut list,
+            slot.cull,
+            slot.cull,
+            &[],
+            false,
+            scrollbars,
+            1,
+            Some(&mut recorder),
+        );
+        (list, canvas2d)
     }
 
     /// Determines if an element establishes a new Stacking Context (without parent display context).
@@ -1073,7 +1212,7 @@ impl Compositor {
             None,
         );
         if depth == 0 {
-            Self::paint_top_layer_portals(node, list, cull, scrollbars);
+            Self::paint_top_layer_portals(node, list, cull, scrollbars, None, None);
         }
     }
 
@@ -1103,21 +1242,56 @@ impl Compositor {
         list: &mut DisplayList,
         root_cull: Option<Rect>,
         scrollbars: &[ScrollbarOverlay],
+        mut canvas2d_slots: Option<&mut Vec<Canvas2DPaintSlot>>,
+        mut portal_slots: Option<&mut Vec<PortalPaintSlot>>,
     ) {
         let mut portals = Vec::new();
         Self::collect_top_layer_portals(node, &mut portals);
+        let mut ignored_isolated = Vec::new();
+        let mut ignored_scroll = Vec::new();
         for portal in portals {
-            Self::paint_stacking_context_inner(
-                portal,
-                list,
-                root_cull,
-                root_cull,
-                &[],
-                false,
-                scrollbars,
-                1,
-                None,
-            );
+            let start = list.commands.len();
+            if let Some(ref mut canvas2d) = canvas2d_slots {
+                let mut recorder = SlotRecorder {
+                    isolated: &mut ignored_isolated,
+                    scroll: &mut ignored_scroll,
+                    canvas2d,
+                };
+                Self::paint_stacking_context_inner(
+                    portal,
+                    list,
+                    root_cull,
+                    root_cull,
+                    &[],
+                    false,
+                    scrollbars,
+                    1,
+                    Some(&mut recorder),
+                );
+            } else {
+                Self::paint_stacking_context_inner(
+                    portal,
+                    list,
+                    root_cull,
+                    root_cull,
+                    &[],
+                    false,
+                    scrollbars,
+                    1,
+                    None,
+                );
+            }
+            let end = list.commands.len();
+            if let Some(ref mut slots) = portal_slots {
+                if portal.entity_id.is_valid() {
+                    slots.push(PortalPaintSlot {
+                        entity_id: portal.entity_id,
+                        start,
+                        end,
+                        cull: root_cull,
+                    });
+                }
+            }
         }
     }
 
@@ -1802,7 +1976,7 @@ impl Compositor {
             });
         }
         if is_visible {
-            Self::paint_node_foreground_content(node, list, base_cull);
+            Self::paint_node_foreground_content(node, list, base_cull, slots.as_deref_mut());
         }
 
         if has_scroll_offset && !static_cull_empty {
@@ -2132,6 +2306,7 @@ impl Compositor {
         node: &LayoutNode,
         list: &mut DisplayList,
         cull: Option<Rect>,
+        slots: Option<&mut SlotRecorder<'_>>,
     ) {
         let bounds = node.geometry.border_box;
 
@@ -2178,16 +2353,26 @@ impl Compositor {
                         bounds: vp_bounds,
                         commands: (**cmds_arc).clone(),
                     });
-                } else if let Some(paint_cb) = handle
-                    .0
-                    .downcast_ref::<crate::canvas2d::Canvas2DPaintCallback>()
+                } else if let Ok(paint_cb) = std::sync::Arc::clone(&handle.0)
+                    .downcast::<crate::canvas2d::Canvas2DPaintCallback>()
                 {
+                    let css_vars = collect_css_vars_from_style(&node.style);
                     let commands =
-                        paint_cb.paint_with_style(vp_bounds.width, vp_bounds.height, &node.style);
+                        paint_cb.paint_with_css_vars(vp_bounds.width, vp_bounds.height, &css_vars);
+                    let cmd_idx = list.commands.len();
                     list.push(DrawCommand::DrawCanvas2D {
                         bounds: vp_bounds,
                         commands,
                     });
+                    if let Some(recorder) = slots {
+                        recorder.canvas2d.push(Canvas2DPaintSlot {
+                            cmd_idx,
+                            entity_id: node.entity_id,
+                            bounds: vp_bounds,
+                            callback: paint_cb,
+                            css_vars,
+                        });
+                    }
                 } else if let Some(gpu_cb) = handle
                     .0
                     .downcast_ref::<crate::custom_shader::GpuSurfaceCallback>()
@@ -2358,7 +2543,10 @@ impl Compositor {
                     Some(node.style.color)
                 } else {
                     item.stroke_color.or_else(|| {
-                        if fill.is_none() {
+                        if fill.is_none()
+                            && item.fill_gradient.is_none()
+                            && item.stroke_gradient.is_none()
+                        {
                             Some(node.style.color)
                         } else {
                             None
@@ -2379,7 +2567,10 @@ impl Compositor {
                         };
                         let avg_scale = ((scale_x + scale_y) * 0.5).max(0.01);
                         let font_size = (svg_text.font_size * avg_scale).max(1.0);
-                        let text_color = fill.or(stroke).unwrap_or(node.style.color);
+                        let text_color = fill
+                            .or_else(|| item.fill_gradient.as_ref().and_then(|g| g.fallback_color()))
+                            .or(stroke)
+                            .unwrap_or(node.style.color);
                         let est_w = svg_text.content.chars().count() as f32 * font_size * 0.56;
                         let anchor_dx = match svg_text.text_anchor {
                             strata_style::TextAlign::Center => -est_w * 0.5,
@@ -2411,6 +2602,8 @@ impl Compositor {
                         path_data: item.path_data.clone(),
                         stroke_color: stroke,
                         fill_color: fill,
+                        fill_gradient: item.fill_gradient.clone(),
+                        stroke_gradient: item.stroke_gradient.clone(),
                         stroke_width: item.stroke_width,
                         stroke_linecap: item.stroke_linecap,
                         stroke_linejoin: item.stroke_linejoin,
@@ -2426,6 +2619,8 @@ impl Compositor {
                 path_data: path_data.clone(),
                 stroke_color: Some(node.style.color),
                 fill_color: None,
+                fill_gradient: None,
+                stroke_gradient: None,
                 stroke_width: 2.0,
                 stroke_linecap: strata_layout::StrokeLineCap::Round,
                 stroke_linejoin: strata_layout::StrokeLineJoin::Round,
@@ -2551,7 +2746,7 @@ impl Compositor {
                 });
             }
 
-            Self::paint_node_foreground_content(node, list, cull);
+            Self::paint_node_foreground_content(node, list, cull, slots.as_deref_mut());
         }
 
         let has_scroll_offset =
@@ -2661,9 +2856,43 @@ impl Compositor {
     }
 }
 
+fn collect_css_vars_from_style(style: &strata_style::ComputedStyle) -> Vec<(String, String)> {
+    let Some(ref map) = style.custom_properties else {
+        return Vec::new();
+    };
+    let mut vars = Vec::with_capacity(map.len());
+    for &(k_atom, v_atom) in map.iter() {
+        if let (Some(k), Some(v)) = (
+            strata_primitives::atom::resolve(k_atom),
+            strata_primitives::atom::resolve(v_atom),
+        ) {
+            vars.push((k, v));
+        }
+    }
+    vars
+}
+
 struct SlotRecorder<'a> {
     isolated: &'a mut Vec<IsolatedPaintSlot>,
     scroll: &'a mut Vec<ScrollPaintSlot>,
+    canvas2d: &'a mut Vec<Canvas2DPaintSlot>,
+}
+
+/// Recorded command index and paint callback handle for a callback-driven `<Canvas2D>` element
+/// emitted into a [`DisplayList`], enabling lightweight in-place re-rasterization without DOM
+/// reconciliation or flex layout recalculation.
+#[derive(Debug, Clone)]
+pub struct Canvas2DPaintSlot {
+    /// Exact index of the `DrawCommand::DrawCanvas2D` entry in `DisplayList::commands`.
+    pub cmd_idx: usize,
+    /// `EntityId` of the `<canvas>` layout node.
+    pub entity_id: strata_primitives::EntityId,
+    /// Resolved post-layout bounds of the canvas drawing area.
+    pub bounds: Rect,
+    /// Thread-safe drop-guard handle referencing the UI-thread paint closure.
+    pub callback: std::sync::Arc<crate::canvas2d::Canvas2DPaintCallback>,
+    /// Cascaded CSS custom properties resolved on the `<canvas>` node during layout.
+    pub css_vars: Vec<(String, String)>,
 }
 
 /// Command range and inherited paint context recorded for a single isolated stacking context
@@ -2680,6 +2909,20 @@ pub struct IsolatedPaintSlot {
     pub(crate) root_cull: Option<Rect>,
     pub(crate) inherited_steps: Vec<ClipScrollStep>,
     pub(crate) depth: usize,
+}
+
+/// Command range and cull context recorded for a single Top-Layer `<Portal>` root
+/// during display-list compilation so portal-local hover and transition updates can splice
+/// ONLY that portal's draw commands without recompiling the document or 3D viewports.
+#[derive(Debug, Clone)]
+pub struct PortalPaintSlot {
+    /// `EntityId` of the Top-Layer portal root node.
+    pub entity_id: strata_primitives::EntityId,
+    /// Inclusive start index into `DisplayList::commands`.
+    pub start: usize,
+    /// Exclusive end index into `DisplayList::commands`.
+    pub end: usize,
+    pub(crate) cull: Option<Rect>,
 }
 
 /// Command range and inherited paint context recorded for a scrollable container during a full

@@ -238,6 +238,7 @@ impl IntoNodeBlueprint for Portal {
 pub struct PortalBuilder {
     id: Option<String>,
     anchor: Option<String>,
+    anchor_point: Option<(f32, f32)>,
     placement: Option<AnchorPlacement>,
     offset: Option<f32>,
     flip: Option<bool>,
@@ -245,9 +246,14 @@ pub struct PortalBuilder {
     padding: Option<f32>,
     match_width: Option<bool>,
     min_width_from_anchor: Option<bool>,
+    backdrop: Option<bool>,
+    backdrop_inset_top: Option<f32>,
+    modal: Option<bool>,
+    escape_dismiss: Option<bool>,
     class: Option<ClassList>,
     style: Option<String>,
     onclick: Option<Attribute>,
+    onmousedown: Option<Attribute>,
     children: Vec<NodeBlueprint>,
 }
 
@@ -269,6 +275,20 @@ impl PortalBuilder {
 
     pub fn position_anchor(mut self, anchor: impl IntoPortalOptString) -> Self {
         self.anchor = anchor.into_portal_opt_string();
+        self
+    }
+
+    /// Anchors this Top-Layer portal to viewport coordinates `(x, y)` (treated as a zero-area
+    /// `Rect { x, y, width: 0.0, height: 0.0 }`) with automatic collision flipping and clamping.
+    pub fn anchor_point(mut self, x: f32, y: f32) -> Self {
+        self.anchor_point = Some((x, y));
+        self
+    }
+
+    /// Single-argument tuple variant of [`Self::anchor_point`] ergonomic inside `rsx!` props
+    /// (e.g., `<Portal anchor_coords={(x, y)} />`).
+    pub fn anchor_coords(mut self, point: (f32, f32)) -> Self {
+        self.anchor_point = Some(point);
         self
     }
 
@@ -312,6 +332,34 @@ impl PortalBuilder {
         self
     }
 
+    /// Marks this portal element as a dismissal backdrop (`data-portal-backdrop="true"`),
+    /// enabling titlebar drag/window-control passthrough and default cursor handling.
+    pub fn backdrop(mut self, is_backdrop: impl IntoPortalBool) -> Self {
+        self.backdrop = Some(is_backdrop.into_portal_bool());
+        self
+    }
+
+    /// Insets the top edge of a backdrop portal by `px` pixels (useful for leaving a frameless
+    /// custom titlebar uncovered by a modal scrim).
+    pub fn backdrop_inset_top(mut self, px: impl IntoPortalF32) -> Self {
+        self.backdrop_inset_top = Some(px.into_portal_f32().max(0.0));
+        self
+    }
+
+    /// Marks this portal backdrop as modal (`true`), swallowing outside right-clicks and keeping
+    /// the modal open when dragging a frameless titlebar.
+    pub fn modal(mut self, is_modal: impl IntoPortalBool) -> Self {
+        self.modal = Some(is_modal.into_portal_bool());
+        self
+    }
+
+    /// Controls whether pressing `Escape` dismisses this portal (`true` by default for dismissable
+    /// backdrops; set to `false` to opt out).
+    pub fn escape_dismiss(mut self, enabled: impl IntoPortalBool) -> Self {
+        self.escape_dismiss = Some(enabled.into_portal_bool());
+        self
+    }
+
     pub fn class(mut self, class: impl Into<ClassList>) -> Self {
         self.class = Some(class.into());
         self
@@ -327,19 +375,28 @@ impl PortalBuilder {
         self
     }
 
+    pub fn onmousedown<Args, F: EventHandlerMarker<Args> + 'static>(mut self, handler: F) -> Self {
+        self.onmousedown = Some(Attribute::event_listener(EventType::MouseDown, handler));
+        self
+    }
+
     pub fn children(mut self, children: Vec<NodeBlueprint>) -> Self {
         self.children = children;
         self
     }
 
     pub fn build(self) -> View {
-        let mut attrs = Vec::with_capacity(8);
+        let mut attrs = Vec::with_capacity(10);
         attrs.push(Attribute::property("data-portal", "true"));
         if let Some(id) = self.id {
             attrs.push(Attribute::property("id", id));
         }
         if let Some(anchor) = self.anchor {
             attrs.push(Attribute::property("data-portal-anchor", anchor));
+        }
+        if let Some((ax, ay)) = self.anchor_point {
+            attrs.push(Attribute::property("data-portal-anchor-x", ax.to_string()));
+            attrs.push(Attribute::property("data-portal-anchor-y", ay.to_string()));
         }
         if let Some(placement) = self.placement {
             attrs.push(Attribute::property(
@@ -380,17 +437,57 @@ impl PortalBuilder {
         if let Some(min_width_from_anchor) = self.min_width_from_anchor {
             attrs.push(Attribute::property(
                 "data-portal-min-width",
-                if min_width_from_anchor { "true" } else { "false" },
+                if min_width_from_anchor {
+                    "true"
+                } else {
+                    "false"
+                },
             ));
         }
-        if let Some(style) = self.style {
+        let is_backdrop = self
+            .backdrop
+            .unwrap_or_else(|| self.backdrop_inset_top.is_some());
+        if is_backdrop {
+            attrs.push(Attribute::property("data-portal-backdrop", "true"));
+        }
+        if let Some(is_modal) = self.modal {
+            attrs.push(Attribute::property(
+                "data-portal-modal",
+                if is_modal { "true" } else { "false" },
+            ));
+        }
+        if let Some(escape_dismiss) = self.escape_dismiss {
+            attrs.push(Attribute::property(
+                "data-portal-dismissable",
+                if escape_dismiss { "true" } else { "false" },
+            ));
+        }
+
+        let mut style = self.style;
+        let classes = if let Some(inset_top) = self.backdrop_inset_top {
+            attrs.push(Attribute::property(
+                "data-portal-backdrop-inset-top",
+                inset_top.to_string(),
+            ));
+            let top_decl = format!("top: {inset_top}px; left: 0px; right: 0px; bottom: 0px;");
+            style = Some(match style {
+                Some(existing) if !existing.trim().is_empty() => format!("{existing}; {top_decl}"),
+                _ => top_decl,
+            });
+            self.class.unwrap_or_else(|| ClassList::from("fixed"))
+        } else {
+            self.class.unwrap_or_default()
+        };
+        if let Some(style) = style {
             attrs.push(Attribute::property("style", style));
+        }
+        if let Some(onmousedown) = self.onmousedown {
+            attrs.push(onmousedown);
         }
         if let Some(onclick) = self.onclick {
             attrs.push(onclick);
         }
 
-        let classes = self.class.unwrap_or_default();
         View::new(NodeBlueprint::element(
             Tag::Custom("portal"),
             classes,
@@ -425,7 +522,36 @@ pub fn create_anchored_portal(
         .build()
 }
 
-/// Convenience helper for wrapping a click-outside backdrop + anchored menu in the Top Layer.
+fn build_transient_portal_backdrop<Args, F>(on_dismiss: F) -> NodeBlueprint
+where
+    F: EventHandlerMarker<Args> + 'static,
+{
+    let shared_dismiss: std::rc::Rc<dyn Fn(Event)> =
+        std::rc::Rc::new(move |ev: Event| on_dismiss.call_handler(ev));
+    let on_down = std::rc::Rc::clone(&shared_dismiss);
+    let on_click = shared_dismiss;
+    NodeBlueprint::element(
+        Tag::Custom("portal"),
+        "fixed inset-0",
+        vec![
+            Attribute::property("data-portal", "true"),
+            Attribute::property("data-portal-backdrop", "true"),
+            Attribute::property("data-portal-dismissable", "true"),
+            Attribute::property("data-portal-dismiss-on-passthrough", "true"),
+            Attribute::event_listener(EventType::MouseDown, move |ev: Event| {
+                on_down(ev);
+            }),
+            Attribute::event_listener(EventType::Click, move |ev: Event| {
+                on_click(ev);
+            }),
+        ],
+        Vec::new(),
+    )
+}
+
+/// Convenience helper for wrapping a dismissable outside backdrop + anchored menu in the Top Layer.
+///
+/// Dismisses on outside primary/secondary/middle `MouseDown`, `Click`, or `Escape` (LIFO).
 pub fn create_dropdown_portal<Args, F>(
     anchor_id: impl Into<String>,
     placement: impl Into<AnchorPlacement>,
@@ -436,23 +562,38 @@ pub fn create_dropdown_portal<Args, F>(
 where
     F: EventHandlerMarker<Args> + 'static,
 {
-    let backdrop = NodeBlueprint::element(
-        Tag::Custom("portal"),
-        "fixed inset-0",
-        vec![
-            Attribute::property("data-portal", "true"),
-            Attribute::property("data-portal-backdrop", "true"),
-            Attribute::event_listener(EventType::Click, move |ev: Event| {
-                on_dismiss.call_handler(ev);
-            }),
-        ],
-        Vec::new(),
-    );
+    let backdrop = build_transient_portal_backdrop(on_dismiss);
     let anchored_menu = Portal::builder()
         .anchor(anchor_id.into())
         .placement(placement)
         .offset(offset)
         .min_width_from_anchor(true)
+        .children(vec![menu.into_node_blueprint()])
+        .build()
+        .root;
+    View::new(NodeBlueprint::Fragment(vec![backdrop, anchored_menu]))
+}
+
+/// Convenience helper for spawning a coordinate-anchored Top-Layer context menu at viewport point
+/// `(x, y)` with automatic collision flipping, viewport-padding clamping, LIFO `Escape` dismissal,
+/// and outside primary/secondary `MouseDown` dismissal.
+pub fn create_context_menu_portal<Args, F>(
+    x: f32,
+    y: f32,
+    on_dismiss: F,
+    menu: impl IntoNodeBlueprint,
+) -> View
+where
+    F: EventHandlerMarker<Args> + 'static,
+{
+    let backdrop = build_transient_portal_backdrop(on_dismiss);
+    let anchored_menu = Portal::builder()
+        .anchor_point(x, y)
+        .placement(AnchorPlacement::BottomStart)
+        .offset(0.0)
+        .flip(true)
+        .shift(true)
+        .padding(8.0)
         .children(vec![menu.into_node_blueprint()])
         .build()
         .root;

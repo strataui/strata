@@ -19,6 +19,12 @@ pub enum FrameOutcome {
     /// Marks retained `Canvas3D` viewports dirty so 3D scenes repaint without
     /// rebuilding the DOM tree or UI layout caches.
     RepaintCanvas3D,
+    /// Re-invokes callback-driven `Canvas2D` paint closures and patches their
+    /// `DrawCanvas2D` commands in place without rebuilding the DOM or running flex layout.
+    RepaintCanvas2D,
+    /// Repaints both callback-driven `Canvas2D` canvases and retained `Canvas3D` viewports
+    /// in lockstep without rebuilding the DOM or recalculating layout.
+    RepaintCanvases,
 }
 
 impl FrameOutcome {
@@ -27,12 +33,18 @@ impl FrameOutcome {
         matches!(self, Self::Dirty)
     }
 
-    /// Returns `true` when only retained 3D viewports need repainting.
+    /// Returns `true` when retained 3D viewports need repainting (without full DOM rebuild).
     pub fn is_canvas3d_dirty(self) -> bool {
-        matches!(self, Self::RepaintCanvas3D)
+        matches!(self, Self::RepaintCanvas3D | Self::RepaintCanvases)
     }
 
-    /// Returns `true` when either a full rebuild or a `Canvas3D`-only repaint is requested.
+    /// Returns `true` when callback-driven `Canvas2D` canvases need in-place repainting
+    /// (without full DOM rebuild or layout).
+    pub fn is_canvas2d_dirty(self) -> bool {
+        matches!(self, Self::RepaintCanvas2D | Self::RepaintCanvases)
+    }
+
+    /// Returns `true` when a full rebuild or a targeted `Canvas2D`/`Canvas3D` repaint is requested.
     pub fn needs_any_repaint(self) -> bool {
         !matches!(self, Self::Unchanged)
     }

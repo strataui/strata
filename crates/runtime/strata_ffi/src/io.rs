@@ -102,7 +102,9 @@ pub unsafe extern "C" fn strata_audio_voice_pipeline_process(
             Some(std::slice::from_raw_parts(far_in, frame_len))
         };
         let out_slice = std::slice::from_raw_parts_mut(out_pcm, frame_len);
-        let stats = (*handle).pipeline.process_frame(mic_slice, far_opt, out_slice);
+        let stats = (*handle)
+            .pipeline
+            .process_frame(mic_slice, far_opt, out_slice);
         if !out_stats.is_null() {
             *out_stats = StrataVoiceStats {
                 is_speech: stats.vad.is_speech,

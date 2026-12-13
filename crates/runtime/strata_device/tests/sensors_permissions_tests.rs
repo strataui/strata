@@ -1,5 +1,6 @@
 //! Phase 8 Expanded Sensors, Cycle-Free Provider Bridges, and Unified PermissionManager tests.
 
+use std::fs;
 use strata_device::os_sensors::{
     parse_proc_net_wireless, probe_linux_iio_hinge_angle_in_dir, probe_linux_iio_pedometer_in_dir,
     probe_linux_iio_proximity_in_dir, register_ambient_spl_provider, register_heart_rate_provider,
@@ -9,7 +10,6 @@ use strata_device::permissions::{
     use_permission, PermissionKind, PermissionStatus,
 };
 use strata_device::prelude::*;
-use std::fs;
 
 fn mock_spl_provider() -> Option<f32> {
     Some(78.5)
@@ -91,7 +91,10 @@ fn test_unified_permission_manager_and_reactive_hook() {
     set_mock_permission(PermissionKind::Camera, Some(PermissionStatus::Granted));
     set_mock_permission(PermissionKind::Microphone, Some(PermissionStatus::Denied));
 
-    assert_eq!(check_permission(PermissionKind::Camera), PermissionStatus::Granted);
+    assert_eq!(
+        check_permission(PermissionKind::Camera),
+        PermissionStatus::Granted
+    );
     assert_eq!(
         request_permission(PermissionKind::Microphone),
         PermissionStatus::Denied

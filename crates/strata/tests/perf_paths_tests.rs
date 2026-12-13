@@ -643,7 +643,8 @@ fn incremental_reconcile_preserves_clean_wrapped_log_rows_across_compute_layout(
     );
     assert!(
         (after_log_container.children[75].geometry.border_box.y - baseline_row_75.y).abs() < 0.05
-            && (after_log_container.children[75].geometry.border_box.height - baseline_row_75.height)
+            && (after_log_container.children[75].geometry.border_box.height
+                - baseline_row_75.height)
                 .abs()
                 < 0.05,
         "cached row 75 geometry must stay identical"
@@ -653,4 +654,3 @@ fn incremental_reconcile_preserves_clean_wrapped_log_rows_across_compute_layout(
         "cached row 149 geometry must stay identical"
     );
 }
-

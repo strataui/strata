@@ -409,11 +409,27 @@ impl TailwindEngine {
                 style.grid_template_columns = vec![GridTrack::Fr(1.0); cols];
                 return;
             }
+            if let Some(raw) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let decoded = raw.replace('_', " ");
+                let tracks = crate::parser::parse_grid_tracks(&decoded);
+                if !tracks.is_empty() {
+                    style.grid_template_columns = tracks;
+                    return;
+                }
+            }
         }
         if let Some(rest) = class.strip_prefix("grid-rows-") {
             if let Ok(rows) = rest.parse::<usize>() {
                 style.grid_template_rows = vec![GridTrack::Fr(1.0); rows];
                 return;
+            }
+            if let Some(raw) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let decoded = raw.replace('_', " ");
+                let tracks = crate::parser::parse_grid_tracks(&decoded);
+                if !tracks.is_empty() {
+                    style.grid_template_rows = tracks;
+                    return;
+                }
             }
         }
         if let Some(rest) = class.strip_prefix("col-span-") {
@@ -1106,7 +1122,10 @@ impl TailwindEngine {
             _ => {}
         }
 
-        if let Some(raw_cursor) = class.strip_prefix("cursor-[").and_then(|s| s.strip_suffix(']')) {
+        if let Some(raw_cursor) = class
+            .strip_prefix("cursor-[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
             if let Some(c) = crate::parser::parse_cursor(raw_cursor) {
                 style.cursor = c;
                 return;
@@ -1568,6 +1587,18 @@ impl TailwindEngine {
             }
             "overflow-y-visible" => {
                 style.overflow_y = Overflow::Visible;
+                return;
+            }
+            "scrollbar-gutter-auto" => {
+                style.scrollbar_gutter = ScrollbarGutter::Auto;
+                return;
+            }
+            "scrollbar-gutter-stable" => {
+                style.scrollbar_gutter = ScrollbarGutter::Stable;
+                return;
+            }
+            "scrollbar-gutter-both" | "scrollbar-gutter-stable-both" => {
+                style.scrollbar_gutter = ScrollbarGutter::StableBothEdges;
                 return;
             }
             _ => {}

@@ -562,4 +562,3 @@ fn test_draw_text_wraps_to_bounds_width_in_gpu_pipeline_and_rasterizer() {
         "Software rasterizer DrawText must wrap onto subsequent rows (y >= 32)"
     );
 }
-

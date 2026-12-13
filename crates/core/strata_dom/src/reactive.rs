@@ -335,11 +335,7 @@ impl ReactiveRuntime {
                     })
                     .collect();
 
-                let active_subscribers = rt
-                    .subscribers
-                    .try_borrow()
-                    .map(|s| s.len())
-                    .unwrap_or(0);
+                let active_subscribers = rt.subscribers.try_borrow().map(|s| s.len()).unwrap_or(0);
 
                 ReactiveTelemetrySnapshot {
                     active_signals: signals.len(),
@@ -1157,6 +1153,11 @@ struct HookStoreState {
     active_stack: Vec<ActiveComponentFrame>,
     pending_key: Option<String>,
     next_hook_id: usize,
+    /// Topology-independent refs keyed by an explicit stable key (such as an element `id`/`key`),
+    /// stamped with the latest `root_render_epoch` so state survives ancestor wrapping/unwrapping
+    /// and is automatically evicted once unmounted across a full root render pass.
+    stable_refs: std::collections::HashMap<String, (u64, Box<dyn std::any::Any>)>,
+    root_render_epoch: u64,
 }
 
 impl HookStoreState {
@@ -1166,6 +1167,8 @@ impl HookStoreState {
             active_stack: Vec::new(),
             pending_key: None,
             next_hook_id: 0,
+            stable_refs: std::collections::HashMap::new(),
+            root_render_epoch: 0,
         }
     }
 }
@@ -1275,7 +1278,10 @@ impl Drop for ComponentScopeGuard {
                     .instances
                     .get_mut(&frame.path)
                     .map(|inst| {
-                        std::mem::replace(&mut inst.mounted_children, frame.visited_children.clone())
+                        std::mem::replace(
+                            &mut inst.mounted_children,
+                            frame.visited_children.clone(),
+                        )
                     })
                     .unwrap_or_default();
                 for stale in prev_children {
@@ -1332,6 +1338,42 @@ pub fn with_root_component_scope<R>(f: impl FnOnce() -> R) -> R {
     if has_active {
         f()
     } else {
+        let epoch = HOOK_STORE.with(|store| {
+            let mut st = store.borrow_mut();
+            st.root_render_epoch = st.root_render_epoch.wrapping_add(1);
+            st.root_render_epoch
+        });
+        struct StableRefSweepGuard(u64);
+        impl Drop for StableRefSweepGuard {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    return;
+                }
+                let epoch = self.0;
+                let evicted: Vec<Box<dyn std::any::Any>> = HOOK_STORE
+                    .try_with(|store| {
+                        let Ok(mut st) = store.try_borrow_mut() else {
+                            return Vec::new();
+                        };
+                        let stale_keys: Vec<String> = st
+                            .stable_refs
+                            .iter()
+                            .filter(|(_, (last_epoch, _))| *last_epoch != epoch)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let mut out = Vec::with_capacity(stale_keys.len());
+                        for k in stale_keys {
+                            if let Some((_, val)) = st.stable_refs.remove(&k) {
+                                out.push(val);
+                            }
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                drop(evicted);
+            }
+        }
+        let _sweep = StableRefSweepGuard(epoch);
         let _root_scope = ComponentScopeGuard::enter("__strata_root__");
         f()
     }
@@ -1340,15 +1382,20 @@ pub fn with_root_component_scope<R>(f: impl FnOnce() -> R) -> R {
 /// Clears all persisted component-scoped hook state and runs pending effect cleanups on this
 /// thread. Intended for test isolation or full application resets.
 pub fn reset_component_hooks() {
-    let evicted: Vec<ComponentInstance> = HOOK_STORE.with(|store| {
-        let mut st = store.borrow_mut();
-        st.active_stack.clear();
-        st.pending_key = None;
-        st.next_hook_id = 0;
-        st.instances.drain().map(|(_, inst)| inst).collect()
-    });
+    let (evicted, evicted_stable): (Vec<ComponentInstance>, Vec<Box<dyn std::any::Any>>) =
+        HOOK_STORE.with(|store| {
+            let mut st = store.borrow_mut();
+            st.active_stack.clear();
+            st.pending_key = None;
+            st.next_hook_id = 0;
+            st.root_render_epoch = 0;
+            let insts = st.instances.drain().map(|(_, inst)| inst).collect();
+            let stables = st.stable_refs.drain().map(|(_, (_, v))| v).collect();
+            (insts, stables)
+        });
     CONTEXT_STACK.with(|stack| stack.borrow_mut().clear());
     drop(evicted);
+    drop(evicted_stable);
 }
 
 thread_local! {
@@ -1925,6 +1972,43 @@ pub fn use_ref<T: 'static>(initial: T) -> Ref<T> {
     use_hook_slot_or_init(|| Ref::new(initial))
 }
 
+/// Returns a topology-independent mutable [`Ref<T>`] keyed by an explicit stable string key.
+///
+/// Unlike [`use_ref`] (which binds to the enclosing component's positional `ComponentPath`),
+/// `use_keyed_ref` preserves its stored value even when ancestor containers conditionally wrap
+/// or unwrap the component (for example toggling split panes around a `<Canvas3D id="main" />`).
+/// Entries not touched during a full [`with_root_component_scope`] render pass are automatically
+/// evicted and dropped on scope exit, and [`reset_component_hooks`] clears all entries.
+pub fn use_keyed_ref<T: 'static>(key: impl Into<String>, init: impl FnOnce() -> T) -> Ref<T> {
+    let key = key.into();
+    let existing = HOOK_STORE.with(|store| {
+        let mut st = store.borrow_mut();
+        let epoch = st.root_render_epoch;
+        if let Some((last_epoch, boxed)) = st.stable_refs.get_mut(&key) {
+            if let Some(found) = boxed.downcast_ref::<Ref<T>>() {
+                *last_epoch = epoch;
+                return Some(found.clone());
+            }
+        }
+        None
+    });
+    if let Some(found) = existing {
+        return found;
+    }
+
+    // Run `init` strictly outside the `HOOK_STORE` borrow so initializers can safely
+    // read signals or touch other hooks without borrow conflicts.
+    let created = Ref::new(init());
+    let displaced = HOOK_STORE.with(|store| {
+        let mut st = store.borrow_mut();
+        let epoch = st.root_render_epoch;
+        st.stable_refs
+            .insert(key, (epoch, Box::new(created.clone())))
+    });
+    drop(displaced);
+    created
+}
+
 /// React-style `useCallback` hook that memoizes a closure `Rc<F>` across re-renders while
 /// `deps` remains equal (`PartialEq`).
 ///
@@ -2274,7 +2358,8 @@ pub fn use_hmr_signal<T: HmrCodec + Clone + 'static>(
     let sig = use_persistent_signal(&key_str, move || hydrated_initial.unwrap_or(initial));
 
     // If a fresh HMR snapshot blob was imported after this signal already existed, hydrate in-place.
-    let pending_blob = HMR_STATE_REGISTRY.with(|reg| reg.borrow_mut().hydrated_blobs.remove(&key_str));
+    let pending_blob =
+        HMR_STATE_REGISTRY.with(|reg| reg.borrow_mut().hydrated_blobs.remove(&key_str));
     if let Some(bytes) = pending_blob {
         if let Some(val) = T::decode_hmr(&bytes) {
             sig.set_untracked(val);
@@ -2355,4 +2440,3 @@ pub fn clear_hmr_signals() {
         reg.hydrated_blobs.clear();
     });
 }
-

@@ -222,15 +222,10 @@ impl MacOsWindow {
                 std::mem::transmute(objc_msgSend as *const ());
             msg_activate(app, activate_sel, true);
 
-            let window_id = crate::native_controls::register_macos_window(
-                nswindow as usize,
-                nsview as usize,
-            );
+            let window_id =
+                crate::native_controls::register_macos_window(nswindow as usize, nsview as usize);
             MACOS_WINDOW_EVENT_QUEUES.with(|queues| {
-                queues
-                    .borrow_mut()
-                    .entry(nswindow as usize)
-                    .or_default();
+                queues.borrow_mut().entry(nswindow as usize).or_default();
             });
 
             Ok(Self {
@@ -535,15 +530,13 @@ impl PlatformWindow for MacOsWindow {
                             std::mem::transmute(objc_msgSend as *const ());
                         msg_zoom(self.nswindow, zoom_sel, std::ptr::null_mut());
                     }
-                    let demin_sel =
-                        sel_registerName(b"deminiaturize:\0".as_ptr() as *const c_char);
+                    let demin_sel = sel_registerName(b"deminiaturize:\0".as_ptr() as *const c_char);
                     let msg_demin: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                         std::mem::transmute(objc_msgSend as *const ());
                     msg_demin(self.nswindow, demin_sel, std::ptr::null_mut());
                 }
                 WindowMode::BorderlessFullscreen | WindowMode::ExclusiveFullscreen => {
-                    let fs_sel =
-                        sel_registerName(b"toggleFullScreen:\0".as_ptr() as *const c_char);
+                    let fs_sel = sel_registerName(b"toggleFullScreen:\0".as_ptr() as *const c_char);
                     let msg_fs: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
                         std::mem::transmute(objc_msgSend as *const ());
                     msg_fs(self.nswindow, fs_sel, std::ptr::null_mut());

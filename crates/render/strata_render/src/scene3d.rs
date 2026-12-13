@@ -467,6 +467,14 @@ pub struct RetainedTileInstance {
     pub night_texture_id: Option<u64>,
     pub night_texture_revision: u64,
     pub night_uv_rect: [f32; 4],
+    /// Optional parent/previous tile texture ID in `terrain_atlas` for smooth GPU crossfade.
+    pub blend_texture_id: Option<u64>,
+    /// Revision of [`Self::blend_texture_id`].
+    pub blend_texture_revision: u64,
+    /// Sub-UV rect `[u0, v0, u1, v1]` sampling [`Self::blend_texture_id`] over this tile's footprint.
+    pub blend_uv_rect: [f32; 4],
+    /// Crossfade progress in `[0.0, 1.0]` (`0.0` = 100% parent/blend texture, `1.0` = 100% primary texture).
+    pub blend_alpha: f32,
 }
 
 impl Default for RetainedTileInstance {
@@ -483,6 +491,10 @@ impl Default for RetainedTileInstance {
             night_texture_id: None,
             night_texture_revision: 0,
             night_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            blend_texture_id: None,
+            blend_texture_revision: 0,
+            blend_uv_rect: [0.0, 0.0, 1.0, 1.0],
+            blend_alpha: 1.0,
         }
     }
 }
@@ -1063,7 +1075,120 @@ pub struct RetainedTerrainFrame {
     pub environment: Option<std::sync::Arc<RetainedEnvironmentAssets>>,
 }
 
-#[derive(Debug)]
+/// Configuration for offscreen RenderToTexture / high-DPI RGBA snapshot capture of a [`RetainedScene3D`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffscreenRenderOptions {
+    /// Final output width in pixels (`>= 1`).
+    pub width: u32,
+    /// Final output height in pixels (`>= 1`).
+    pub height: u32,
+    /// Supersampling scale factor (`1` = native, `2` = 2×2 SSAA, `4` = 4×4 SSAA; clamped to
+    /// `1..=4` and automatically bounded by the GPU adapter's `max_texture_dimension_2d`).
+    pub supersample: u32,
+    /// MSAA sample count (`1` or `4`; defaults to `4` and gracefully falls back to `1` when the
+    /// adapter does not support 4× MSAA).
+    pub msaa_samples: u32,
+    /// When `true`, clears the render target to transparent `(0, 0, 0, 0)`, suppresses sky,
+    /// starfield, and gradient backdrop passes, and unpremultiplies anti-aliased silhouette edges
+    /// into straight RGBA8 suitable for direct PNG export or compositing.
+    pub transparent_background: bool,
+    /// Optional explicit background override for this snapshot (ignored when
+    /// `transparent_background == true`). When `None`, preserves the scene's active background.
+    pub background_override: Option<Background3D>,
+    /// Optional one-shot camera override for this snapshot without mutating the live
+    /// [`RetainedScene3D`].
+    pub camera_override: Option<RetainedCameraUniforms>,
+    /// When `true` (default), lifts per-frame upload budgets so all visible meshes and textures
+    /// finish uploading on the snapshot frame.
+    pub unlimited_upload_budget: bool,
+}
+
+impl Default for OffscreenRenderOptions {
+    fn default() -> Self {
+        Self {
+            width: 1024,
+            height: 1024,
+            supersample: 1,
+            msaa_samples: 4,
+            transparent_background: false,
+            background_override: None,
+            camera_override: None,
+            unlimited_upload_budget: true,
+        }
+    }
+}
+
+impl OffscreenRenderOptions {
+    /// Creates offscreen capture options for the requested output dimensions in pixels.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the supersampling scale factor (`1..=4`, e.g. `2` for 2×2 high-DPI SSAA).
+    pub fn with_supersample(mut self, factor: u32) -> Self {
+        self.supersample = factor.clamp(1, 4);
+        self
+    }
+
+    /// Sets the MSAA sample count (`1` or `4`).
+    pub fn with_msaa_samples(mut self, samples: u32) -> Self {
+        self.msaa_samples = if samples >= 4 { 4 } else { 1 };
+        self
+    }
+
+    /// Enables or disables transparent background capture (`(0, 0, 0, 0)` clear + straight RGBA8).
+    pub fn with_transparent_background(mut self, transparent: bool) -> Self {
+        self.transparent_background = transparent;
+        self
+    }
+
+    /// Overrides the backdrop fill for this snapshot (ignored if `transparent_background` is true).
+    pub fn with_background(mut self, background: Background3D) -> Self {
+        self.background_override = Some(background);
+        self
+    }
+
+    /// Overrides the camera for this snapshot without mutating the live [`RetainedScene3D`].
+    pub fn with_camera(mut self, camera: RetainedCameraUniforms) -> Self {
+        self.camera_override = Some(camera);
+        self
+    }
+
+    /// Controls whether per-frame mesh/texture upload budgets are lifted for this snapshot.
+    pub fn with_unlimited_upload_budget(mut self, unlimited: bool) -> Self {
+        self.unlimited_upload_budget = unlimited;
+        self
+    }
+}
+
+/// Straight-alpha RGBA8 rasterization snapshot returned by [`RetainedScene3D::render_to_rgba8`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffscreenRgbaImage {
+    /// Final output width in pixels.
+    pub width: u32,
+    /// Final output height in pixels.
+    pub height: u32,
+    /// Effective supersampling factor applied during rasterization (`1..=4`).
+    pub effective_supersample: u32,
+    /// Effective MSAA sample count applied during rasterization (`1` or `4`).
+    pub effective_msaa_samples: u32,
+    /// Straight-alpha RGBA8 pixel buffer in top-to-bottom row-major order (`width * height * 4`).
+    pub rgba8: Vec<u8>,
+}
+
+/// Pluggable host callback registered on a [`RetainedScene3D`] via
+/// [`RetainedScene3D::set_offscreen_rasterizer_hook`] so a live GPU presenter can service
+/// [`RetainedScene3D::render_to_rgba8`] directly on its warm device without duplicating pipelines.
+pub type OffscreenRasterizerHook = std::sync::Arc<
+    dyn Fn(&RetainedScene3D, &OffscreenRenderOptions) -> Result<OffscreenRgbaImage, String>
+        + Send
+        + Sync,
+>;
+
 struct RetainedSceneState {
     camera: RetainedCameraUniforms,
     terrain: Option<std::sync::Arc<RetainedTerrainFrame>>,
@@ -1072,6 +1197,19 @@ struct RetainedSceneState {
     /// `.retained(handle)` so repeated view renders reuse the exact same `Arc` pointer (and
     /// never leak via an `Arc` cycle once unmounted).
     cached_canvas_scene: Option<std::sync::Weak<Scene3D>>,
+    /// Optional host-registered offscreen rasterizer hook (e.g. a live window's GPU presenter).
+    offscreen_hook: Option<OffscreenRasterizerHook>,
+}
+
+impl std::fmt::Debug for RetainedSceneState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetainedSceneState")
+            .field("camera", &self.camera)
+            .field("has_terrain", &self.terrain.is_some())
+            .field("has_fallback_scene", &self.fallback_scene.is_some())
+            .field("has_offscreen_hook", &self.offscreen_hook.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -1134,6 +1272,7 @@ impl RetainedScene3D {
                     terrain: None,
                     fallback_scene: None,
                     cached_canvas_scene: None,
+                    offscreen_hook: None,
                 }),
                 #[cfg(feature = "wgpu-backend")]
                 extensions: crate::gpu_ext::GpuExtensionRegistry::default(),
@@ -1996,20 +2135,12 @@ impl RetainedScene3D {
     /// reconciliation stability without creating a strong reference cycle).
     pub fn canvas_scene_arc(&self) -> std::sync::Arc<Scene3D> {
         if let Ok(guard) = self.inner.state.read() {
-            if let Some(existing) = guard
-                .cached_canvas_scene
-                .as_ref()
-                .and_then(|w| w.upgrade())
-            {
+            if let Some(existing) = guard.cached_canvas_scene.as_ref().and_then(|w| w.upgrade()) {
                 return existing;
             }
         }
         if let Ok(mut guard) = self.inner.state.write() {
-            if let Some(existing) = guard
-                .cached_canvas_scene
-                .as_ref()
-                .and_then(|w| w.upgrade())
-            {
+            if let Some(existing) = guard.cached_canvas_scene.as_ref().and_then(|w| w.upgrade()) {
                 return existing;
             }
             let mut scene = guard
@@ -2037,6 +2168,89 @@ impl RetainedScene3D {
     #[inline]
     pub fn identity_id(&self) -> usize {
         std::sync::Arc::as_ptr(&self.inner) as usize
+    }
+
+    /// Registers (or clears) a host-provided offscreen rasterization hook used by
+    /// [`Self::render_to_rgba8`].
+    ///
+    /// Window presenters or custom GPU hosts can register a hook backed by their active
+    /// [`crate::gpu_wgpu::Wgpu3DRenderer`] so high-DPI snapshots reuse live GPU pipelines,
+    /// meshes, and texture atlases without spinning up a secondary device.
+    pub fn set_offscreen_rasterizer_hook(&self, hook: Option<OffscreenRasterizerHook>) {
+        if let Ok(mut guard) = self.inner.state.write() {
+            guard.offscreen_hook = hook;
+        }
+    }
+
+    /// Returns `true` when an explicit [`OffscreenRasterizerHook`] is registered on this scene.
+    pub fn has_offscreen_rasterizer_hook(&self) -> bool {
+        self.inner
+            .state
+            .read()
+            .ok()
+            .is_some_and(|g| g.offscreen_hook.is_some())
+    }
+
+    /// Captures a straight-alpha RGBA8 snapshot directly from this active [`RetainedScene3D`]
+    /// with configurable supersampling (`1..=4`), MSAA (`1` or `4`), and optional transparent
+    /// background, without mutating live scene state or duplicating pipeline setup.
+    ///
+    /// If a host [`OffscreenRasterizerHook`] was registered via
+    /// [`Self::set_offscreen_rasterizer_hook`], that hook services the capture directly; otherwise,
+    /// when `wgpu-backend` is enabled, a shared headless [`crate::gpu_wgpu::Wgpu3DRenderer`]
+    /// renders and downsamples the scene on the GPU.
+    pub fn render_to_rgba8(
+        &self,
+        options: &OffscreenRenderOptions,
+    ) -> Result<OffscreenRgbaImage, String> {
+        let hook = self
+            .inner
+            .state
+            .read()
+            .ok()
+            .and_then(|g| g.offscreen_hook.clone());
+        if let Some(hook) = hook {
+            return hook(self, options);
+        }
+        #[cfg(feature = "wgpu-backend")]
+        {
+            crate::gpu_wgpu::Wgpu3DRenderer::render_retained_rgba8_shared(self, options)
+        }
+        #[cfg(not(feature = "wgpu-backend"))]
+        {
+            Err("RetainedScene3D::render_to_rgba8 requires the `wgpu-backend` feature or a registered OffscreenRasterizerHook".to_string())
+        }
+    }
+
+    /// Renders this active [`RetainedScene3D`] into a straight-alpha RGBA8 snapshot on an existing
+    /// [`crate::gpu_wgpu::Wgpu3DRenderer`], reusing its GPU device, pipelines, and uploaded mesh /
+    /// texture caches without mutating the live scene or perturbing the renderer's MSAA setting.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn render_to_rgba8_with_renderer(
+        &self,
+        renderer: &mut crate::gpu_wgpu::Wgpu3DRenderer,
+        options: &OffscreenRenderOptions,
+    ) -> Result<OffscreenRgbaImage, String> {
+        renderer.render_retained_rgba8(self, options)
+    }
+
+    /// Renders this active [`RetainedScene3D`] into a GPU-resident [`crate::gpu_wgpu::OffscreenRenderTexture`]
+    /// (`wgpu::Texture` + `wgpu::TextureView`) on an existing [`crate::gpu_wgpu::Wgpu3DRenderer`]
+    /// without performing a CPU readback.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn render_to_texture_with_renderer(
+        &self,
+        renderer: &mut crate::gpu_wgpu::Wgpu3DRenderer,
+        options: &OffscreenRenderOptions,
+    ) -> Result<crate::gpu_wgpu::OffscreenRenderTexture, String> {
+        renderer.render_retained_to_texture(self, options)
+    }
+
+    /// Releases the shared headless [`crate::gpu_wgpu::Wgpu3DRenderer`] cached for
+    /// [`Self::render_to_rgba8`] calls, immediately freeing its GPU resources.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn release_shared_offscreen_renderer() {
+        crate::gpu_wgpu::Wgpu3DRenderer::release_shared_offscreen_renderer();
     }
 }
 
@@ -2782,7 +2996,8 @@ pub fn attach_orbit_controls_listeners(
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let slot = strata_dom::use_ref::<Option<Rc<RefCell<crate::orbit_controls::OrbitControls>>>>(None);
+    let slot =
+        strata_dom::use_ref::<Option<Rc<RefCell<crate::orbit_controls::OrbitControls>>>>(None);
     let controls = {
         let mut guard = slot.borrow_mut();
         if let Some(existing) = guard.as_ref() {
@@ -2911,7 +3126,8 @@ pub struct Canvas3DBuilder {
     pub __strata_key: Option<String>,
     pub width: Option<f32>,
     pub height: Option<f32>,
-    pub orbit_controls: Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
+    pub orbit_controls:
+        Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
     pub on_camera_change: Option<std::rc::Rc<dyn Fn(&crate::orbit_controls::OrbitControls)>>,
     pub events: Vec<Attribute>,
     pub children: Option<Vec<NodeBlueprint>>,
@@ -3098,7 +3314,10 @@ impl Canvas3DBuilder {
         self.push_event(strata_dom::EventType::PointerUp, handler)
     }
 
-    pub fn onclick<Args>(self, handler: impl strata_dom::EventHandlerMarker<Args> + 'static) -> Self {
+    pub fn onclick<Args>(
+        self,
+        handler: impl strata_dom::EventHandlerMarker<Args> + 'static,
+    ) -> Self {
         self.push_event(strata_dom::EventType::Click, handler)
     }
 
@@ -3157,26 +3376,34 @@ impl Canvas3DBuilder {
     }
 
     pub fn build(self) -> View {
+        let stable_key = self.__strata_key.clone().or_else(|| self.id.clone());
+        let stable_key_for_scope = stable_key.clone();
         let render = move || {
-            let _scope = strata_dom::ComponentScopeGuard::enter(concat!(
-                module_path!(),
-                "::Canvas3D"
-            ));
+            let _scope =
+                strata_dom::ComponentScopeGuard::enter(concat!(module_path!(), "::Canvas3D"));
             // Reserve a stable hook slot unconditionally so toggling `on_camera_change`
             // never shifts subsequent hooks or resets persisted OrbitControls state.
-            let persisted_controls = strata_dom::use_ref::<
-                Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
-            >(None);
-            let is_responsive =
-                self.responsive || (self.width.is_none() && self.height.is_none());
+            let persisted_controls = if let Some(ref k) = stable_key {
+                strata_dom::use_keyed_ref::<
+                    Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
+                >(format!("strata.canvas3d.orbit:{k}"), || None)
+            } else {
+                strata_dom::use_ref::<
+                    Option<std::rc::Rc<std::cell::RefCell<crate::orbit_controls::OrbitControls>>>,
+                >(None)
+            };
+            let is_responsive = self.responsive || (self.width.is_none() && self.height.is_none());
 
-            let mut attrs = Vec::with_capacity(6 + self.events.len());
+            let mut attrs = Vec::with_capacity(7 + self.events.len());
             attrs.push(Attribute::property("data-strata-canvas3d", "true"));
             if self.uncapped {
                 attrs.push(Attribute::property("data-strata-uncapped", "true"));
             }
             if let Some(id) = self.id {
                 attrs.push(Attribute::property("id", id));
+            }
+            if let Some(key) = self.__strata_key {
+                attrs.push(Attribute::property("key", key));
             }
             if let Some(title) = self.title {
                 attrs.push(Attribute::property("title", title));
@@ -3244,7 +3471,7 @@ impl Canvas3DBuilder {
             ))
         };
 
-        if let Some(k) = self.__strata_key {
+        if let Some(k) = stable_key_for_scope {
             strata_dom::with_component_key(k, render)
         } else {
             render()

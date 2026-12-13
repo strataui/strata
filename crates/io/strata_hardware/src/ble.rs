@@ -177,10 +177,7 @@ impl MockBleAdapter {
                 address: "AA:BB:CC:11:22:33".into(),
                 name: Some("Strata Polar H10 Mock".into()),
                 rssi_dbm: -54,
-                service_uuids: vec![
-                    UUID_HEART_RATE_SERVICE.into(),
-                    UUID_BATTERY_SERVICE.into(),
-                ],
+                service_uuids: vec![UUID_HEART_RATE_SERVICE.into(), UUID_BATTERY_SERVICE.into()],
                 connected: false,
             },
             services: vec![

@@ -22,14 +22,39 @@ pub struct MidiPortInfo {
 /// Parsed MIDI 1.0 channel, system common, SysEx, or real-time message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MidiMessage {
-    NoteOff { channel: u8, note: u8, velocity: u8 },
-    NoteOn { channel: u8, note: u8, velocity: u8 },
-    PolyAftertouch { channel: u8, note: u8, pressure: u8 },
-    ControlChange { channel: u8, controller: u8, value: u8 },
-    ProgramChange { channel: u8, program: u8 },
-    ChannelAftertouch { channel: u8, pressure: u8 },
+    NoteOff {
+        channel: u8,
+        note: u8,
+        velocity: u8,
+    },
+    NoteOn {
+        channel: u8,
+        note: u8,
+        velocity: u8,
+    },
+    PolyAftertouch {
+        channel: u8,
+        note: u8,
+        pressure: u8,
+    },
+    ControlChange {
+        channel: u8,
+        controller: u8,
+        value: u8,
+    },
+    ProgramChange {
+        channel: u8,
+        program: u8,
+    },
+    ChannelAftertouch {
+        channel: u8,
+        pressure: u8,
+    },
     /// 14-bit signed pitch bend centered at `0` (`-8192..=8191`).
-    PitchBend { channel: u8, value: i16 },
+    PitchBend {
+        channel: u8,
+        value: i16,
+    },
     /// System Exclusive payload (excluding `0xF0` start and `0xF7` end framing bytes).
     SysEx(Vec<u8>),
     TimeCodeQuarterFrame(u8),

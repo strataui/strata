@@ -498,13 +498,15 @@ fn portal_scrollbar_uses_post_translation_bounds_clips_display_list_and_drags() 
         .display_list
         .commands
         .iter()
-        .rposition(|cmd| matches!(
-            cmd,
-            strata::render::compositor::DrawCommand::PushClip { bounds, .. }
-                if (bounds.x - bar.clip_bounds.x).abs() < 1.0
-                    && (bounds.y - bar.clip_bounds.y).abs() < 1.0
-                    && (bounds.height - bar.clip_bounds.height).abs() < 1.0
-        ))
+        .rposition(|cmd| {
+            matches!(
+                cmd,
+                strata::render::compositor::DrawCommand::PushClip { bounds, .. }
+                    if (bounds.x - bar.clip_bounds.x).abs() < 1.0
+                        && (bounds.y - bar.clip_bounds.y).abs() < 1.0
+                        && (bounds.height - bar.clip_bounds.height).abs() < 1.0
+            )
+        })
         .expect("portal scrollbar must push clip_bounds before drawing thumb");
     assert!(
         matches!(
@@ -676,10 +678,7 @@ fn global_keydown_hook_dispatches_on_runtime_keydown_and_respects_focused_input(
     assert!(runtime.active_focus.is_some());
 
     runtime.step_event(&PlatformEvent::ReceivedCharacter('x'));
-    assert_eq!(
-        runtime.active_focus.as_ref().unwrap().state.text.get(),
-        "x"
-    );
+    assert_eq!(runtime.active_focus.as_ref().unwrap().state.text.get(), "x");
 
     runtime.step_event(&PlatformEvent::KeyDown {
         key: KeyCode::KeyK,
@@ -771,23 +770,27 @@ fn document_scrollbars_draw_before_top_layer_portals() {
         .display_list
         .commands
         .iter()
-        .position(|cmd| matches!(
-            cmd,
-            strata::render::compositor::DrawCommand::PushClip { bounds, .. }
-                if (bounds.x - doc_bar.clip_bounds.x).abs() < 1.0
-                    && (bounds.y - doc_bar.clip_bounds.y).abs() < 1.0
-                    && (bounds.height - doc_bar.clip_bounds.height).abs() < 1.0
-        ))
+        .position(|cmd| {
+            matches!(
+                cmd,
+                strata::render::compositor::DrawCommand::PushClip { bounds, .. }
+                    if (bounds.x - doc_bar.clip_bounds.x).abs() < 1.0
+                        && (bounds.y - doc_bar.clip_bounds.y).abs() < 1.0
+                        && (bounds.height - doc_bar.clip_bounds.height).abs() < 1.0
+            )
+        })
         .expect("document scrollbar PushClip command");
     let portal_text_idx = runtime
         .display_list
         .commands
         .iter()
-        .position(|cmd| matches!(
-            cmd,
-            strata::render::compositor::DrawCommand::DrawText { text, .. }
-                if text.contains("Top Layer Overlay")
-        ))
+        .position(|cmd| {
+            matches!(
+                cmd,
+                strata::render::compositor::DrawCommand::DrawText { text, .. }
+                    if text.contains("Top Layer Overlay")
+            )
+        })
         .expect("portal DrawText command");
 
     assert!(
@@ -798,5 +801,410 @@ fn document_scrollbars_draw_before_top_layer_portals() {
     );
 }
 
+#[test]
+fn portal_escape_lifo_and_outside_primary_secondary_mousedown_dismissal() {
+    use strata_platform::{KeyCode, Modifiers, MouseButton, PlatformEvent};
 
+    let bottom_dismiss = Rc::new(Cell::new(0usize));
+    let top_dismiss = Rc::new(Cell::new(0usize));
+    let global_escape = Rc::new(Cell::new(0usize));
+    let ctx_menu_hits = Rc::new(Cell::new(0usize));
 
+    let ge = Rc::clone(&global_escape);
+    let _esc_handle = use_keyboard_shortcut("Escape", move || {
+        ge.set(ge.get() + 1);
+    });
+
+    let bd = Rc::clone(&bottom_dismiss);
+    let td = Rc::clone(&top_dismiss);
+    let ch = Rc::clone(&ctx_menu_hits);
+    let build_view = move |show_bottom: bool, show_top: bool, modal_backdrop: bool| {
+        let bd_cb = Rc::clone(&bd);
+        let td_cb = Rc::clone(&td);
+        let ch_cb = Rc::clone(&ch);
+        rsx! {
+            <div
+                id="workspace-surface"
+                class="w-[600px] h-[400px] flex flex-col p-4 bg-[#0f172a]"
+                oncontextmenu={move |_| {
+                    ch_cb.set(ch_cb.get() + 1);
+                }}
+            >
+                <button id="menu-trigger" class="w-[100px] h-[28px]">"Menu"</button>
+                {if show_bottom {
+                    let bd_inner = Rc::clone(&bd_cb);
+                    if modal_backdrop {
+                        Portal::builder()
+                            .class("fixed inset-0 bg-black/50")
+                            .backdrop(true)
+                            .modal(true)
+                            .escape_dismiss(true)
+                            .onmousedown(move |_| {
+                                bd_inner.set(bd_inner.get() + 1);
+                            })
+                            .children(vec![rsx! {
+                                <div id="modal-card" class="w-[200px] h-[100px] bg-[#1e293b]">"Modal"</div>
+                            }.root])
+                            .build()
+                    } else {
+                        create_dropdown_portal(
+                            "menu-trigger",
+                            AnchorPlacement::BottomStart,
+                            4.0,
+                            move |_| {
+                                bd_inner.set(bd_inner.get() + 1);
+                            },
+                            rsx! { <div id="bottom-menu" class="w-[140px] h-[80px] bg-[#1e293b]">"Bottom"</div> },
+                        )
+                    }
+                } else {
+                    rsx! { <></> }
+                }}
+                {if show_top {
+                    let td_inner = Rc::clone(&td_cb);
+                    create_dropdown_portal(
+                        "menu-trigger",
+                        AnchorPlacement::BottomEnd,
+                        4.0,
+                        move |_| {
+                            td_inner.set(td_inner.get() + 1);
+                        },
+                        rsx! { <div id="top-menu" class="w-[120px] h-[60px] bg-[#334155]">"Top"</div> },
+                    )
+                } else {
+                    rsx! { <></> }
+                }}
+            </div>
+        }
+    };
+
+    // 1. LIFO Escape stack: topmost portal dismisses first; lower portal and global shortcut do not run.
+    let mut runtime = AppRuntime::new(build_view(true, true, false), 600.0, 400.0, 1.0);
+    assert!(runtime.step_event(&PlatformEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    }));
+    assert_eq!(top_dismiss.get(), 1);
+    assert_eq!(bottom_dismiss.get(), 0);
+    assert_eq!(global_escape.get(), 0);
+
+    // 2. Second Escape after top portal closes dismisses the remaining bottom portal only.
+    runtime.update_view(build_view(true, false, false));
+    assert!(runtime.step_event(&PlatformEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    }));
+    assert_eq!(bottom_dismiss.get(), 1);
+    assert_eq!(global_escape.get(), 0);
+
+    // 3. Third Escape with no open portals reaches the global Escape shortcut.
+    runtime.update_view(build_view(false, false, false));
+    assert!(runtime.step_event(&PlatformEvent::KeyDown {
+        key: KeyCode::Escape,
+        modifiers: Modifiers::default(),
+    }));
+    assert_eq!(global_escape.get(), 1);
+
+    // 4. Outside primary MouseDown dismisses dropdown immediately on MouseDown (no double fire on MouseUp).
+    runtime.update_view(build_view(true, false, false));
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: 500.0,
+        y: 300.0,
+    });
+    assert_eq!(
+        bottom_dismiss.get(),
+        2,
+        "outside primary MouseDown must dismiss dropdown immediately"
+    );
+    runtime.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: 500.0,
+        y: 300.0,
+    });
+    assert_eq!(
+        bottom_dismiss.get(),
+        2,
+        "MouseUp after backdrop MouseDown must not double-fire on_dismiss"
+    );
+
+    // 5. Outside right-click dismisses transient dropdown AND opens underlying context menu on first click.
+    runtime.update_view(build_view(true, false, false));
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Right,
+        x: 500.0,
+        y: 300.0,
+    });
+    assert_eq!(
+        bottom_dismiss.get(),
+        3,
+        "outside right-button MouseDown must dismiss transient dropdown"
+    );
+    assert_eq!(
+        ctx_menu_hits.get(),
+        1,
+        "first outside right-click over transient dropdown must pierce backdrop to fire underlying oncontextmenu"
+    );
+
+    // 6. Modal backdrop swallows outside right-click (must NOT pierce to underlying contextmenu).
+    runtime.update_view(build_view(true, false, true));
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Right,
+        x: 500.0,
+        y: 300.0,
+    });
+    assert_eq!(
+        ctx_menu_hits.get(),
+        1,
+        "modal backdrop must swallow right-click and block underlying contextmenu"
+    );
+}
+
+#[test]
+fn coordinate_anchored_context_menu_portal_flips_and_clamps_near_viewport_edges() {
+    let dismiss_count = Rc::new(Cell::new(0usize));
+
+    // Case A: Cursor near bottom-right corner (780, 580) in 800x600 viewport -> flips left & up!
+    let d1 = Rc::clone(&dismiss_count);
+    let view_br = rsx! {
+        <div class="w-[800px] h-[600px] bg-[#0f172a]">
+            {create_context_menu_portal(
+                780.0,
+                580.0,
+                move |_| d1.set(d1.get() + 1),
+                rsx! { <div id="ctx-menu-br" class="w-[200px] h-[160px] bg-[#1e293b]">"Context Menu"</div> },
+            )}
+        </div>
+    };
+    let runtime_br = AppRuntime::new(view_br, 800.0, 600.0, 1.0);
+    let box_br = find_node_by_element_id(&runtime_br.layout_root, "ctx-menu-br")
+        .expect("ctx-menu-br")
+        .geometry
+        .border_box;
+    assert!(
+        box_br.x >= 8.0 && box_br.x + box_br.width <= 800.0 - 8.0 + 0.5,
+        "bottom-right context menu {:?} must stay horizontally within 8px viewport padding",
+        box_br
+    );
+    assert!(
+        box_br.y >= 8.0 && box_br.y + box_br.height <= 600.0 - 8.0 + 0.5,
+        "bottom-right context menu {:?} must stay vertically within 8px viewport padding",
+        box_br
+    );
+    assert!(
+        box_br.x + box_br.width <= 780.0 + 0.5 && box_br.y + box_br.height <= 580.0 + 0.5,
+        "bottom-right context menu {:?} should flip left & upward from cursor (780, 580)",
+        box_br
+    );
+
+    // Case B: Cursor in center (300, 200) -> opens directly at BottomStart (300, 200).
+    let d2 = Rc::clone(&dismiss_count);
+    let view_mid = rsx! {
+        <div class="w-[800px] h-[600px] bg-[#0f172a]">
+            {create_context_menu_portal(
+                300.0,
+                200.0,
+                move |_| d2.set(d2.get() + 1),
+                rsx! { <div id="ctx-menu-mid" class="w-[180px] h-[120px] bg-[#1e293b]">"Center Menu"</div> },
+            )}
+        </div>
+    };
+    let runtime_mid = AppRuntime::new(view_mid, 800.0, 600.0, 1.0);
+    let box_mid = find_node_by_element_id(&runtime_mid.layout_root, "ctx-menu-mid")
+        .expect("ctx-menu-mid")
+        .geometry
+        .border_box;
+    assert!(
+        (box_mid.x - 300.0).abs() <= 1.0 && (box_mid.y - 200.0).abs() <= 1.0,
+        "center context menu {:?} should align at (300, 200)",
+        box_mid
+    );
+
+    // Case C: Cursor near top-left (2, 2) -> clamped to viewport padding (8, 8).
+    let view_tl = rsx! {
+        <div class="w-[800px] h-[600px] bg-[#0f172a]">
+            {Portal::builder()
+                .anchor_point(2.0, 2.0)
+                .placement(AnchorPlacement::BottomStart)
+                .padding(8.0)
+                .children(vec![rsx! {
+                    <div id="ctx-menu-tl" class="w-[140px] h-[100px] bg-[#1e293b]">"TopLeft"</div>
+                }.root])
+                .build()}
+        </div>
+    };
+    let runtime_tl = AppRuntime::new(view_tl, 800.0, 600.0, 1.0);
+    let box_tl = find_node_by_element_id(&runtime_tl.layout_root, "ctx-menu-tl")
+        .expect("ctx-menu-tl")
+        .geometry
+        .border_box;
+    assert!(
+        box_tl.x >= 7.5 && box_tl.y >= 7.5,
+        "top-left point-anchored portal {:?} must clamp to 8px viewport padding",
+        box_tl
+    );
+}
+
+#[test]
+fn backdrop_passthrough_allows_titlebar_drag_and_window_controls_while_blocking_menus() {
+    use strata_platform::{MouseButton, PlatformEvent};
+
+    let menu_clicks = Rc::new(Cell::new(0usize));
+    let close_clicks = Rc::new(Cell::new(0usize));
+    let backdrop_dismisses = Rc::new(Cell::new(0usize));
+
+    let mc = Rc::clone(&menu_clicks);
+    let cc = Rc::clone(&close_clicks);
+    let bd = Rc::clone(&backdrop_dismisses);
+
+    let build_scene = move |mode: u8| {
+        let mc_cb = Rc::clone(&mc);
+        let cc_cb = Rc::clone(&cc);
+        let bd_cb = Rc::clone(&bd);
+        rsx! {
+            <div class="w-[800px] h-[600px] flex flex-col bg-[#0f172a]">
+                <header data-app-region="drag" class="w-full h-[36px] flex flex-row items-center justify-between bg-[#1e293b]">
+                    <button
+                        id="tb-menu"
+                        data-app-region="no-drag"
+                        class="w-[80px] h-[36px]"
+                        onclick={move |_| mc_cb.set(mc_cb.get() + 1)}
+                    >
+                        "File"
+                    </button>
+                    <div id="tb-drag-spacer" data-app-region="drag" class="flex-1 h-[36px]" />
+                    <button
+                        id="tb-close"
+                        data-app-region="no-drag"
+                        data-portal-passthrough="true"
+                        class="w-[40px] h-[36px]"
+                        onclick={move |_| cc_cb.set(cc_cb.get() + 1)}
+                    >
+                        "X"
+                    </button>
+                </header>
+                <div class="flex-1 w-full" />
+                {match mode {
+                    // Mode 0: Fullscreen modal backdrop (`fixed inset-0`)
+                    0 => Portal::builder()
+                        .class("fixed inset-0 bg-black/40")
+                        .backdrop(true)
+                        .modal(true)
+                        .onmousedown(move |_| bd_cb.set(bd_cb.get() + 1))
+                        .build(),
+                    // Mode 1: Transient dropdown portal
+                    1 => create_dropdown_portal(
+                        "tb-menu",
+                        AnchorPlacement::BottomStart,
+                        4.0,
+                        move |_| bd_cb.set(bd_cb.get() + 1),
+                        rsx! { <div class="w-[140px] h-[80px] bg-[#334155]">"Menu Items"</div> },
+                    ),
+                    // Mode 2: Explicit backdrop_inset_top(36.0)
+                    _ => Portal::builder()
+                        .id("inset-backdrop")
+                        .backdrop(true)
+                        .backdrop_inset_top(36.0)
+                        .build(),
+                }}
+            </div>
+        }
+    };
+
+    // Mode 0: Modal backdrop covers whole window, but passes through drag spacer and Close button while blocking File menu.
+    let mut runtime = AppRuntime::new(build_scene(0), 800.0, 600.0, 1.0);
+    let menu_box = runtime.query_element_rect("tb-menu").expect("tb-menu");
+    let drag_box = runtime
+        .query_element_rect("tb-drag-spacer")
+        .expect("tb-drag-spacer");
+    let close_box = runtime.query_element_rect("tb-close").expect("tb-close");
+
+    // 1. Clicking File menu (`no-drag`, no passthrough) is BLOCKED by modal backdrop & must NOT start CSD drag!
+    let _ = runtime.begin_window_drag_candidate(menu_box.x + 10.0, menu_box.y + 10.0);
+    assert!(
+        runtime.pending_window_drag.is_none(),
+        "blocked menu trigger under modal backdrop must NOT fall back to CSD titlebar drag"
+    );
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: menu_box.x + 10.0,
+        y: menu_box.y + 10.0,
+    });
+    runtime.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: menu_box.x + 10.0,
+        y: menu_box.y + 10.0,
+    });
+    assert_eq!(
+        menu_clicks.get(),
+        0,
+        "File menu trigger must remain blocked under modal backdrop"
+    );
+    assert_eq!(
+        backdrop_dismisses.get(),
+        1,
+        "clicking blocked menu hit the modal backdrop"
+    );
+
+    // 2. Pressing drag spacer (`data-app-region="drag"`) passes through to window drag WITHOUT dismissing modal!
+    let _ = runtime.begin_window_drag_candidate(drag_box.x + 40.0, drag_box.y + 14.0);
+    assert!(
+        runtime.pending_window_drag.is_some(),
+        "titlebar drag region must pass through fullscreen modal backdrop"
+    );
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: drag_box.x + 40.0,
+        y: drag_box.y + 14.0,
+    });
+    assert_eq!(
+        backdrop_dismisses.get(),
+        1,
+        "dragging window titlebar over a modal dialog must keep modal open"
+    );
+
+    // 3. Clicking Close button (`data-portal-passthrough="true"`) passes through modal backdrop!
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: close_box.x + 12.0,
+        y: close_box.y + 12.0,
+    });
+    runtime.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: close_box.x + 12.0,
+        y: close_box.y + 12.0,
+    });
+    assert_eq!(
+        close_clicks.get(),
+        1,
+        "window control marked data-portal-passthrough=\"true\" must receive click through modal backdrop"
+    );
+
+    // Mode 1: Transient dropdown portal dismisses cleanly when starting a titlebar drag!
+    runtime.update_view(build_scene(1));
+    let dismiss_before = backdrop_dismisses.get();
+    let _ = runtime.begin_window_drag_candidate(drag_box.x + 80.0, drag_box.y + 14.0);
+    assert!(runtime.pending_window_drag.is_some());
+    runtime.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: drag_box.x + 80.0,
+        y: drag_box.y + 14.0,
+    });
+    assert_eq!(
+        backdrop_dismisses.get(),
+        dismiss_before + 1,
+        "starting a titlebar drag while a transient dropdown is open must dismiss the dropdown"
+    );
+
+    // Mode 2: Explicit `backdrop_inset_top(36.0)` positions backdrop strictly below y=36.
+    runtime.update_view(build_scene(2));
+    let inset_box = find_node_by_element_id(&runtime.layout_root, "inset-backdrop")
+        .expect("inset-backdrop")
+        .geometry
+        .border_box;
+    assert!(
+        (inset_box.y - 36.0).abs() <= 0.5 && (inset_box.height - (600.0 - 36.0)).abs() <= 0.5,
+        "backdrop_inset_top(36.0) must position backdrop at y=36, height=564 (got {:?})",
+        inset_box
+    );
+}

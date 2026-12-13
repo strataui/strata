@@ -256,7 +256,11 @@ pub fn poll_gamepads() -> Vec<GamepadState> {
                 let mut ev_bits = [0u8; 4];
                 let mut key_bits = [0u8; 96];
                 let ok_ev = unsafe {
-                    libc::ioctl(fd, evdev::eviocgbit(0, ev_bits.len()) as _, ev_bits.as_mut_ptr())
+                    libc::ioctl(
+                        fd,
+                        evdev::eviocgbit(0, ev_bits.len()) as _,
+                        ev_bits.as_mut_ptr(),
+                    )
                 } >= 0;
                 let ok_key = unsafe {
                     libc::ioctl(
@@ -283,7 +287,10 @@ pub fn poll_gamepads() -> Vec<GamepadState> {
                             name_buf.as_mut_ptr(),
                         )
                     };
-                    let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+                    let nul = name_buf
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(name_buf.len());
                     let dev_name = String::from_utf8_lossy(&name_buf[..nul]).trim().to_string();
 
                     let mut axes = Vec::with_capacity(6);
@@ -382,7 +389,9 @@ pub fn set_gamepad_rumble(
         }
     }
 
-    Err(format!("Gamepad '{gamepad_id}' not found or rumble unsupported"))
+    Err(format!(
+        "Gamepad '{gamepad_id}' not found or rumble unsupported"
+    ))
 }
 
 /// Reactive Strata hook returning currently connected gamepads / HOTAS controllers.

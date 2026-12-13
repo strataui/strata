@@ -326,10 +326,7 @@ fn quadratic_arc_length(q: &QuadraticBezier) -> f32 {
 
 /// Subdivides a sequence of quadratic Bézier curves into contiguous "on" dash sub-paths
 /// according to an SVG `stroke-dasharray` pattern with phase offset `0.0`.
-pub fn dash_quadratics(
-    quads: &[QuadraticBezier],
-    dasharray: &[f32],
-) -> Vec<Vec<QuadraticBezier>> {
+pub fn dash_quadratics(quads: &[QuadraticBezier], dasharray: &[f32]) -> Vec<Vec<QuadraticBezier>> {
     dash_quadratics_with_offset(quads, dasharray, 0.0)
 }
 
@@ -341,7 +338,11 @@ pub fn dash_quadratics_with_offset(
     dasharray: &[f32],
     offset: f32,
 ) -> Vec<Vec<QuadraticBezier>> {
-    let mut pattern: Vec<f32> = dasharray.iter().copied().filter(|&d| d >= 0.0 && d.is_finite()).collect();
+    let mut pattern: Vec<f32> = dasharray
+        .iter()
+        .copied()
+        .filter(|&d| d >= 0.0 && d.is_finite())
+        .collect();
     let period: f32 = pattern.iter().copied().sum();
     if pattern.is_empty() || period <= 1e-4 || quads.is_empty() {
         return if quads.is_empty() {

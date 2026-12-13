@@ -93,7 +93,13 @@ fn draw_text_commands(runtime: &AppRuntime) -> Vec<DrawTextSummary> {
                 ..
             } = cmd
             {
-                Some((text.clone(), origin.0, origin.1, *bounds_width, *bounds_height))
+                Some((
+                    text.clone(),
+                    origin.0,
+                    origin.1,
+                    *bounds_width,
+                    *bounds_height,
+                ))
             } else {
                 None
             }
@@ -181,7 +187,13 @@ fn test_textarea_enter_arrows_selection_and_mcp_live_text() {
 
     // ArrowUp moves back up to line 1
     send_key(&mut runtime, KeyCode::ArrowUp, false, false);
-    let after_up = runtime.active_focus.as_ref().unwrap().state.cursor_index.get();
+    let after_up = runtime
+        .active_focus
+        .as_ref()
+        .unwrap()
+        .state
+        .cursor_index
+        .get();
     assert!(
         after_up < "alpha beta\n".chars().count(),
         "ArrowUp should move to line 1, got cursor={after_up}"
@@ -231,7 +243,10 @@ fn test_textarea_vertical_scroll_keeps_fixed_height_and_shifts_draw_origin() {
     runtime.dispatch_pointer_down_action(cx + 2.0, cy + 4.0);
     runtime.dispatch_pointer_up_action(cx + 2.0, cy + 4.0);
     runtime.compile_display_list();
-    assert_eq!(runtime.active_focus.as_ref().unwrap().state.scroll_y.get(), 0.0);
+    assert_eq!(
+        runtime.active_focus.as_ref().unwrap().state.scroll_y.get(),
+        0.0
+    );
 
     // Jump to last line (line 5) in a 2-row textarea -> should scroll_y > 0
     for _ in 0..4 {
@@ -252,7 +267,9 @@ fn test_textarea_vertical_scroll_keeps_fixed_height_and_shifts_draw_origin() {
 
     let texts = draw_text_commands(&runtime);
     assert!(
-        texts.iter().any(|(t, _, oy, _, _)| t.starts_with("line1") && (*oy - (cy - scroll_y)).abs() < 0.5),
+        texts
+            .iter()
+            .any(|(t, _, oy, _, _)| t.starts_with("line1") && (*oy - (cy - scroll_y)).abs() < 0.5),
         "DrawText origin.y should be shifted by -scroll_y ({}), got {:?}",
         scroll_y,
         texts
@@ -315,7 +332,10 @@ fn test_textarea_scrollbar_wheel_scroll_parent_chaining_and_no_caret_snapback() 
     runtime.dispatch_pointer_down_action(ta_box.x + 10.0, ta_box.y + 12.0);
     runtime.dispatch_pointer_up_action(ta_box.x + 10.0, ta_box.y + 12.0);
     runtime.compile_display_list();
-    assert_eq!(runtime.active_focus.as_ref().unwrap().state.scroll_y.get(), 0.0);
+    assert_eq!(
+        runtime.active_focus.as_ref().unwrap().state.scroll_y.get(),
+        0.0
+    );
 
     let (_, changed) = runtime.dispatch_smooth_scroll_action(cx, cy, 0.0, 80.0);
     assert!(changed, "wheel over focused textarea must initiate scroll");
@@ -359,9 +379,11 @@ fn test_textarea_scrollbar_wheel_scroll_parent_chaining_and_no_caret_snapback() 
     );
 
     // 4. Wheel-scrolling all the way to the bottom and then scrolling further chains to #outer-scroll.
-    let (_, changed_bot) = runtime.dispatch_smooth_scroll_action(cx, cy, 0.0, max_ta_scroll + 200.0);
+    let (_, changed_bot) =
+        runtime.dispatch_smooth_scroll_action(cx, cy, 0.0, max_ta_scroll + 200.0);
     assert!(changed_bot);
-    let _ = runtime.poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
+    let _ = runtime
+        .poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
     let at_bottom = runtime.active_focus.as_ref().unwrap().state.scroll_y.get();
     assert!(
         (at_bottom - max_ta_scroll).abs() < 1.0,
@@ -369,8 +391,12 @@ fn test_textarea_scrollbar_wheel_scroll_parent_chaining_and_no_caret_snapback() 
     );
 
     let (_, chained) = runtime.dispatch_smooth_scroll_action(cx, cy, 0.0, 90.0);
-    assert!(chained, "wheel past textarea bottom bound must chain to parent scroll container");
-    let _ = runtime.poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
+    assert!(
+        chained,
+        "wheel past textarea bottom bound must chain to parent scroll container"
+    );
+    let _ = runtime
+        .poll_smooth_scroll_at(std::time::Instant::now() + std::time::Duration::from_millis(500));
     assert!(
         runtime.scroll_offset_by_id("outer-scroll").1 > 40.0,
         "parent #outer-scroll must scroll once textarea hits bottom bound, got {}",

@@ -546,6 +546,22 @@ impl FrameBuffer {
                         }
                     }
                 }
+                strata_style::effects::FilterOp::Saturate(factor) => {
+                    let s = factor.max(0.0);
+                    for y in min_y..max_y {
+                        let row_start = (y * self.width + min_x) * 4;
+                        let row_end = (y * self.width + max_x) * 4;
+                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                            let r = chunk[0] as f32 / 255.0;
+                            let g = chunk[1] as f32 / 255.0;
+                            let b = chunk[2] as f32 / 255.0;
+                            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            chunk[0] = ((lum + (r - lum) * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[1] = ((lum + (g - lum) * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            chunk[2] = ((lum + (b - lum) * s).clamp(0.0, 1.0) * 255.0).round() as u8;
+                        }
+                    }
+                }
                 strata_style::effects::FilterOp::Opacity(amt) => {
                     let amt = amt.clamp(0.0, 1.0);
                     for y in min_y..max_y {
@@ -557,6 +573,260 @@ impl FrameBuffer {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Applies CSS `backdrop-filter` operations (`blur`, `saturate`, `brightness`, `contrast`,
+    /// `grayscale`, `invert`, `sepia`, `hue-rotate`, `opacity`) to the existing framebuffer
+    /// pixels behind `bounds`, clipped smoothly to the element's per-corner `border_radius`.
+    pub fn apply_backdrop_filter(
+        &mut self,
+        bounds: Rect,
+        radius: strata_style::types::BorderRadius,
+        filter: &strata_style::effects::BackdropFilter,
+        clip: Option<Rect>,
+    ) {
+        if filter.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return;
+        }
+        let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(bounds, clip);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
+        // Compute blur padding so pixels near the edges of `bounds` sample real surrounding backdrop.
+        let mut max_blur = 0.0f32;
+        for op in &filter.operations {
+            if let strata_style::effects::FilterOp::Blur(r) = *op {
+                if r.is_finite() && r > max_blur {
+                    max_blur = r;
+                }
+            }
+        }
+        let pad = (max_blur * 1.5).ceil().clamp(0.0, 64.0) as isize;
+
+        let src_min_x = (min_x as isize - pad).max(0) as usize;
+        let src_max_x = (max_x as isize + pad).min(self.width as isize) as usize;
+        let src_min_y = (min_y as isize - pad).max(0) as usize;
+        let src_max_y = (max_y as isize + pad).min(self.height as isize) as usize;
+        let rw = src_max_x - src_min_x;
+        let rh = src_max_y - src_min_y;
+        if rw == 0 || rh == 0 {
+            return;
+        }
+
+        // Extract working RGBA f32 buffer [0.0..=1.0] for the padded backdrop region.
+        let mut work = vec![0.0f32; rw * rh * 4];
+        for y in 0..rh {
+            let sy = src_min_y + y;
+            let dst_row = y * rw * 4;
+            let src_row = (sy * self.width + src_min_x) * 4;
+            for x in 0..rw {
+                let s = src_row + x * 4;
+                let d = dst_row + x * 4;
+                work[d] = self.pixels[s] as f32 / 255.0;
+                work[d + 1] = self.pixels[s + 1] as f32 / 255.0;
+                work[d + 2] = self.pixels[s + 2] as f32 / 255.0;
+                work[d + 3] = self.pixels[s + 3] as f32 / 255.0;
+            }
+        }
+
+        // Execute every filter operation in exact CSS declaration order.
+        for op in &filter.operations {
+            match *op {
+                strata_style::effects::FilterOp::Blur(r) if r.is_finite() && r > 0.01 => {
+                    let radius_clamped = r.min(64.0);
+                    let sigma = (radius_clamped * 0.5).max(0.5);
+                    let half_k = (radius_clamped * 1.5).ceil().clamp(1.0, 64.0) as isize;
+                    let two_sigma_sq = 2.0 * sigma * sigma;
+                    let mut kernel = Vec::with_capacity((half_k * 2 + 1) as usize);
+                    let mut sum = 0.0f32;
+                    for i in -half_k..=half_k {
+                        let w = (-((i * i) as f32) / two_sigma_sq).exp();
+                        kernel.push(w);
+                        sum += w;
+                    }
+                    let inv_sum = 1.0 / sum.max(1e-6);
+                    for w in &mut kernel {
+                        *w *= inv_sum;
+                    }
+
+                    // Horizontal pass: work -> temp
+                    let mut temp = vec![0.0f32; rw * rh * 4];
+                    let max_rx = (rw - 1) as isize;
+                    for y in 0..rh {
+                        let row_off = y * rw * 4;
+                        for x in 0..rw {
+                            let mut acc = [0.0f32; 4];
+                            for (ki, &wt) in kernel.iter().enumerate() {
+                                let sx = (x as isize + ki as isize - half_k).clamp(0, max_rx) as usize;
+                                let si = row_off + sx * 4;
+                                acc[0] += work[si] * wt;
+                                acc[1] += work[si + 1] * wt;
+                                acc[2] += work[si + 2] * wt;
+                                acc[3] += work[si + 3] * wt;
+                            }
+                            let di = row_off + x * 4;
+                            temp[di..di + 4].copy_from_slice(&acc);
+                        }
+                    }
+
+                    // Vertical pass: temp -> work
+                    let max_ry = (rh - 1) as isize;
+                    for y in 0..rh {
+                        let dst_row = y * rw * 4;
+                        for x in 0..rw {
+                            let mut acc = [0.0f32; 4];
+                            for (ki, &wt) in kernel.iter().enumerate() {
+                                let sy = (y as isize + ki as isize - half_k).clamp(0, max_ry) as usize;
+                                let si = (sy * rw + x) * 4;
+                                acc[0] += temp[si] * wt;
+                                acc[1] += temp[si + 1] * wt;
+                                acc[2] += temp[si + 2] * wt;
+                                acc[3] += temp[si + 3] * wt;
+                            }
+                            let di = dst_row + x * 4;
+                            work[di..di + 4].copy_from_slice(&acc);
+                        }
+                    }
+                }
+                strata_style::effects::FilterOp::Saturate(factor) => {
+                    let s = factor.max(0.0);
+                    for px in work.chunks_exact_mut(4) {
+                        let lum = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+                        px[0] = (lum + (px[0] - lum) * s).clamp(0.0, 1.0);
+                        px[1] = (lum + (px[1] - lum) * s).clamp(0.0, 1.0);
+                        px[2] = (lum + (px[2] - lum) * s).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Brightness(factor) => {
+                    let b = factor.max(0.0);
+                    for px in work.chunks_exact_mut(4) {
+                        px[0] = (px[0] * b).clamp(0.0, 1.0);
+                        px[1] = (px[1] * b).clamp(0.0, 1.0);
+                        px[2] = (px[2] * b).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Contrast(factor) => {
+                    let c = factor.max(0.0);
+                    for px in work.chunks_exact_mut(4) {
+                        px[0] = ((px[0] - 0.5) * c + 0.5).clamp(0.0, 1.0);
+                        px[1] = ((px[1] - 0.5) * c + 0.5).clamp(0.0, 1.0);
+                        px[2] = ((px[2] - 0.5) * c + 0.5).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Grayscale(amt) => {
+                    let a = amt.clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    for px in work.chunks_exact_mut(4) {
+                        let lum = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+                        px[0] = (px[0] * inv + lum * a).clamp(0.0, 1.0);
+                        px[1] = (px[1] * inv + lum * a).clamp(0.0, 1.0);
+                        px[2] = (px[2] * inv + lum * a).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Invert(amt) => {
+                    let a = amt.clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    for px in work.chunks_exact_mut(4) {
+                        px[0] = (px[0] * inv + (1.0 - px[0]) * a).clamp(0.0, 1.0);
+                        px[1] = (px[1] * inv + (1.0 - px[1]) * a).clamp(0.0, 1.0);
+                        px[2] = (px[2] * inv + (1.0 - px[2]) * a).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Sepia(amt) => {
+                    let a = amt.clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    for px in work.chunks_exact_mut(4) {
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        let sr = (0.393 * r + 0.769 * g + 0.189 * b).min(1.0);
+                        let sg = (0.349 * r + 0.686 * g + 0.168 * b).min(1.0);
+                        let sb = (0.272 * r + 0.534 * g + 0.131 * b).min(1.0);
+                        px[0] = (r * inv + sr * a).clamp(0.0, 1.0);
+                        px[1] = (g * inv + sg * a).clamp(0.0, 1.0);
+                        px[2] = (b * inv + sb * a).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::HueRotate(deg) => {
+                    let rad = deg.to_radians();
+                    let cos_a = rad.cos();
+                    let sin_a = rad.sin();
+                    let m00 = 0.213 + cos_a * 0.787 - sin_a * 0.213;
+                    let m01 = 0.715 - cos_a * 0.715 - sin_a * 0.715;
+                    let m02 = 0.072 - cos_a * 0.072 + sin_a * 0.928;
+                    let m10 = 0.213 - cos_a * 0.213 + sin_a * 0.143;
+                    let m11 = 0.715 + cos_a * 0.285 + sin_a * 0.140;
+                    let m12 = 0.072 - cos_a * 0.072 - sin_a * 0.283;
+                    let m20 = 0.213 - cos_a * 0.213 - sin_a * 0.787;
+                    let m21 = 0.715 - cos_a * 0.715 + sin_a * 0.715;
+                    let m22 = 0.072 + cos_a * 0.928 + sin_a * 0.072;
+                    for px in work.chunks_exact_mut(4) {
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        px[0] = (r * m00 + g * m01 + b * m02).clamp(0.0, 1.0);
+                        px[1] = (r * m10 + g * m11 + b * m12).clamp(0.0, 1.0);
+                        px[2] = (r * m20 + g * m21 + b * m22).clamp(0.0, 1.0);
+                    }
+                }
+                strata_style::effects::FilterOp::Opacity(amt) => {
+                    let a = amt.clamp(0.0, 1.0);
+                    for px in work.chunks_exact_mut(4) {
+                        px[3] = (px[3] * a).clamp(0.0, 1.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Composite filtered backdrop back onto self.pixels with anti-aliased per-corner rounded-rect SDF.
+        let half_w = bounds.width * 0.5;
+        let half_h = bounds.height * 0.5;
+        let cx = bounds.x + half_w;
+        let cy = bounds.y + half_h;
+        let has_clip_mask = !self.clip_mask_stack.is_empty();
+
+        for y in min_y..max_y {
+            let py = y as f32 + 0.5 - cy;
+            let wy = y - src_min_y;
+            for x in min_x..max_x {
+                let px = x as f32 + 0.5 - cx;
+                let corner_r = if px < 0.0 {
+                    if py < 0.0 {
+                        radius.top_left
+                    } else {
+                        radius.bottom_left
+                    }
+                } else if py < 0.0 {
+                    radius.top_right
+                } else {
+                    radius.bottom_right
+                };
+                let mut cov = sdf_coverage(sd_rounded_rect(px, py, half_w, half_h, corner_r));
+                if has_clip_mask && cov > 0.001 {
+                    let m_idx = y * self.width + x;
+                    for mask in &self.clip_mask_stack {
+                        cov *= mask[m_idx] as f32 / 255.0;
+                    }
+                }
+                if cov <= 0.001 {
+                    continue;
+                }
+                let wx = x - src_min_x;
+                let wi = (wy * rw + wx) * 4;
+                let di = (y * self.width + x) * 4;
+                if cov >= 0.999 {
+                    self.pixels[di] = (work[wi] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[di + 1] = (work[wi + 1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[di + 2] = (work[wi + 2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                    self.pixels[di + 3] = (work[wi + 3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                } else {
+                    let inv = 1.0 - cov;
+                    for c in 0..4 {
+                        let dst_v = self.pixels[di + c] as f32 / 255.0;
+                        let out_v = dst_v * inv + work[wi + c] * cov;
+                        self.pixels[di + c] = (out_v * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
             }
         }
     }
@@ -808,13 +1078,49 @@ impl FrameBuffer {
         }
     }
 
-    /// Renders an SVG vector path with fill and stroke.
+    /// Renders an SVG vector path with solid fill and stroke.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_svg_path(
         &mut self,
         bounds: Rect,
         path_data: &str,
         stroke_color: Option<Color>,
         fill_color: Option<Color>,
+        stroke_width: f32,
+        stroke_linecap: strata_layout::StrokeLineCap,
+        stroke_linejoin: strata_layout::StrokeLineJoin,
+        stroke_dasharray: &[f32],
+        fill_rule: strata_layout::FillRule,
+        view_box: (f32, f32),
+        clip: Option<Rect>,
+    ) {
+        self.draw_svg_path_with_gradients(
+            bounds,
+            path_data,
+            stroke_color,
+            fill_color,
+            None,
+            None,
+            stroke_width,
+            stroke_linecap,
+            stroke_linejoin,
+            stroke_dasharray,
+            fill_rule,
+            view_box,
+            clip,
+        );
+    }
+
+    /// Renders an SVG vector path with optional `<linearGradient>` fill and/or stroke.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_svg_path_with_gradients(
+        &mut self,
+        bounds: Rect,
+        path_data: &str,
+        stroke_color: Option<Color>,
+        fill_color: Option<Color>,
+        fill_gradient: Option<&strata_layout::SvgLinearGradient>,
+        stroke_gradient: Option<&strata_layout::SvgLinearGradient>,
         stroke_width: f32,
         stroke_linecap: strata_layout::StrokeLineCap,
         stroke_linejoin: strata_layout::StrokeLineJoin,
@@ -860,53 +1166,80 @@ impl FrameBuffer {
             })
             .collect();
 
+        // Precompute exact transformed path object bounding box for ObjectBoundingBox gradients.
+        let path_bbox = Self::curves_bounding_rect(&transformed_quads).unwrap_or(bounds);
+
         let gpu_fill_rule = match fill_rule {
             strata_layout::FillRule::NonZero => strata_gpu_path::FillRule::NonZero,
             strata_layout::FillRule::EvenOdd => strata_gpu_path::FillRule::EvenOdd,
         };
 
-        if let Some(fc) = fill_color {
+        if let Some(grad) = fill_gradient {
+            if !grad.stops.is_empty() {
+                self.rasterize_curves_fill_gradient(
+                    &transformed_quads,
+                    bounds,
+                    path_bbox,
+                    scale_x,
+                    scale_y,
+                    grad,
+                    gpu_fill_rule,
+                    clip,
+                );
+            }
+        } else if let Some(fc) = fill_color {
             if fc.a() > 0.001 {
                 self.rasterize_curves_fill(&transformed_quads, bounds, fc, gpu_fill_rule, clip);
             }
         }
 
-        if let Some(sc) = stroke_color {
-            if sc.a() > 0.001 && stroke_width > 0.0 {
-                let cap = match stroke_linecap {
-                    strata_layout::StrokeLineCap::Round => strata_gpu_path::LineCap::Round,
-                    strata_layout::StrokeLineCap::Square => strata_gpu_path::LineCap::Square,
-                    _ => strata_gpu_path::LineCap::Butt,
-                };
-                let join = match stroke_linejoin {
-                    strata_layout::StrokeLineJoin::Round => strata_gpu_path::LineJoin::Round,
-                    strata_layout::StrokeLineJoin::Bevel => strata_gpu_path::LineJoin::Bevel,
-                    _ => strata_gpu_path::LineJoin::Miter,
-                };
-                let avg_scale = ((scale_x + scale_y) * 0.5).max(0.001);
-                let stroke_opts = strata_gpu_path::StrokeOptions {
-                    width: stroke_width * avg_scale,
-                    miter_limit: 4.0,
-                    cap,
-                    join,
-                };
-                let inflated = Rect::new(
-                    bounds.x - stroke_width * avg_scale,
-                    bounds.y - stroke_width * avg_scale,
-                    bounds.width + stroke_width * avg_scale * 2.0,
-                    bounds.height + stroke_width * avg_scale * 2.0,
-                );
-                let has_dashes = stroke_dasharray.iter().any(|&d| d > 0.0);
-                if has_dashes {
-                    let scaled_dashes: Vec<f32> =
-                        stroke_dasharray.iter().map(|&d| d * avg_scale).collect();
-                    for dash_subpath in
-                        strata_gpu_path::dash_quadratics(&transformed_quads, &scaled_dashes)
-                    {
-                        let stroked_quads = strata_gpu_path::expand_stroke_quadratics(
-                            &dash_subpath,
-                            &stroke_opts,
+        let has_stroke_grad = stroke_gradient.is_some_and(|g| !g.stops.is_empty());
+        let has_stroke_solid = stroke_color.is_some_and(|sc| sc.a() > 0.001);
+        if (has_stroke_grad || has_stroke_solid) && stroke_width > 0.0 {
+            let cap = match stroke_linecap {
+                strata_layout::StrokeLineCap::Round => strata_gpu_path::LineCap::Round,
+                strata_layout::StrokeLineCap::Square => strata_gpu_path::LineCap::Square,
+                _ => strata_gpu_path::LineCap::Butt,
+            };
+            let join = match stroke_linejoin {
+                strata_layout::StrokeLineJoin::Round => strata_gpu_path::LineJoin::Round,
+                strata_layout::StrokeLineJoin::Bevel => strata_gpu_path::LineJoin::Bevel,
+                _ => strata_gpu_path::LineJoin::Miter,
+            };
+            let avg_scale = ((scale_x + scale_y) * 0.5).max(0.001);
+            let stroke_opts = strata_gpu_path::StrokeOptions {
+                width: stroke_width * avg_scale,
+                miter_limit: 4.0,
+                cap,
+                join,
+            };
+            let inflated = Rect::new(
+                bounds.x - stroke_width * avg_scale,
+                bounds.y - stroke_width * avg_scale,
+                bounds.width + stroke_width * avg_scale * 2.0,
+                bounds.height + stroke_width * avg_scale * 2.0,
+            );
+            let has_dashes = stroke_dasharray.iter().any(|&d| d > 0.0);
+            if has_dashes {
+                let scaled_dashes: Vec<f32> =
+                    stroke_dasharray.iter().map(|&d| d * avg_scale).collect();
+                for dash_subpath in
+                    strata_gpu_path::dash_quadratics(&transformed_quads, &scaled_dashes)
+                {
+                    let stroked_quads =
+                        strata_gpu_path::expand_stroke_quadratics(&dash_subpath, &stroke_opts);
+                    if let Some(grad) = stroke_gradient.filter(|g| !g.stops.is_empty()) {
+                        self.rasterize_curves_fill_gradient(
+                            &stroked_quads,
+                            inflated,
+                            path_bbox,
+                            scale_x,
+                            scale_y,
+                            grad,
+                            strata_gpu_path::FillRule::NonZero,
+                            clip,
                         );
+                    } else if let Some(sc) = stroke_color {
                         self.rasterize_curves_fill(
                             &stroked_quads,
                             inflated,
@@ -915,11 +1248,22 @@ impl FrameBuffer {
                             clip,
                         );
                     }
-                } else {
-                    let stroked_quads = strata_gpu_path::expand_stroke_quadratics(
-                        &transformed_quads,
-                        &stroke_opts,
+                }
+            } else {
+                let stroked_quads =
+                    strata_gpu_path::expand_stroke_quadratics(&transformed_quads, &stroke_opts);
+                if let Some(grad) = stroke_gradient.filter(|g| !g.stops.is_empty()) {
+                    self.rasterize_curves_fill_gradient(
+                        &stroked_quads,
+                        inflated,
+                        path_bbox,
+                        scale_x,
+                        scale_y,
+                        grad,
+                        strata_gpu_path::FillRule::NonZero,
+                        clip,
                     );
+                } else if let Some(sc) = stroke_color {
                     self.rasterize_curves_fill(
                         &stroked_quads,
                         inflated,
@@ -1048,6 +1392,113 @@ impl FrameBuffer {
                     let out_a = blended.a() * cov;
                     blended = Color::from_f32(blended.r(), blended.g(), blended.b(), out_a);
                     self.set_pixel(x, y, blended);
+                }
+            }
+        }
+    }
+
+    fn curves_bounding_rect(curves: &[strata_gpu_path::QuadraticBezier]) -> Option<Rect> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for q in curves {
+            let bb = q.bounding_box();
+            min_x = min_x.min(bb.min_x);
+            min_y = min_y.min(bb.min_y);
+            max_x = max_x.max(bb.max_x);
+            max_y = max_y.max(bb.max_y);
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            Some(Rect::new(
+                min_x,
+                min_y,
+                (max_x - min_x).max(0.0),
+                (max_y - min_y).max(0.0),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_curves_fill_gradient(
+        &mut self,
+        curves: &[strata_gpu_path::QuadraticBezier],
+        bounds: Rect,
+        object_bbox: Rect,
+        scale_x: f32,
+        scale_y: f32,
+        gradient: &strata_layout::SvgLinearGradient,
+        fill_rule: strata_gpu_path::FillRule,
+        clip: Option<Rect>,
+    ) {
+        if curves.is_empty() || gradient.stops.is_empty() {
+            return;
+        }
+
+        let mut min_x_f = bounds.x;
+        let mut min_y_f = bounds.y;
+        let mut max_x_f = bounds.max_x();
+        let mut max_y_f = bounds.max_y();
+
+        for q in curves {
+            let bb = q.bounding_box();
+            min_x_f = min_x_f.min(bb.min_x);
+            min_y_f = min_y_f.min(bb.min_y);
+            max_x_f = max_x_f.max(bb.max_x);
+            max_y_f = max_y_f.max(bb.max_y);
+        }
+
+        let effective_bounds = Rect::new(min_x_f, min_y_f, max_x_f - min_x_f, max_y_f - min_y_f);
+        let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(effective_bounds, clip);
+
+        let (gx1, gy1, gx2, gy2) = match gradient.units {
+            strata_layout::SvgGradientUnits::ObjectBoundingBox => {
+                let bw = object_bbox.width.max(1e-6);
+                let bh = object_bbox.height.max(1e-6);
+                (
+                    object_bbox.x + gradient.x1 * bw,
+                    object_bbox.y + gradient.y1 * bh,
+                    object_bbox.x + gradient.x2 * bw,
+                    object_bbox.y + gradient.y2 * bh,
+                )
+            }
+            strata_layout::SvgGradientUnits::UserSpaceOnUse => (
+                bounds.x + gradient.x1 * scale_x,
+                bounds.y + gradient.y1 * scale_y,
+                bounds.x + gradient.x2 * scale_x,
+                bounds.y + gradient.y2 * scale_y,
+            ),
+        };
+        let dx = gx2 - gx1;
+        let dy = gy2 - gy1;
+        let len_sq = dx * dx + dy * dy;
+
+        for y in min_y..max_y {
+            let py = y as f32;
+            for x in min_x..max_x {
+                let px = x as f32;
+                let mut hits = 0;
+                let sub_offsets = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+                for (ox, oy) in sub_offsets {
+                    let pt = strata_gpu_path::Point2D::new(px + ox, py + oy);
+                    if strata_gpu_path::is_point_inside_closed_path_rule(pt, curves, fill_rule) {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    let cov = hits as f32 / 4.0;
+                    let t = if len_sq > 1e-8 {
+                        ((px + 0.5 - gx1) * dx + (py + 0.5 - gy1) * dy) / len_sq
+                    } else {
+                        0.0
+                    };
+                    let color = gradient.sample(t);
+                    let out_a = color.a() * cov;
+                    if out_a > 0.001 {
+                        self.set_pixel(x, y, Color::from_f32(color.r(), color.g(), color.b(), out_a));
+                    }
                 }
             }
         }
@@ -1293,7 +1744,40 @@ impl FrameBuffer {
                     }
                     continue;
                 }
-                DrawCommand::PushBackdropFilter { .. } => {
+                DrawCommand::PushBackdropFilter {
+                    bounds,
+                    radius,
+                    filter,
+                } => {
+                    if !filter.is_empty() && bounds.width > 0.0 && bounds.height > 0.0 {
+                        let tb = if let Some(mat) = transform_stack.last() {
+                            if *mat != strata_primitives::geom::Matrix4x4::identity() {
+                                let (x, y, w, h) = mat.transform_bounds(
+                                    bounds.x,
+                                    bounds.y,
+                                    bounds.width,
+                                    bounds.height,
+                                );
+                                Rect::new(x, y, w, h)
+                            } else {
+                                *bounds
+                            }
+                        } else {
+                            *bounds
+                        };
+                        let effective_clip = match clip_stack.last() {
+                            Some(prev) => prev.intersect(damage),
+                            None => Some(damage),
+                        };
+                        if let Some(clip_r) = effective_clip {
+                            let target = if let Some(top) = layer_stack.last_mut() {
+                                &mut top.buffer
+                            } else {
+                                &mut *self
+                            };
+                            target.apply_backdrop_filter(tb, *radius, filter, Some(clip_r));
+                        }
+                    }
                     continue;
                 }
                 DrawCommand::PopBackdropFilter => {
@@ -1628,6 +2112,8 @@ impl FrameBuffer {
                     path_data,
                     stroke_color,
                     fill_color,
+                    fill_gradient,
+                    stroke_gradient,
                     stroke_width,
                     stroke_linecap,
                     stroke_linejoin,
@@ -1635,11 +2121,13 @@ impl FrameBuffer {
                     fill_rule,
                     view_box,
                 } => {
-                    target.draw_svg_path(
+                    target.draw_svg_path_with_gradients(
                         transform_rect_fn(*bounds),
                         path_data,
                         *stroke_color,
                         *fill_color,
+                        fill_gradient.as_ref(),
+                        stroke_gradient.as_ref(),
                         *stroke_width,
                         *stroke_linecap,
                         *stroke_linejoin,

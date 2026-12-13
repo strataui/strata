@@ -168,7 +168,10 @@ fn test_os_file_drag_hover_events_and_no_out_of_bounds_drop_fallback() {
 
     // 2. Entering the drop zone fires ondragenter + ondragover.
     let handled_enter = rt.step_event(&PlatformEvent::FileDragOver { x: 60.0, y: 60.0 });
-    assert!(handled_enter, "FileDragOver over drop zone should be handled");
+    assert!(
+        handled_enter,
+        "FileDragOver over drop zone should be handled"
+    );
     assert_eq!(
         events.borrow().as_slice(),
         &["enter".to_string(), "over:60,60".to_string()]
@@ -187,13 +190,16 @@ fn test_os_file_drag_hover_events_and_no_out_of_bounds_drop_fallback() {
 
     // 4. Moving back over the non-drop viewport fires ondragleave.
     let handled_leave = rt.step_event(&PlatformEvent::FileDragOver { x: 260.0, y: 80.0 });
-    assert!(handled_leave, "Leaving drop zone during drag must notify ondragleave");
+    assert!(
+        handled_leave,
+        "Leaving drop zone during drag must notify ondragleave"
+    );
     assert_eq!(events.borrow().last().map(String::as_str), Some("leave"));
 
     // 5. Dropping outside any drop listener (x=260, y=80) must NOT fall back to #drop-zone!
-    let oob_drop = rt.step_event(&PlatformEvent::FileDrop(vec![
-        std::path::PathBuf::from("/tmp/outside.glb"),
-    ]));
+    let oob_drop = rt.step_event(&PlatformEvent::FileDrop(vec![std::path::PathBuf::from(
+        "/tmp/outside.glb",
+    )]));
     assert!(
         !oob_drop,
         "FileDrop outside any drop listener must return false without falling back"
@@ -206,15 +212,21 @@ fn test_os_file_drag_hover_events_and_no_out_of_bounds_drop_fallback() {
     // 6. Re-entering and leaving the window via FileDragLeave fires ondragleave.
     rt.step_event(&PlatformEvent::FileDragOver { x: 50.0, y: 50.0 });
     let win_leave = rt.step_event(&PlatformEvent::FileDragLeave);
-    assert!(win_leave, "FileDragLeave while hovering drop zone must fire ondragleave");
+    assert!(
+        win_leave,
+        "FileDragLeave while hovering drop zone must fire ondragleave"
+    );
     assert_eq!(events.borrow().last().map(String::as_str), Some("leave"));
 
     // 7. Dropping inside #drop-zone delivers the dropped path payload cleanly.
     rt.step_event(&PlatformEvent::FileDragOver { x: 50.0, y: 50.0 });
-    let in_bounds_drop = rt.step_event(&PlatformEvent::FileDrop(vec![
-        std::path::PathBuf::from("/tmp/asset.png"),
-    ]));
-    assert!(in_bounds_drop, "In-bounds FileDrop must invoke drop listener");
+    let in_bounds_drop = rt.step_event(&PlatformEvent::FileDrop(vec![std::path::PathBuf::from(
+        "/tmp/asset.png",
+    )]));
+    assert!(
+        in_bounds_drop,
+        "In-bounds FileDrop must invoke drop listener"
+    );
     assert_eq!(dropped_paths.borrow().len(), 1);
     assert!(dropped_paths.borrow()[0].contains("/tmp/asset.png"));
 }

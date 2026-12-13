@@ -415,7 +415,10 @@ fn test_transition_width_to_zero_and_rem_reflows_flex_siblings_smoothly() {
     let _ = runtime.advance_animations(Duration::from_millis(460));
     let dock_end_w = runtime.layout_root.children[0].geometry.border_box.width;
     let main_end = runtime.layout_root.children[1].geometry.border_box;
-    assert!(dock_end_w < 0.5, "settled dock width must reach 0, got {dock_end_w}");
+    assert!(
+        dock_end_w < 0.5,
+        "settled dock width must reach 0, got {dock_end_w}"
+    );
     assert!(
         (main_end.width - 480.0).abs() < 1.0,
         "settled main pane must expand to full 480px, got {:?}",
@@ -460,7 +463,10 @@ fn test_collapsible_dock_transition_locks_inner_width_and_supports_auto_height()
 
     let mut runtime = AppRuntime::new(CollapsiblePanels(true, true), 480.0, 360.0, 1.0);
     runtime.freeze_clock_at_epoch();
-    let side_open_w = runtime.layout_root.children[0].children[0].geometry.border_box.width;
+    let side_open_w = runtime.layout_root.children[0].children[0]
+        .geometry
+        .border_box
+        .width;
     let inner_open_w = runtime.layout_root.children[0].children[0].children[0]
         .geometry
         .border_box

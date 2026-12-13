@@ -219,7 +219,11 @@ impl NotificationBuilder {
 
         #[cfg(windows)]
         {
-            let esc = |s: &str| s.replace('\'', "''").replace('<', "&lt;").replace('>', "&gt;");
+            let esc = |s: &str| {
+                s.replace('\'', "''")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
             let ps = format!(
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
                  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \

@@ -1,9 +1,9 @@
 //! Cross-platform camera capture (zero-C-dep Linux V4L2 `mmap` ioctls + deterministic
 //! `MockCameraSource` SMPTE color bar generator + reactive `use_camera` / `use_cameras` hooks).
 
-use crate::pixel_format::{PixelFormat, VideoFrame};
 #[cfg(target_os = "linux")]
 use crate::pixel_format::yuyv_to_rgba;
+use crate::pixel_format::{PixelFormat, VideoFrame};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -281,7 +281,9 @@ impl CameraStream {
                 .into_iter()
                 .next()
                 .map(|c| c.id)
-                .ok_or_else(|| CameraError::DeviceNotFound("No V4L2 capture device found".into()))?,
+                .ok_or_else(|| {
+                    CameraError::DeviceNotFound("No V4L2 capture device found".into())
+                })?,
         };
 
         let c_path = CString::new(device_id.as_str())
@@ -325,7 +327,9 @@ impl CameraStream {
         if unsafe { libc::ioctl(fd, v4l2::VIDIOC_REQBUFS as _, &mut req) } < 0 || req.count == 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::close(fd) };
-            return Err(CameraError::IoError(format!("VIDIOC_REQBUFS failed: {err}")));
+            return Err(CameraError::IoError(format!(
+                "VIDIOC_REQBUFS failed: {err}"
+            )));
         }
 
         let mut mapped: Vec<(*mut libc::c_void, usize)> = Vec::new();

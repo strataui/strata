@@ -38,6 +38,8 @@ fn build_rich_display_list() -> DisplayList {
         path_data: "M 10 10 L 90 10 L 50 90 Z".into(),
         stroke_color: Some(Color::rgba(34, 197, 94, 255)),
         fill_color: Some(Color::rgba(34, 197, 94, 90)),
+        fill_gradient: None,
+        stroke_gradient: None,
         stroke_width: 2.0,
         stroke_linecap: StrokeLineCap::Round,
         stroke_linejoin: StrokeLineJoin::Round,
@@ -76,7 +78,10 @@ fn test_vector_pdf_17_structure_exact_xref_offsets_and_operators() {
     assert!(text.ends_with("%%EOF\n"));
 
     // Verify vector operators for rounded rect cubic Beziers, text, SVG path, alpha ExtGState, & image XObject
-    assert!(text.contains(" c\n"), "Expected cubic Bezier corner operators");
+    assert!(
+        text.contains(" c\n"),
+        "Expected cubic Bezier corner operators"
+    );
     assert!(text.contains("(Strata Mission Telemetry \\(PDF 1.7\\)) Tj"));
     assert!(text.contains("/Im1 Do"));
     assert!(text.contains("/ExtGState"));
@@ -101,7 +106,12 @@ fn test_vector_pdf_17_structure_exact_xref_offsets_and_operators() {
     let xref_ascii = std::str::from_utf8(&pdf[xref_offset..startxref_pos]).unwrap();
     let xref_lines: Vec<&str> = xref_ascii.lines().collect();
     // Skip `xref`, `0 N`, and entry 0 (`0000000000 65535 f`)
-    for (idx, line) in xref_lines.iter().skip(3).take_while(|l| !l.starts_with("trailer")).enumerate() {
+    for (idx, line) in xref_lines
+        .iter()
+        .skip(3)
+        .take_while(|l| !l.starts_with("trailer"))
+        .enumerate()
+    {
         let obj_id = idx + 1;
         let off: usize = line[0..10].parse().expect("invalid xref offset");
         let expected_prefix = format!("{obj_id} 0 obj\n");

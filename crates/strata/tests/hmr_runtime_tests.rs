@@ -53,7 +53,8 @@ fn test_hmr_runtime_controller_ipc_ping_and_missing_patch_preserves_runtime_stat
     clear_hmr_signals();
 
     #[cfg(unix)]
-    let sock = std::path::PathBuf::from("/tmp").join(format!("s_hmr_rt_{}.sock", std::process::id()));
+    let sock =
+        std::path::PathBuf::from("/tmp").join(format!("s_hmr_rt_{}.sock", std::process::id()));
     #[cfg(not(unix))]
     let sock = std::env::temp_dir().join(format!("s_hmr_rt_{}.sock", std::process::id()));
 
@@ -117,5 +118,8 @@ fn test_hmr_runtime_controller_ipc_ping_and_missing_patch_preserves_runtime_stat
         runtime.input_states.get("search").map(|s| s.text.get()),
         Some("strata hmr".to_string())
     );
-    assert_eq!(format!("{}", RebuildReason::HmrPatch(2)), "HmrPatch(epoch=2)");
+    assert_eq!(
+        format!("{}", RebuildReason::HmrPatch(2)),
+        "HmrPatch(epoch=2)"
+    );
 }

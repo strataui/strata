@@ -243,10 +243,7 @@ impl SpatialIndex {
                     .all(|(old_e, new_e)| old_e.entity_id == new_e.entity_id)
             {
                 // Exact topology match: overwrite bounds & listeners in place, zero re-indexing!
-                for (dst, mut src) in self.entries[start..end_excl]
-                    .iter_mut()
-                    .zip(new_entries)
-                {
+                for (dst, mut src) in self.entries[start..end_excl].iter_mut().zip(new_entries) {
                     src.order = dst.order;
                     *dst = src;
                 }
@@ -879,9 +876,9 @@ impl SpatialIndex {
             {
                 for (ev, handler) in &entry.event_listeners {
                     if *ev == event_type {
-                        if best.is_none_or(|(cur, _)| {
-                            entry.layout_path.len() >= cur.layout_path.len()
-                        }) {
+                        if best
+                            .is_none_or(|(cur, _)| entry.layout_path.len() >= cur.layout_path.len())
+                        {
                             best = Some((entry, handler));
                         }
                         break;

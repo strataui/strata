@@ -55,11 +55,13 @@ pub mod wgpu_2d;
 // Re-exports
 pub use canvas2d::{
     canvas_verbs_bounds, flatten_canvas_verbs, measure_canvas_text_metrics, parse_canvas_font,
-    point_in_subpaths_even_odd, rasterize_canvas_commands, Canvas2DContext, CanvasCommand,
-    CanvasLineCap, CanvasLineJoin, CanvasPathVerb, CanvasTextAlign, CanvasTextBaseline,
-    CanvasTextMetrics, IntoRoundRectRadii, Transform2D,
+    point_in_subpaths_even_odd, rasterize_canvas_commands, Canvas2DContext, Canvas2DPaintCallback,
+    CanvasCommand, CanvasLineCap, CanvasLineJoin, CanvasPathVerb, CanvasTextAlign,
+    CanvasTextBaseline, CanvasTextMetrics, IntoRoundRectRadii, Transform2D,
 };
-pub use compositor::{Compositor, DamageTracker, DisplayList, DrawCommand};
+pub use compositor::{
+    Canvas2DPaintSlot, Compositor, DamageTracker, DisplayList, DrawCommand, PortalPaintSlot,
+};
 pub use custom_shader::{
     CustomShaderPipeline, FaceCullMode, GpuRenderCallback, GpuRenderContext, GpuSurfaceCallback,
     PrimitiveTopology, WgslShaderSource, WGSL_COMPUTE_TELEMETRY_SHADER, WGSL_PBR_3D_SHADER,
@@ -87,7 +89,7 @@ pub use gpu_pipeline::{
     QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
 };
 #[cfg(feature = "wgpu-backend")]
-pub use gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
+pub use gpu_wgpu::{OffscreenRenderTexture, TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
 pub use kinetic_scroll::{
     KineticScrollController, ScrollAxis, DEFAULT_FRICTION, REST_VELOCITY_THRESHOLD,
     RUBBER_BAND_MAX_LIMIT, SPRING_DAMPING, SPRING_STIFFNESS,
@@ -98,15 +100,19 @@ pub use orbit_controls::{OrbitControls, OrbitInteractionMode, OrbitUpAxis};
 pub use pdf::{export_display_list_to_pdf, PdfExportOptions, PdfPageSize};
 pub use rasterizer::{sd_rounded_rect, sdf_coverage, FrameBuffer, Rasterizer};
 pub use scene3d::{
-    Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, RetainedLineBatch, RetainedLineVertex,
-    Scene3D, Transform3D,
+    Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, OffscreenRasterizerHook,
+    OffscreenRenderOptions, OffscreenRgbaImage, RetainedLineBatch, RetainedLineVertex,
+    RetainedScene3D, Scene3D, Transform3D,
 };
 pub use shared_target::{render_hybrid_frame, SharedRenderTarget};
 pub use shm_compositor::{
     CompositorTelemetry, ShmFrameSlot, ShmRingBuffer, SlotState, ZeroCopyCompositor,
 };
 pub use strata_gpu_path as gpu_path;
-pub use strata_layout::{FillRule, StrokeLineCap, StrokeLineJoin, SvgItem};
+pub use strata_layout::{
+    FillRule, StrokeLineCap, StrokeLineJoin, SvgGradientStop, SvgGradientUnits, SvgItem,
+    SvgLinearGradient, SvgSpreadMethod,
+};
 pub use swapchain::{
     HardwareBackend, HardwareSwapchainPresenter, PresentError, PresentMode,
     SoftwareSurfacePresenter, SurfacePresenter, SwapchainCompositor, SwapchainFormat,
@@ -146,7 +152,9 @@ pub mod prelude {
     };
     pub use crate::gpu_pipeline::GpuSlugTextPipeline;
     #[cfg(feature = "wgpu-backend")]
-    pub use crate::gpu_wgpu::{TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
+    pub use crate::gpu_wgpu::{
+        OffscreenRenderTexture, TextureFormat as WgpuTextureFormat, Wgpu3DRenderer,
+    };
     pub use crate::kinetic_scroll::KineticScrollController;
     pub use crate::math3d::{Mat4, Ray3D, Vec3, Vec4};
     pub use crate::multi_window_compositor::MultiWindowCompositor;

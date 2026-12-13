@@ -124,7 +124,10 @@ fn verify_peer_credentials(stream: &UnixStream) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos", target_os = "ios"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios"))
+))]
 fn verify_peer_credentials(_stream: &UnixStream) -> Result<(), std::io::Error> {
     Ok(())
 }
@@ -1059,13 +1062,7 @@ where
                         let x = act.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                         let y = act.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                         let smooth = act.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
-                        batch_outcome.merge(exec_mcp_move(
-                            runtime,
-                            x,
-                            y,
-                            smooth,
-                            user_event_hook,
-                        ));
+                        batch_outcome.merge(exec_mcp_move(runtime, x, y, smooth, user_event_hook));
                         executed += 1;
                     }
                     "down" => {
@@ -1109,14 +1106,7 @@ where
                         let btn = parse_mouse_button(
                             act.get("button").and_then(|b| b.as_str()).unwrap_or("left"),
                         );
-                        batch_outcome.merge(exec_mcp_click(
-                            runtime,
-                            btn,
-                            x,
-                            y,
-                            2,
-                            user_event_hook,
-                        ));
+                        batch_outcome.merge(exec_mcp_click(runtime, btn, x, y, 2, user_event_hook));
                         executed += 1;
                     }
                     "type" => {
@@ -1156,10 +1146,7 @@ where
                 }
             }
 
-            (
-                Ok(json!({ "executed_actions": executed })),
-                batch_outcome,
-            )
+            (Ok(json!({ "executed_actions": executed })), batch_outcome)
         }
         unknown => (Err(format!("Unknown MCP method: {}", unknown)), clean),
     }

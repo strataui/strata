@@ -387,12 +387,7 @@ fn on_segment_bbox(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> bool {
         && p.1 <= a.1.max(b.1) + 1e-4
 }
 
-fn segments_intersect_2d(
-    a0: (f32, f32),
-    a1: (f32, f32),
-    b0: (f32, f32),
-    b1: (f32, f32),
-) -> bool {
+fn segments_intersect_2d(a0: (f32, f32), a1: (f32, f32), b0: (f32, f32), b1: (f32, f32)) -> bool {
     let o1 = orient2d(a0, a1, b0);
     let o2 = orient2d(a0, a1, b1);
     let o3 = orient2d(b0, b1, a0);
@@ -1010,21 +1005,22 @@ impl GpuBatch {
                             Option<usize>,
                         )> = Vec::new();
 
-                        let transform_subpaths = |subs: Vec<Vec<(f32, f32)>>| -> Vec<Vec<(f32, f32)>> {
-                            if let Some(mat) = active_matrix {
-                                if !mat.is_identity() {
-                                    return subs
-                                        .into_iter()
-                                        .map(|sub| {
-                                            sub.into_iter()
-                                                .map(|(x, y)| mat.transform_point(x, y))
-                                                .collect()
-                                        })
-                                        .collect();
+                        let transform_subpaths =
+                            |subs: Vec<Vec<(f32, f32)>>| -> Vec<Vec<(f32, f32)>> {
+                                if let Some(mat) = active_matrix {
+                                    if !mat.is_identity() {
+                                        return subs
+                                            .into_iter()
+                                            .map(|sub| {
+                                                sub.into_iter()
+                                                    .map(|(x, y)| mat.transform_point(x, y))
+                                                    .collect()
+                                            })
+                                            .collect();
+                                    }
                                 }
-                            }
-                            subs
-                        };
+                                subs
+                            };
 
                         for ccmd in commands {
                             match ccmd {
@@ -1069,11 +1065,10 @@ impl GpuBatch {
                                     dash_offset = if offset.is_finite() { *offset } else { 0.0 };
                                 }
                                 crate::canvas2d::CanvasCommand::ClipPath { verbs } => {
-                                    let subpaths = transform_subpaths(
-                                        crate::canvas2d::flatten_canvas_verbs(
+                                    let subpaths =
+                                        transform_subpaths(crate::canvas2d::flatten_canvas_verbs(
                                             verbs, bounds.x, bounds.y,
-                                        ),
-                                    );
+                                        ));
                                     if !subpaths.is_empty() {
                                         let mut min_x = f32::INFINITY;
                                         let mut min_y = f32::INFINITY;
@@ -1098,8 +1093,7 @@ impl GpuBatch {
                                                 max_x - min_x,
                                                 max_y - min_y,
                                             );
-                                            active_clip =
-                                                active_clip.and_then(|c| c.intersect(tb));
+                                            active_clip = active_clip.and_then(|c| c.intersect(tb));
                                         }
                                         if !subpaths_are_axis_aligned_rect(&subpaths) {
                                             clip_polys.push(subpaths);
@@ -1111,10 +1105,7 @@ impl GpuBatch {
                                         }
                                     }
                                 }
-                                crate::canvas2d::CanvasCommand::FillRect {
-                                    bounds: rb,
-                                    color,
-                                } => {
+                                crate::canvas2d::CanvasCommand::FillRect { bounds: rb, color } => {
                                     if let Some(canvas_clip) = active_clip {
                                         let r = transform_rect_fn(Rect::new(
                                             bounds.x + rb.x,
@@ -1218,7 +1209,9 @@ impl GpuBatch {
                                                     mask,
                                                 );
                                             }
-                                        } else if *line_width > 0.0 && r.width > 0.0 && r.height > 0.0
+                                        } else if *line_width > 0.0
+                                            && r.width > 0.0
+                                            && r.height > 0.0
                                         {
                                             for seg_rect in compute_dashed_stroke_rect_segments(
                                                 r,
@@ -1459,9 +1452,8 @@ impl GpuSlugTextPipeline {
         let total_w = raw_w * x_squeeze;
         let cursor_x = bounds.x
             + match text_align {
-                crate::canvas2d::CanvasTextAlign::Left | crate::canvas2d::CanvasTextAlign::Start => {
-                    x
-                }
+                crate::canvas2d::CanvasTextAlign::Left
+                | crate::canvas2d::CanvasTextAlign::Start => x,
                 crate::canvas2d::CanvasTextAlign::Center => x - total_w * 0.5,
                 crate::canvas2d::CanvasTextAlign::Right | crate::canvas2d::CanvasTextAlign::End => {
                     x - total_w
@@ -1740,9 +1732,8 @@ fn subpaths_from_path_verbs(
     let mut cur = strata_gpu_path::Point2D::new(ox, oy);
     let mut start = cur;
 
-    let map_pt = |p: strata_gpu_path::Point2D| {
-        strata_gpu_path::Point2D::new(ox + p.x * sx, oy + p.y * sy)
-    };
+    let map_pt =
+        |p: strata_gpu_path::Point2D| strata_gpu_path::Point2D::new(ox + p.x * sx, oy + p.y * sy);
 
     for &v in verbs {
         match v {
@@ -1899,8 +1890,8 @@ fn canvas_path_verbs_to_quad_subpaths(
                     ));
                     cur = arc_start;
                 }
-                let steps = ((sweep.abs() / std::f32::consts::FRAC_PI_4).ceil() as usize)
-                    .clamp(4, 16);
+                let steps =
+                    ((sweep.abs() / std::f32::consts::FRAC_PI_4).ceil() as usize).clamp(4, 16);
                 for i in 0..steps {
                     let t0 = start_angle + sweep * (i as f32 / steps as f32);
                     let t1 = start_angle + sweep * ((i + 1) as f32 / steps as f32);
@@ -2196,7 +2187,8 @@ impl GpuPathBatch {
                 let m = strata_gpu_path::Point2D::new(j.x + sum_x * m_scale, j.y + sum_y * m_scale);
                 let q_a = strata_gpu_path::QuadraticBezier::new(j, a, m);
                 let q_b = strata_gpu_path::QuadraticBezier::new(j, m, b);
-                let flags = strata_gpu_path::FLAG_FILL | strata_gpu_path::FLAG_TRIANGLE | extra_flags;
+                let flags =
+                    strata_gpu_path::FLAG_FILL | strata_gpu_path::FLAG_TRIANGLE | extra_flags;
                 self.emit_clipped_segment(
                     strata_gpu_path::GpuPathSegment::from_quadratic(&q_a, sw, flags, c, 0.0),
                     quad_world_bounds(&q_a, 2.0),
@@ -2256,7 +2248,11 @@ impl GpuPathBatch {
         let c = [cr, cg, cb, ca];
         let pad = sw * 1.5 + 2.0;
 
-        let dash_period: f32 = dash.iter().copied().filter(|&d| d >= 0.0 && d.is_finite()).sum();
+        let dash_period: f32 = dash
+            .iter()
+            .copied()
+            .filter(|&d| d >= 0.0 && d.is_finite())
+            .sum();
         if dash.iter().any(|&d| d > 0.0) && dash_period > 1e-4 {
             for dash_sub in strata_gpu_path::dash_quadratics_with_offset(quads, dash, dash_offset) {
                 let n = dash_sub.len();
@@ -2264,13 +2260,9 @@ impl GpuPathBatch {
                     continue;
                 }
                 for (i, q) in dash_sub.iter().enumerate() {
-                    let flags = strata_gpu_path::stroke_style_flags(
-                        cap,
-                        join,
-                        false,
-                        i == 0,
-                        i + 1 == n,
-                    ) | extra_flags;
+                    let flags =
+                        strata_gpu_path::stroke_style_flags(cap, join, false, i == 0, i + 1 == n)
+                            | extra_flags;
                     let seg = strata_gpu_path::GpuPathSegment::from_quadratic(q, sw, flags, c, 0.0);
                     self.emit_clipped_segment(
                         seg,
@@ -2301,26 +2293,18 @@ impl GpuPathBatch {
         // Split into connected runs cleanly in case `quads` holds multiple disconnected subpaths.
         let mut run_start = 0usize;
         for idx in 1..=quads.len() {
-            let disconnected = idx == quads.len()
-                || quads[idx - 1]
-                    .p2
-                    .distance_squared(quads[idx].p0)
-                    > 1e-3;
+            let disconnected =
+                idx == quads.len() || quads[idx - 1].p2.distance_squared(quads[idx].p0) > 1e-3;
             if disconnected {
                 let run = &quads[run_start..idx];
                 let n = run.len();
-                let is_loop = closed
-                    && n >= 2
-                    && run.last().unwrap().p2.distance_squared(run[0].p0) <= 1e-3;
+                let is_loop =
+                    closed && n >= 2 && run.last().unwrap().p2.distance_squared(run[0].p0) <= 1e-3;
                 for (i, q) in run.iter().enumerate() {
                     let start_open = !is_loop && i == 0;
                     let end_open = !is_loop && i + 1 == n;
                     let flags = strata_gpu_path::stroke_style_flags(
-                        cap,
-                        join,
-                        is_loop,
-                        start_open,
-                        end_open,
+                        cap, join, is_loop, start_open, end_open,
                     ) | extra_flags;
                     let seg = strata_gpu_path::GpuPathSegment::from_quadratic(q, sw, flags, c, 0.0);
                     self.emit_clipped_segment(
@@ -2388,7 +2372,13 @@ impl GpuPathBatch {
                 c,
                 0.0,
             );
-            self.emit_clipped_segment(seg, quad_world_bounds(q, 2.0), clip, clip_polys, clip_mask_id);
+            self.emit_clipped_segment(
+                seg,
+                quad_world_bounds(q, 2.0),
+                clip,
+                clip_polys,
+                clip_mask_id,
+            );
         }
     }
 
@@ -2500,6 +2490,8 @@ impl GpuPathBatch {
                     path_data,
                     stroke_color,
                     fill_color,
+                    fill_gradient,
+                    stroke_gradient,
                     stroke_width,
                     stroke_linecap,
                     stroke_linejoin,
@@ -2540,7 +2532,9 @@ impl GpuPathBatch {
                     let cap = layout_cap_to_gpu(*stroke_linecap);
                     let join = layout_join_to_gpu(*stroke_linejoin);
 
-                    if let Some(fc) = fill_color {
+                    let effective_fill = (*fill_color)
+                        .or_else(|| fill_gradient.as_ref().and_then(|g| g.fallback_color()));
+                    if let Some(fc) = effective_fill {
                         for (sub, closed) in &subpaths {
                             let closed_flag = if *closed {
                                 strata_gpu_path::FLAG_CLOSED
@@ -2550,7 +2544,7 @@ impl GpuPathBatch {
                             batch.emit_fill_quads(
                                 sub,
                                 sw,
-                                *fc,
+                                fc,
                                 even_odd | closed_flag,
                                 Some(current_clip),
                                 &[],
@@ -2559,7 +2553,9 @@ impl GpuPathBatch {
                         }
                     }
 
-                    if let Some(sc) = stroke_color {
+                    let effective_stroke = (*stroke_color)
+                        .or_else(|| stroke_gradient.as_ref().and_then(|g| g.fallback_color()));
+                    if let Some(sc) = effective_stroke {
                         let scaled_dashes: Vec<f32> =
                             stroke_dasharray.iter().map(|&d| d * avg_scale).collect();
                         for (sub, closed) in &subpaths {
@@ -2567,7 +2563,7 @@ impl GpuPathBatch {
                                 sub,
                                 *closed,
                                 sw,
-                                *sc,
+                                sc,
                                 cap,
                                 join,
                                 4.0,
@@ -2680,16 +2676,10 @@ impl GpuPathBatch {
                                     }
                                 }
                             }
-                            crate::canvas2d::CanvasCommand::FillRect {
-                                bounds: rb,
-                                color,
-                            } => {
+                            crate::canvas2d::CanvasCommand::FillRect { bounds: rb, color } => {
                                 let world_rect =
                                     Rect::new(ox + rb.x, oy + rb.y, rb.width, rb.height);
-                                if active_clip
-                                    .and_then(|c| c.intersect(world_rect))
-                                    .is_some()
-                                {
+                                if active_clip.and_then(|c| c.intersect(world_rect)).is_some() {
                                     let quads = rect_quads(*rb);
                                     batch.emit_fill_quads(
                                         &quads,
@@ -3518,6 +3508,12 @@ pub enum HardwareRenderItem {
         bounds: Rect,
         callback: crate::custom_shader::GpuSurfaceCallback,
     },
+    BackdropFilter {
+        bounds: Rect,
+        radius: BorderRadius,
+        filter: strata_style::effects::BackdropFilter,
+        clip_rect: Rect,
+    },
 }
 
 /// Complete compiled hardware 2D/3D frame ready for live `wgpu` swapchain or offscreen execution.
@@ -3532,6 +3528,13 @@ pub struct Hardware2DFrame {
 }
 
 impl Hardware2DFrame {
+    /// Returns `true` if this frame contains at least one `HardwareRenderItem::BackdropFilter`.
+    pub fn has_backdrop_filters(&self) -> bool {
+        self.items
+            .iter()
+            .any(|it| matches!(it, HardwareRenderItem::BackdropFilter { .. }))
+    }
+
     /// Counts hardware draw calls including stencil clip mask passes and batched content spans.
     pub fn count_draw_calls(&self) -> usize {
         let mut calls = 0usize;
@@ -3542,18 +3545,17 @@ impl Hardware2DFrame {
                     if let Some(mask_id) = op.clip_mask {
                         if active_mask != Some(mask_id) {
                             if let Some(mask) = self.clip_masks.get(mask_id) {
-                                calls += mask
-                                    .stencil_layers
-                                    .iter()
-                                    .filter(|l| !l.is_empty())
-                                    .count();
+                                calls +=
+                                    mask.stencil_layers.iter().filter(|l| !l.is_empty()).count();
                             }
                             active_mask = Some(mask_id);
                         }
                     }
                     calls += 1;
                 }
-                HardwareRenderItem::Viewport3D { .. } | HardwareRenderItem::GpuSurface { .. } => {
+                HardwareRenderItem::Viewport3D { .. }
+                | HardwareRenderItem::GpuSurface { .. }
+                | HardwareRenderItem::BackdropFilter { .. } => {
                     calls += 1;
                     active_mask = None;
                 }
@@ -3632,13 +3634,15 @@ impl<'a> HardwareFrameBuilder<'a> {
                 return;
             }
         }
-        self.frame.items.push(HardwareRenderItem::Batch(HardwareDrawOp {
-            kind,
-            start,
-            end,
-            clip_mask,
-            scissor_rect,
-        }));
+        self.frame
+            .items
+            .push(HardwareRenderItem::Batch(HardwareDrawOp {
+                kind,
+                start,
+                end,
+                clip_mask,
+                scissor_rect,
+            }));
     }
 
     #[inline]
@@ -3701,9 +3705,10 @@ impl<'a> HardwareFrameBuilder<'a> {
         };
         let col = apply_color_opacity(fill_color, self.cur_alpha);
         let start = self.frame.quads.len();
-        self.frame
-            .quads
-            .push_with_clip(GpuQuadInstance::from_rect(clipped_bbox, col, active_clip), Some(mask_id));
+        self.frame.quads.push_with_clip(
+            GpuQuadInstance::from_rect(clipped_bbox, col, active_clip),
+            Some(mask_id),
+        );
         let end = self.frame.quads.len();
         self.record_op(HardwareDrawOpKind::Quads, start, end, Some(mask_id), None);
     }
@@ -3809,7 +3814,8 @@ impl<'a> HardwareFrameBuilder<'a> {
                         || radius.bottom_right > 0.5
                         || radius.bottom_left > 0.5;
                     if has_radius && tb.width > 0.0 && tb.height > 0.0 {
-                        self.poly_clip_stack.push(vec![rounded_rect_subpath(tb, *radius)]);
+                        self.poly_clip_stack
+                            .push(vec![rounded_rect_subpath(tb, *radius)]);
                         self.poly_mask_id = resolve_or_push_clip_mask(
                             &mut self.frame.clip_masks,
                             combined.intersect(self.default_clip),
@@ -3872,6 +3878,29 @@ impl<'a> HardwareFrameBuilder<'a> {
                             callback: callback.clone(),
                         });
                     }
+                    continue;
+                }
+                DrawCommand::PushBackdropFilter {
+                    bounds,
+                    radius,
+                    filter,
+                } => {
+                    if !filter.is_empty() && bounds.width > 0.0 && bounds.height > 0.0 {
+                        if let Some(current_clip) = self.current_clip() {
+                            let tr = self.transform_rect(*bounds);
+                            if tr.intersect(current_clip).is_some() {
+                                self.frame.items.push(HardwareRenderItem::BackdropFilter {
+                                    bounds: tr,
+                                    radius: *radius,
+                                    filter: filter.clone(),
+                                    clip_rect: current_clip,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                DrawCommand::PopBackdropFilter => {
                     continue;
                 }
                 _ => {}
@@ -4023,12 +4052,12 @@ impl<'a> HardwareFrameBuilder<'a> {
                         let cap = stroke.map(|s| s.cap).unwrap_or_default();
                         let join = stroke.map(|s| s.join).unwrap_or_default();
                         let miter = stroke.map(|s| s.miter_limit).unwrap_or(4.0);
-                        let even_odd =
-                            if path.fill_rule == Some(strata_gpu_path::FillRule::EvenOdd) {
-                                strata_gpu_path::FLAG_EVEN_ODD
-                            } else {
-                                0
-                            };
+                        let even_odd = if path.fill_rule == Some(strata_gpu_path::FillRule::EvenOdd)
+                        {
+                            strata_gpu_path::FLAG_EVEN_ODD
+                        } else {
+                            0
+                        };
                         for (sub, closed) in &subpaths {
                             self.emit_paths_with_op(
                                 sub,
@@ -4053,6 +4082,8 @@ impl<'a> HardwareFrameBuilder<'a> {
                     path_data,
                     stroke_color,
                     fill_color,
+                    fill_gradient,
+                    stroke_gradient,
                     stroke_width,
                     stroke_linecap,
                     stroke_linejoin,
@@ -4072,19 +4103,17 @@ impl<'a> HardwareFrameBuilder<'a> {
                     };
                     let avg_scale = ((sx + sy) * 0.5).max(0.001);
                     let parsed = strata_gpu_path::PathBuilder::from_svg(path_data);
-                    let subpaths = subpaths_from_path_verbs(
-                        &parsed.verbs,
-                        bounds.x,
-                        bounds.y,
-                        sx,
-                        sy,
-                        0.25,
-                    );
-                    if let Some(fc) = fill_color {
+                    let subpaths =
+                        subpaths_from_path_verbs(&parsed.verbs, bounds.x, bounds.y, sx, sy, 0.25);
+                    let effective_fill = (*fill_color)
+                        .or_else(|| fill_gradient.as_ref().and_then(|g| g.fallback_color()));
+                    if let Some(fc) = effective_fill {
                         let polys = flatten_quad_subpaths(&subpaths, 6);
-                        self.emit_stencil_fill(polys, *fc, current_clip, &root_polys);
+                        self.emit_stencil_fill(polys, fc, current_clip, &root_polys);
                     }
-                    if let Some(sc) = stroke_color {
+                    let effective_stroke = (*stroke_color)
+                        .or_else(|| stroke_gradient.as_ref().and_then(|g| g.fallback_color()));
+                    if let Some(sc) = effective_stroke {
                         let sw = *stroke_width * avg_scale;
                         let cap = layout_cap_to_gpu(*stroke_linecap);
                         let join = layout_join_to_gpu(*stroke_linejoin);
@@ -4100,7 +4129,7 @@ impl<'a> HardwareFrameBuilder<'a> {
                                 sub,
                                 *closed,
                                 sw,
-                                *sc,
+                                sc,
                                 cap,
                                 join,
                                 4.0,
@@ -4138,11 +4167,8 @@ impl<'a> HardwareFrameBuilder<'a> {
         let mut line_cap = strata_gpu_path::LineCap::Butt;
         let mut line_join = strata_gpu_path::LineJoin::Miter;
         let mut clip_polys = self.poly_clip_stack.clone();
-        let mut clip_mask_id = resolve_or_push_clip_mask(
-            &mut self.frame.clip_masks,
-            active_clip,
-            &clip_polys,
-        );
+        let mut clip_mask_id =
+            resolve_or_push_clip_mask(&mut self.frame.clip_masks, active_clip, &clip_polys);
         #[allow(clippy::type_complexity)]
         let mut state_stack: Vec<(
             Option<Rect>,
@@ -4206,9 +4232,8 @@ impl<'a> HardwareFrameBuilder<'a> {
                     line_join = layout_join_to_gpu(*join);
                 }
                 crate::canvas2d::CanvasCommand::ClipPath { verbs } => {
-                    let subpaths = self.transform_subpaths(
-                        crate::canvas2d::flatten_canvas_verbs(verbs, ox, oy),
-                    );
+                    let subpaths = self
+                        .transform_subpaths(crate::canvas2d::flatten_canvas_verbs(verbs, ox, oy));
                     if !subpaths.is_empty() {
                         if let Some(tb) = poly_layers_bbox(&subpaths) {
                             active_clip = active_clip.and_then(|c| c.intersect(tb));
@@ -4227,12 +4252,8 @@ impl<'a> HardwareFrameBuilder<'a> {
                     let Some(canvas_clip) = active_clip else {
                         continue;
                     };
-                    let tr = self.transform_rect(Rect::new(
-                        ox + rb.x,
-                        oy + rb.y,
-                        rb.width,
-                        rb.height,
-                    ));
+                    let tr =
+                        self.transform_rect(Rect::new(ox + rb.x, oy + rb.y, rb.width, rb.height));
                     if tr.intersect(canvas_clip).is_none() {
                         continue;
                     }
@@ -4585,6 +4606,8 @@ mod tests {
             path_data: "M 0 0 L 50 50 Z".to_string(),
             stroke_color: Some(Color::rgb(255, 255, 255)),
             fill_color: None,
+            fill_gradient: None,
+            stroke_gradient: None,
             stroke_width: 1.5,
             stroke_linecap: strata_layout::StrokeLineCap::Round,
             stroke_linejoin: strata_layout::StrokeLineJoin::Round,
@@ -4642,7 +4665,8 @@ mod tests {
 
     #[test]
     fn test_gpu_path_pipeline_set_line_cap_and_set_line_join() {
-        let build_corner = |cap: crate::canvas2d::CanvasLineCap, join: crate::canvas2d::CanvasLineJoin| {
+        let build_corner = |cap: crate::canvas2d::CanvasLineCap,
+                            join: crate::canvas2d::CanvasLineJoin| {
             let mut ctx = crate::canvas2d::Canvas2DContext::new(200.0, 200.0);
             ctx.set_stroke_style(Color::rgb(0, 255, 128));
             ctx.set_line_width(10.0);
@@ -4671,22 +4695,49 @@ mod tests {
             pipe.batch.segments
         };
 
-        let segs_butt_miter =
-            build_corner(crate::canvas2d::CanvasLineCap::Butt, crate::canvas2d::CanvasLineJoin::Miter);
-        let segs_round_bevel =
-            build_corner(crate::canvas2d::CanvasLineCap::Round, crate::canvas2d::CanvasLineJoin::Bevel);
-        let segs_square_round =
-            build_corner(crate::canvas2d::CanvasLineCap::Square, crate::canvas2d::CanvasLineJoin::Round);
+        let segs_butt_miter = build_corner(
+            crate::canvas2d::CanvasLineCap::Butt,
+            crate::canvas2d::CanvasLineJoin::Miter,
+        );
+        let segs_round_bevel = build_corner(
+            crate::canvas2d::CanvasLineCap::Round,
+            crate::canvas2d::CanvasLineJoin::Bevel,
+        );
+        let segs_square_round = build_corner(
+            crate::canvas2d::CanvasLineCap::Square,
+            crate::canvas2d::CanvasLineJoin::Round,
+        );
 
         // Butt vs Round vs Square open cap flags on first segment of the polyline
-        assert_eq!(segs_butt_miter[0].flags & strata_gpu_path::FLAG_CAP_ROUND, 0);
-        assert_eq!(segs_butt_miter[0].flags & strata_gpu_path::FLAG_CAP_SQUARE, 0);
-        assert_ne!(segs_butt_miter[0].flags & strata_gpu_path::FLAG_START_OPEN, 0);
+        assert_eq!(
+            segs_butt_miter[0].flags & strata_gpu_path::FLAG_CAP_ROUND,
+            0
+        );
+        assert_eq!(
+            segs_butt_miter[0].flags & strata_gpu_path::FLAG_CAP_SQUARE,
+            0
+        );
+        assert_ne!(
+            segs_butt_miter[0].flags & strata_gpu_path::FLAG_START_OPEN,
+            0
+        );
 
-        assert_ne!(segs_round_bevel[0].flags & strata_gpu_path::FLAG_CAP_ROUND, 0);
-        assert_ne!(segs_round_bevel[0].flags & strata_gpu_path::FLAG_JOIN_BEVEL, 0);
-        assert_ne!(segs_square_round[0].flags & strata_gpu_path::FLAG_CAP_SQUARE, 0);
-        assert_ne!(segs_square_round[0].flags & strata_gpu_path::FLAG_JOIN_ROUND, 0);
+        assert_ne!(
+            segs_round_bevel[0].flags & strata_gpu_path::FLAG_CAP_ROUND,
+            0
+        );
+        assert_ne!(
+            segs_round_bevel[0].flags & strata_gpu_path::FLAG_JOIN_BEVEL,
+            0
+        );
+        assert_ne!(
+            segs_square_round[0].flags & strata_gpu_path::FLAG_CAP_SQUARE,
+            0
+        );
+        assert_ne!(
+            segs_square_round[0].flags & strata_gpu_path::FLAG_JOIN_ROUND,
+            0
+        );
 
         // Miter emits 2 FLAG_TRIANGLE corner wedges reaching apex (55, 25); Bevel emits 1 triangle; Round emits 1 disk
         let miter_tris: Vec<_> = segs_butt_miter
@@ -4694,7 +4745,9 @@ mod tests {
             .filter(|s| (s.flags & strata_gpu_path::FLAG_TRIANGLE) != 0)
             .collect();
         assert_eq!(miter_tris.len(), 2);
-        assert!(miter_tris.iter().any(|s| s.p2 == [55.0, 25.0] || s.p1 == [55.0, 25.0]));
+        assert!(miter_tris
+            .iter()
+            .any(|s| s.p2 == [55.0, 25.0] || s.p1 == [55.0, 25.0]));
 
         let bevel_tris: Vec<_> = segs_round_bevel
             .iter()
@@ -4712,8 +4765,14 @@ mod tests {
 
         // Restored final line segment must revert to Butt (no Round/Square cap flags)
         let last_line_round_ctx = segs_round_bevel.last().unwrap();
-        assert_eq!(last_line_round_ctx.flags & strata_gpu_path::FLAG_CAP_ROUND, 0);
-        assert_eq!(last_line_round_ctx.flags & strata_gpu_path::FLAG_CAP_SQUARE, 0);
+        assert_eq!(
+            last_line_round_ctx.flags & strata_gpu_path::FLAG_CAP_ROUND,
+            0
+        );
+        assert_eq!(
+            last_line_round_ctx.flags & strata_gpu_path::FLAG_CAP_SQUARE,
+            0
+        );
     }
 
     #[test]
@@ -5009,7 +5068,12 @@ mod tests {
 
         let px = |x: usize, y: usize| -> [u8; 4] {
             let idx = (y * 240 + x) * 4;
-            [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
+            [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]
         };
 
         // Diagonal triangle clip: (20,20) inside (blue), (75,75) inside AABB but outside diagonal (black!)
@@ -5076,6 +5140,111 @@ mod tests {
                 }
             }
         }
-        assert!(lit_glyph, "Slug font shader should rasterize visible glyph pixels");
+        assert!(
+            lit_glyph,
+            "Slug font shader should rasterize visible glyph pixels"
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_backdrop_filter_blur_vibrancy_and_rounded_clip() {
+        use strata_style::effects::{BackdropFilter, FilterOp};
+        use strata_style::types::BorderRadius;
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut collector = UnifiedGpuCollector::new(200.0, 160.0);
+
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 0.0, 100.0, 160.0),
+            color: Color::rgb(40, 120, 100),
+        });
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(100.0, 0.0, 100.0, 160.0),
+            color: Color::WHITE,
+        });
+        dl.push(DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(40.0, 30.0, 120.0, 100.0),
+            radius: BorderRadius::all(28.0),
+            filter: BackdropFilter::new(vec![
+                FilterOp::Blur(12.0),
+                FilterOp::Saturate(1.8),
+                FilterOp::Brightness(1.1),
+                FilterOp::Contrast(1.05),
+            ]),
+        });
+        dl.push(DrawCommand::PopBackdropFilter);
+
+        let (_, rgba) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                200,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("GPU offscreen backdrop render must succeed");
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 200 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // 1. Outside card (y = 10): razor-sharp teal/white split
+        assert_eq!(px(98, 10), [40, 120, 100, 255]);
+        assert_eq!(px(102, 10), [255, 255, 255, 255]);
+
+        // 2. Rectangular corner outside 28px rounded arc at (42, 32): untouched teal (zero bleed)
+        assert_eq!(
+            px(42, 32),
+            [40, 120, 100, 255],
+            "GPU rounded corner exterior must not be blurred"
+        );
+
+        // 3. Inside card near split (x = 97 and x = 103, y = 80): blurred transition
+        let l_in = px(97, 80);
+        let r_in = px(103, 80);
+        assert!(
+            l_in[0] > 60 && l_in[0] < 220,
+            "GPU left of split inside blurred card should blend across edge, got {:?}",
+            l_in
+        );
+        assert!(
+            r_in[0] > 90 && r_in[0] < 240,
+            "GPU right of split inside blurred card should blend across edge, got {:?}",
+            r_in
+        );
+
+        // 4. Inside teal half (x = 65, y = 80): vibrancy boosts green chroma
+        let vib = px(65, 80);
+        assert!(
+            vib[1] > 135 && vib[1] > vib[0] + 70,
+            "GPU vibrancy saturate(1.8)+brightness(1.1) must boost teal chroma, got {:?}",
+            vib
+        );
     }
 }

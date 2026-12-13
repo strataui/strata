@@ -52,10 +52,9 @@ fn compute_first_baseline(node: &LayoutNode) -> f32 {
                 + cur.style.border_width.top
                 + cur.style.font_size * 0.8;
         }
-        let next = cur
-            .children
-            .iter()
-            .find(|c| c.style.position != Position::Absolute && c.style.position != Position::Fixed);
+        let next = cur.children.iter().find(|c| {
+            c.style.position != Position::Absolute && c.style.position != Position::Fixed
+        });
         if let Some(child) = next {
             acc_y += (child.geometry.border_box.y - cur.geometry.border_box.y).max(0.0);
             cur = child;
@@ -188,7 +187,7 @@ pub fn solve_flexbox_with_definite_cross_guarded(
         crate::tree::record_layout_overflow(guard.current_depth(), guard.max_depth());
         return;
     }
-    let padding = container.style.padding;
+    let padding = container.style.effective_padding_with_scrollbar_gutter();
     let border = container.style.border_width;
     let margin = container.style.margin;
 
@@ -790,7 +789,8 @@ pub fn solve_flexbox_with_definite_cross_guarded(
         let item_min_max = |ch: &LayoutNode, hyp_main: f32, is_scroll_main: bool| -> (f32, f32) {
             let min_main = if is_row {
                 if is_scroll_main {
-                    let explicit_min = resolve_dimension(ch.style.min_width, inner_width).unwrap_or(0.0);
+                    let explicit_min =
+                        resolve_dimension(ch.style.min_width, inner_width).unwrap_or(0.0);
                     hyp_main.max(explicit_min)
                 } else if ch.style.min_width == Dimension::Auto {
                     let ch_has_content =
@@ -802,17 +802,18 @@ pub fn solve_flexbox_with_definite_cross_guarded(
                         0.0
                     };
                     // W3C CSS Flexbox §4.5: automatic minimum size = min(specified_size, content_size)
-                    let specified_size = resolve_dimension_with_node(ch.style.width, inner_width, ch)
-                        .map(|w| match ch.style.box_sizing {
-                            strata_style::types::BoxSizing::BorderBox => w,
-                            strata_style::types::BoxSizing::ContentBox => {
-                                w + ch.style.padding.left
-                                    + ch.style.padding.right
-                                    + ch.style.border_width.left
-                                    + ch.style.border_width.right
-                            }
-                        })
-                        .unwrap_or(f32::INFINITY);
+                    let specified_size =
+                        resolve_dimension_with_node(ch.style.width, inner_width, ch)
+                            .map(|w| match ch.style.box_sizing {
+                                strata_style::types::BoxSizing::BorderBox => w,
+                                strata_style::types::BoxSizing::ContentBox => {
+                                    w + ch.style.padding.left
+                                        + ch.style.padding.right
+                                        + ch.style.border_width.left
+                                        + ch.style.border_width.right
+                                }
+                            })
+                            .unwrap_or(f32::INFINITY);
                     let mut auto_min = content_size.min(specified_size);
                     if let Some(max_w) =
                         resolve_max_dimension_with_node(ch.style.max_width, inner_width, ch)
@@ -829,9 +830,7 @@ pub fn solve_flexbox_with_definite_cross_guarded(
                 hyp_main.max(explicit_min)
             } else if ch.style.min_height == Dimension::Auto {
                 if ch.style.overflow_y == Overflow::Visible
-                    && (!ch.children.is_empty()
-                        || ch.text.is_some()
-                        || !ch.inline_items.is_empty())
+                    && (!ch.children.is_empty() || ch.text.is_some() || !ch.inline_items.is_empty())
                 {
                     hyp_main
                 } else {
@@ -851,82 +850,80 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             (min_main, max_main.max(min_main))
         };
 
-        let distribute_grow =
-            |items: &mut [FlexItemMeta], target_main: f32, bounds: &[(f32, f32)]| {
-                let n = items.len();
-                let mut frozen: Vec<bool> = items.iter().map(|it| it.flex_grow <= 0.0).collect();
-                for _ in 0..=n {
-                    let used_frozen: f32 = items
+        let distribute_grow = |items: &mut [FlexItemMeta],
+                               target_main: f32,
+                               bounds: &[(f32, f32)]| {
+            let n = items.len();
+            let mut frozen: Vec<bool> = items.iter().map(|it| it.flex_grow <= 0.0).collect();
+            for _ in 0..=n {
+                let used_frozen: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| f)
+                    .map(|(it, _)| it.resolved_main + it.margin_main_start + it.margin_main_end)
+                    .sum();
+                let used_unfrozen: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| !f)
+                    .map(|(it, _)| it.hypothetical_main + it.margin_main_start + it.margin_main_end)
+                    .sum();
+                let rem_free = target_main - total_gaps - used_frozen - used_unfrozen;
+                if rem_free <= 0.001 {
+                    break;
+                }
+                let total_grow: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| !f)
+                    .map(|(it, _)| it.flex_grow)
+                    .sum();
+                if total_grow <= 0.0 {
+                    break;
+                }
+                if strata_primitives::target::is_tui_target() {
+                    let grow_shares: Vec<f32> = items
                         .iter()
                         .zip(&frozen)
-                        .filter(|(_, &f)| f)
-                        .map(|(it, _)| it.resolved_main + it.margin_main_start + it.margin_main_end)
-                        .sum();
-                    let used_unfrozen: f32 = items
-                        .iter()
-                        .zip(&frozen)
-                        .filter(|(_, &f)| !f)
-                        .map(|(it, _)| {
-                            it.hypothetical_main + it.margin_main_start + it.margin_main_end
-                        })
-                        .sum();
-                    let rem_free = target_main - total_gaps - used_frozen - used_unfrozen;
-                    if rem_free <= 0.001 {
-                        break;
-                    }
-                    let total_grow: f32 = items
-                        .iter()
-                        .zip(&frozen)
-                        .filter(|(_, &f)| !f)
-                        .map(|(it, _)| it.flex_grow)
-                        .sum();
-                    if total_grow <= 0.0 {
-                        break;
-                    }
-                    if strata_primitives::target::is_tui_target() {
-                        let grow_shares: Vec<f32> = items
-                            .iter()
-                            .zip(&frozen)
-                            .map(|(it, &f)| if f { 0.0 } else { it.flex_grow })
-                            .collect();
-                        let free_cells = rem_free.round().max(0.0) as u16;
-                        let quants =
-                            strata_primitives::quantization::largest_remainder_quantization(
-                                &grow_shares,
-                                free_cells,
-                            );
-                        for (it, &q) in items.iter_mut().zip(&quants) {
-                            if it.flex_grow > 0.0 {
-                                it.resolved_main = it.hypothetical_main.round() + q as f32;
-                            }
-                        }
-                        break;
-                    }
-                    let mut hit_max = false;
-                    for i in 0..n {
-                        if frozen[i] {
-                            continue;
-                        }
-                        let delta = (items[i].flex_grow / total_grow) * rem_free;
-                        let cand = items[i].hypothetical_main + delta;
-                        let max_m = bounds[i].1;
-                        if cand > max_m + 0.001 && items[i].hypothetical_main <= max_m + 0.001 {
-                            items[i].resolved_main = max_m;
-                            frozen[i] = true;
-                            hit_max = true;
+                        .map(|(it, &f)| if f { 0.0 } else { it.flex_grow })
+                        .collect();
+                    let free_cells = rem_free.round().max(0.0) as u16;
+                    let quants = strata_primitives::quantization::largest_remainder_quantization(
+                        &grow_shares,
+                        free_cells,
+                    );
+                    for (it, &q) in items.iter_mut().zip(&quants) {
+                        if it.flex_grow > 0.0 {
+                            it.resolved_main = it.hypothetical_main.round() + q as f32;
                         }
                     }
-                    if !hit_max {
-                        for i in 0..n {
-                            if !frozen[i] {
-                                let delta = (items[i].flex_grow / total_grow) * rem_free;
-                                items[i].resolved_main = items[i].hypothetical_main + delta;
-                            }
-                        }
-                        break;
+                    break;
+                }
+                let mut hit_max = false;
+                for i in 0..n {
+                    if frozen[i] {
+                        continue;
+                    }
+                    let delta = (items[i].flex_grow / total_grow) * rem_free;
+                    let cand = items[i].hypothetical_main + delta;
+                    let max_m = bounds[i].1;
+                    if cand > max_m + 0.001 && items[i].hypothetical_main <= max_m + 0.001 {
+                        items[i].resolved_main = max_m;
+                        frozen[i] = true;
+                        hit_max = true;
                     }
                 }
-            };
+                if !hit_max {
+                    for i in 0..n {
+                        if !frozen[i] {
+                            let delta = (items[i].flex_grow / total_grow) * rem_free;
+                            items[i].resolved_main = items[i].hypothetical_main + delta;
+                        }
+                    }
+                    break;
+                }
+            }
+        };
 
         let is_scroll_main = if is_row {
             matches!(
@@ -951,72 +948,71 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             })
             .collect();
 
-        let distribute_shrink =
-            |items: &mut [FlexItemMeta], target_main: f32, bounds: &[(f32, f32)]| {
-                // W3C CSS Flexbox §9.7 iterative contraction via flex-shrink
-                let n = items.len();
-                let mut frozen: Vec<bool> = items
-                    .iter()
-                    .map(|it| it.flex_shrink <= 0.0 || it.hypothetical_main <= 0.0)
-                    .collect();
+        let distribute_shrink = |items: &mut [FlexItemMeta],
+                                 target_main: f32,
+                                 bounds: &[(f32, f32)]| {
+            // W3C CSS Flexbox §9.7 iterative contraction via flex-shrink
+            let n = items.len();
+            let mut frozen: Vec<bool> = items
+                .iter()
+                .map(|it| it.flex_shrink <= 0.0 || it.hypothetical_main <= 0.0)
+                .collect();
 
-                for _ in 0..=n {
-                    let used_frozen: f32 = items
-                        .iter()
-                        .zip(&frozen)
-                        .filter(|(_, &f)| f)
-                        .map(|(it, _)| it.resolved_main + it.margin_main_start + it.margin_main_end)
-                        .sum();
-                    let used_unfrozen: f32 = items
-                        .iter()
-                        .zip(&frozen)
-                        .filter(|(_, &f)| !f)
-                        .map(|(it, _)| {
-                            it.hypothetical_main + it.margin_main_start + it.margin_main_end
-                        })
-                        .sum();
-                    let rem_free = target_main - total_gaps - used_frozen - used_unfrozen;
-                    if rem_free >= -0.001 {
-                        break;
+            for _ in 0..=n {
+                let used_frozen: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| f)
+                    .map(|(it, _)| it.resolved_main + it.margin_main_start + it.margin_main_end)
+                    .sum();
+                let used_unfrozen: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| !f)
+                    .map(|(it, _)| it.hypothetical_main + it.margin_main_start + it.margin_main_end)
+                    .sum();
+                let rem_free = target_main - total_gaps - used_frozen - used_unfrozen;
+                if rem_free >= -0.001 {
+                    break;
+                }
+                let total_scaled_shrink: f32 = items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, &f)| !f)
+                    .map(|(it, _)| it.flex_shrink * it.hypothetical_main)
+                    .sum();
+                if total_scaled_shrink <= 0.0 {
+                    break;
+                }
+                let abs_free = -rem_free;
+                let mut clamped_any = false;
+                for i in 0..n {
+                    if frozen[i] {
+                        continue;
                     }
-                    let total_scaled_shrink: f32 = items
-                        .iter()
-                        .zip(&frozen)
-                        .filter(|(_, &f)| !f)
-                        .map(|(it, _)| it.flex_shrink * it.hypothetical_main)
-                        .sum();
-                    if total_scaled_shrink <= 0.0 {
-                        break;
-                    }
-                    let abs_free = -rem_free;
-                    let mut clamped_any = false;
-                    for i in 0..n {
-                        if frozen[i] {
-                            continue;
-                        }
-                        let scaled = items[i].flex_shrink * items[i].hypothetical_main;
-                        let reduction = (scaled / total_scaled_shrink) * abs_free;
-                        let cand = items[i].hypothetical_main - reduction;
-                        let min_main = bounds[i].0;
-                        if cand < min_main - 0.001 {
-                            items[i].resolved_main = min_main;
-                            frozen[i] = true;
-                            clamped_any = true;
-                        }
-                    }
-                    if !clamped_any {
-                        for i in 0..n {
-                            if !frozen[i] {
-                                let scaled = items[i].flex_shrink * items[i].hypothetical_main;
-                                let reduction = (scaled / total_scaled_shrink) * abs_free;
-                                items[i].resolved_main =
-                                    (items[i].hypothetical_main - reduction).max(bounds[i].0);
-                            }
-                        }
-                        break;
+                    let scaled = items[i].flex_shrink * items[i].hypothetical_main;
+                    let reduction = (scaled / total_scaled_shrink) * abs_free;
+                    let cand = items[i].hypothetical_main - reduction;
+                    let min_main = bounds[i].0;
+                    if cand < min_main - 0.001 {
+                        items[i].resolved_main = min_main;
+                        frozen[i] = true;
+                        clamped_any = true;
                     }
                 }
-            };
+                if !clamped_any {
+                    for i in 0..n {
+                        if !frozen[i] {
+                            let scaled = items[i].flex_shrink * items[i].hypothetical_main;
+                            let reduction = (scaled / total_scaled_shrink) * abs_free;
+                            items[i].resolved_main =
+                                (items[i].hypothetical_main - reduction).max(bounds[i].0);
+                        }
+                    }
+                    break;
+                }
+            }
+        };
 
         if is_main_definite {
             let free_space = container_main - sum_hypothetical - total_gaps;
@@ -1484,15 +1480,16 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             let old_w = child.geometry.border_box.width;
             let old_h = child.geometry.border_box.height;
 
+            let child_eff_pad = child.style.effective_padding_with_scrollbar_gutter();
             let desired_content_w = (item_w
-                - child.style.padding.left
-                - child.style.padding.right
+                - child_eff_pad.left
+                - child_eff_pad.right
                 - child.style.border_width.left
                 - child.style.border_width.right)
                 .max(0.0);
             let desired_content_h = (item_h
-                - child.style.padding.top
-                - child.style.padding.bottom
+                - child_eff_pad.top
+                - child_eff_pad.bottom
                 - child.style.border_width.top
                 - child.style.border_width.bottom)
                 .max(0.0);
@@ -1522,7 +1519,7 @@ pub fn solve_flexbox_with_definite_cross_guarded(
                 let saved_scroll_offset = child.geometry.scroll_offset;
                 let mut new_geom = LayoutGeometry::from_border_box(
                     Rect::new(item_x, item_y, item_w, item_h),
-                    child.style.padding,
+                    child_eff_pad,
                     child.style.border_width,
                     child_margin,
                 );
@@ -1541,7 +1538,7 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             } else {
                 child.geometry = LayoutGeometry::from_border_box(
                     Rect::new(item_x, item_y, item_w, item_h),
-                    child.style.padding,
+                    child_eff_pad,
                     child.style.border_width,
                     child_margin,
                 );

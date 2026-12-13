@@ -1498,6 +1498,27 @@ impl CascadeSolver {
                 "auto" => style.overflow_y = Overflow::Auto,
                 _ => {}
             },
+            "scrollbar-gutter" => {
+                let mut has_stable = false;
+                let mut has_both_edges = false;
+                let mut is_auto = false;
+                for tok in val.split_whitespace() {
+                    if tok.eq_ignore_ascii_case("auto") {
+                        is_auto = true;
+                    } else if tok.eq_ignore_ascii_case("stable") {
+                        has_stable = true;
+                    } else if tok.eq_ignore_ascii_case("both-edges") {
+                        has_both_edges = true;
+                    }
+                }
+                if has_stable && has_both_edges {
+                    style.scrollbar_gutter = ScrollbarGutter::StableBothEdges;
+                } else if has_stable {
+                    style.scrollbar_gutter = ScrollbarGutter::Stable;
+                } else if is_auto {
+                    style.scrollbar_gutter = ScrollbarGutter::Auto;
+                }
+            }
             "box-sizing" => match val {
                 "border-box" => style.box_sizing = BoxSizing::BorderBox,
                 "content-box" => style.box_sizing = BoxSizing::ContentBox,

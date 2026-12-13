@@ -253,7 +253,8 @@ pub unsafe extern "C" fn strata_runtime_resize(
         AppRuntime::sync_layout_to_ir(&rt.layout_root, &mut rt.ir_graph);
         rt.apply_viewport_clamps();
         rt.apply_scroll_offsets();
-        rt.spatial_index.rebuild(&rt.root_blueprint, &rt.layout_root);
+        rt.spatial_index
+            .rebuild(&rt.root_blueprint, &rt.layout_root);
         let _ = rt.dispatch_resize_observers();
         rt.mark_paint_dirty();
         clear_last_error_internal();
@@ -363,11 +364,12 @@ pub unsafe extern "C" fn strata_runtime_pointer_down(
             Default::default(),
         );
         let clicked = rt.dispatch_mouse_click(x, y, button, 1);
-        let dynamic_synced = if take_ffi_signals_dirty() || strata_dom::reactive::take_dirty_signals() {
-            rt.sync_dynamic_text()
-        } else {
-            false
-        };
+        let dynamic_synced =
+            if take_ffi_signals_dirty() || strata_dom::reactive::take_dirty_signals() {
+                rt.sync_dynamic_text()
+            } else {
+                false
+            };
         let dirty = action.needs_redraw() || clicked || dynamic_synced;
         if dirty {
             rt.mark_paint_dirty();

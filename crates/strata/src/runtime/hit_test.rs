@@ -178,8 +178,9 @@ impl AppRuntime {
 
         for &idx in path {
             let paired = Self::paired_blueprint_children(cur_bp, cur_layout);
-            let Some((_, next_bp, next_layout)) =
-                paired.into_iter().find(|(child_idx, _, _)| *child_idx == idx)
+            let Some((_, next_bp, next_layout)) = paired
+                .into_iter()
+                .find(|(child_idx, _, _)| *child_idx == idx)
             else {
                 break;
             };
@@ -475,20 +476,28 @@ impl AppRuntime {
                     strata_style::types::Cursor::Default => {}
                 }
 
+                let is_portal_backdrop = attributes.iter().any(|a| {
+                    matches!(
+                        a,
+                        strata_dom::Attribute::Property { key, value }
+                            if key == "data-portal-backdrop" && value == "true"
+                    )
+                });
                 let has_pointer = matches!(tag, Tag::Button | Tag::A)
                     || classes.iter().any(|c| {
                         c.split_whitespace()
                             .any(|tok| tok == "cursor-pointer" || tok == "pointer")
                     })
-                    || attributes.iter().any(|a| {
-                        matches!(
-                            a,
-                            strata_dom::Attribute::EventListener {
-                                event: strata_dom::EventType::Click,
-                                ..
-                            }
-                        )
-                    });
+                    || (!is_portal_backdrop
+                        && attributes.iter().any(|a| {
+                            matches!(
+                                a,
+                                strata_dom::Attribute::EventListener {
+                                    event: strata_dom::EventType::Click,
+                                    ..
+                                }
+                            )
+                        }));
 
                 if has_pointer {
                     return strata_platform::window::CursorIcon::Pointer;

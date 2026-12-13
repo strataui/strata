@@ -390,7 +390,10 @@ fn test_stroke_cap_join_flags_miter_and_dash_offset() {
         FLAG_STROKE | FLAG_CAP_ROUND | FLAG_JOIN_BEVEL | FLAG_START_OPEN | FLAG_END_OPEN
     );
     let f2 = stroke_style_flags(LineCap::Square, LineJoin::Round, false, true, false);
-    assert_eq!(f2, FLAG_STROKE | FLAG_CAP_SQUARE | FLAG_JOIN_ROUND | FLAG_START_OPEN);
+    assert_eq!(
+        f2,
+        FLAG_STROKE | FLAG_CAP_SQUARE | FLAG_JOIN_ROUND | FLAG_START_OPEN
+    );
 
     // Miter join expansion must emit corner extension past Bevel chord
     let q0 = QuadraticBezier::new(

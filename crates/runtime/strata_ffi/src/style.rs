@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use strata_style::types::{
-    AlignItems, Color, ComputedStyle, Dimension, Display, FlexDirection, FontWeight, JustifyContent,
-    Overflow, Position,
+    AlignItems, Color, ComputedStyle, Dimension, Display, FlexDirection, FontWeight,
+    JustifyContent, Overflow, Position,
 };
 
 fn format_number(v: f32) -> String {

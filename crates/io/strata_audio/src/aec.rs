@@ -335,7 +335,8 @@ impl EchoCanceller {
         // 4. Double-Talk Detector (DTD):
         // Compare instantaneous residual energy against predicted echo energy once converged.
         let is_dt = if self.config.enable_dtd && self.block_counter > (m_count as u64 + 6) {
-            let near_excess = err_power > (echo_power * 1.45 + 1e-5) && err_power > mic_power * 0.45;
+            let near_excess =
+                err_power > (echo_power * 1.45 + 1e-5) && err_power > mic_power * 0.45;
             let strong_near_vs_far = mic_power > self.smooth_far_power * 1.8 && err_power > 1e-4;
             near_excess && strong_near_vs_far
         } else {

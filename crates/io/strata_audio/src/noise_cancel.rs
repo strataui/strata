@@ -244,7 +244,9 @@ impl NoiseSuppressor {
         // Pull field borrows cleanly so the STFT closure mutates state without reallocating.
         let bins = self.bins;
         let fft_size = self.config.fft_size;
-        let min_gain = 10.0f32.powf(self.config.min_gain_db / 20.0).clamp(0.005, 1.0);
+        let min_gain = 10.0f32
+            .powf(self.config.min_gain_db / 20.0)
+            .clamp(0.005, 1.0);
         let over_sub = self.config.over_subtraction.max(0.5);
         let dd_alpha = self.config.dd_alpha.clamp(0.5, 0.995);
         let alpha_d = self.config.noise_alpha.clamp(0.5, 0.99);
@@ -272,150 +274,152 @@ impl NoiseSuppressor {
         let last_snr_db = &mut self.last_snr_db;
         let last_noise_rms = &mut self.last_noise_rms;
 
-        self.stft.process_frame(input, output, |spectrum: &mut [Complex]| {
-            let f_idx = *frame_index;
-            *frame_index = f_idx.wrapping_add(1);
+        self.stft
+            .process_frame(input, output, |spectrum: &mut [Complex]| {
+                let f_idx = *frame_index;
+                *frame_index = f_idx.wrapping_add(1);
 
-            // 1. Instantaneous power spectrum |Y(k, l)|^2 and 3-bin frequency smoothing.
-            for k in 0..bins {
-                let p = spectrum[k].norm_sq();
-                let p_prev = if k > 0 { spectrum[k - 1].norm_sq() } else { p };
-                let p_next = if k + 1 < bins {
-                    spectrum[k + 1].norm_sq()
-                } else {
-                    p
-                };
-                freq_smoothed[k] = 0.25 * p_prev + 0.5 * p + 0.25 * p_next;
-            }
-
-            // 2. MCRA adaptive noise floor tracking.
-            // Fast bootstrap over the first 6 frames (~32-48 ms) locks onto ambient noise quickly.
-            let alpha_s = 0.80f32;
-            let reset_min = f_idx > 0 && f_idx.is_multiple_of(min_window_frames);
-            let mut total_sig_power = 0.0f32;
-            let mut total_noise_power = 0.0f32;
-            let mut hf_energy = 0.0f32;
-            let hf_start_bin = ((3500.0 * fft_size as f32) / sr) as usize;
-
-            for k in 0..bins {
-                let inst_p = spectrum[k].norm_sq();
-                total_sig_power += inst_p;
-                if k >= hf_start_bin {
-                    hf_energy += inst_p;
+                // 1. Instantaneous power spectrum |Y(k, l)|^2 and 3-bin frequency smoothing.
+                for k in 0..bins {
+                    let p = spectrum[k].norm_sq();
+                    let p_prev = if k > 0 { spectrum[k - 1].norm_sq() } else { p };
+                    let p_next = if k + 1 < bins {
+                        spectrum[k + 1].norm_sq()
+                    } else {
+                        p
+                    };
+                    freq_smoothed[k] = 0.25 * p_prev + 0.5 * p + 0.25 * p_next;
                 }
 
-                if f_idx == 0 {
-                    smoothed_psd[k] = freq_smoothed[k].max(1e-10);
-                    s_min[k] = smoothed_psd[k];
-                    s_tmp[k] = smoothed_psd[k];
-                    noise_psd[k] = inst_p.max(1e-10);
-                } else {
-                    smoothed_psd[k] =
-                        alpha_s * smoothed_psd[k] + (1.0 - alpha_s) * freq_smoothed[k];
+                // 2. MCRA adaptive noise floor tracking.
+                // Fast bootstrap over the first 6 frames (~32-48 ms) locks onto ambient noise quickly.
+                let alpha_s = 0.80f32;
+                let reset_min = f_idx > 0 && f_idx.is_multiple_of(min_window_frames);
+                let mut total_sig_power = 0.0f32;
+                let mut total_noise_power = 0.0f32;
+                let mut hf_energy = 0.0f32;
+                let hf_start_bin = ((3500.0 * fft_size as f32) / sr) as usize;
 
-                    if reset_min {
-                        s_min[k] = s_tmp[k].min(smoothed_psd[k]).max(1e-10);
-                        s_tmp[k] = smoothed_psd[k].max(1e-10);
-                    } else {
-                        s_min[k] = s_min[k].min(smoothed_psd[k]).max(1e-10);
-                        s_tmp[k] = s_tmp[k].min(smoothed_psd[k]).max(1e-10);
+                for k in 0..bins {
+                    let inst_p = spectrum[k].norm_sq();
+                    total_sig_power += inst_p;
+                    if k >= hf_start_bin {
+                        hf_energy += inst_p;
                     }
 
-                    // Ratio of current smoothed energy to tracked local minimum.
-                    let sr_ratio = smoothed_psd[k] / (s_min[k] + 1e-10);
-                    // Speech presence indicator threshold delta = 4.0 (approx +6 dB above floor).
-                    let indicator = if sr_ratio > 4.0 { 1.0f32 } else { 0.0f32 };
-                    speech_prob[k] = 0.2 * speech_prob[k] + 0.8 * indicator;
-
-                    // Early calibration phase learns noise floor rapidly unless strong speech burst.
-                    let eff_alpha_d = if f_idx < 8 {
-                        0.60 + 0.35 * speech_prob[k]
+                    if f_idx == 0 {
+                        smoothed_psd[k] = freq_smoothed[k].max(1e-10);
+                        s_min[k] = smoothed_psd[k];
+                        s_tmp[k] = smoothed_psd[k];
+                        noise_psd[k] = inst_p.max(1e-10);
                     } else {
-                        alpha_d + (1.0 - alpha_d) * speech_prob[k]
+                        smoothed_psd[k] =
+                            alpha_s * smoothed_psd[k] + (1.0 - alpha_s) * freq_smoothed[k];
+
+                        if reset_min {
+                            s_min[k] = s_tmp[k].min(smoothed_psd[k]).max(1e-10);
+                            s_tmp[k] = smoothed_psd[k].max(1e-10);
+                        } else {
+                            s_min[k] = s_min[k].min(smoothed_psd[k]).max(1e-10);
+                            s_tmp[k] = s_tmp[k].min(smoothed_psd[k]).max(1e-10);
+                        }
+
+                        // Ratio of current smoothed energy to tracked local minimum.
+                        let sr_ratio = smoothed_psd[k] / (s_min[k] + 1e-10);
+                        // Speech presence indicator threshold delta = 4.0 (approx +6 dB above floor).
+                        let indicator = if sr_ratio > 4.0 { 1.0f32 } else { 0.0f32 };
+                        speech_prob[k] = 0.2 * speech_prob[k] + 0.8 * indicator;
+
+                        // Early calibration phase learns noise floor rapidly unless strong speech burst.
+                        let eff_alpha_d = if f_idx < 8 {
+                            0.60 + 0.35 * speech_prob[k]
+                        } else {
+                            alpha_d + (1.0 - alpha_d) * speech_prob[k]
+                        };
+                        noise_psd[k] =
+                            (eff_alpha_d * noise_psd[k] + (1.0 - eff_alpha_d) * inst_p).max(1e-10);
+                    }
+                    total_noise_power += noise_psd[k];
+                }
+
+                // 3. Optional broadband transient click/pop damper (mechanical keyboard clicks).
+                let mut transient_scale = 1.0f32;
+                if transient_on && f_idx > 4 {
+                    let hf_ratio = hf_energy / (*prev_hf_energy + 1e-9);
+                    if hf_ratio > 18.0 && hf_energy > total_noise_power * 0.25 {
+                        transient_scale = 0.30;
+                    }
+                }
+                *prev_hf_energy = 0.85 * *prev_hf_energy + 0.15 * hf_energy;
+
+                // 4. Ephraim-Malah Decision-Directed a priori SNR + Parametric Wiener gain.
+                for k in 0..bins {
+                    let inst_p = spectrum[k].norm_sq();
+                    let lambda_d = (noise_psd[k] * over_sub).max(1e-10);
+                    let gamma = (inst_p / lambda_d).clamp(0.0, 10_000.0);
+
+                    // Decision-Directed a priori SNR estimate xi(k, l)
+                    let prev_clean_snr = prev_gain[k] * prev_gain[k] * prev_post_snr[k];
+                    let ml_snr = (gamma - 1.0).max(0.0);
+                    let xi = (dd_alpha * prev_clean_snr + (1.0 - dd_alpha) * ml_snr).max(1e-4);
+
+                    // Parametric MMSE/Wiener spectral amplitude gain:
+                    // G = (xi / (1 + xi)) with slight perceptual exponent smoothing to eliminate musical noise.
+                    let wiener = xi / (1.0 + xi);
+                    // Smooth perceptual suppression curve between Wiener amplitude & MMSE-STSA.
+                    let mut g = wiener.powf(0.85);
+
+                    // Apply soft speech presence probability weighting for residual noise pockets.
+                    let q_floor = 0.25 + 0.75 * speech_prob[k];
+                    g *= q_floor.max(wiener);
+
+                    if k >= hf_start_bin {
+                        g *= transient_scale;
+                    }
+
+                    g = g.clamp(min_gain, 1.0);
+                    gain_buf[k] = g;
+                    prev_post_snr[k] = gamma;
+                }
+
+                // 5. Light 3-bin spectral gain smoothing prevents isolated musical-noise tones.
+                for k in 0..bins {
+                    let g_prev = if k > 0 { gain_buf[k - 1] } else { gain_buf[k] };
+                    let g_curr = gain_buf[k];
+                    let g_next = if k + 1 < bins {
+                        gain_buf[k + 1]
+                    } else {
+                        gain_buf[k]
                     };
-                    noise_psd[k] =
-                        (eff_alpha_d * noise_psd[k] + (1.0 - eff_alpha_d) * inst_p).max(1e-10);
-                }
-                total_noise_power += noise_psd[k];
-            }
+                    let smooth_g =
+                        (0.2 * g_prev + 0.6 * g_curr + 0.2 * g_next).clamp(min_gain, 1.0);
+                    prev_gain[k] = smooth_g;
 
-            // 3. Optional broadband transient click/pop damper (mechanical keyboard clicks).
-            let mut transient_scale = 1.0f32;
-            if transient_on && f_idx > 4 {
-                let hf_ratio = hf_energy / (*prev_hf_energy + 1e-9);
-                if hf_ratio > 18.0 && hf_energy > total_noise_power * 0.25 {
-                    transient_scale = 0.30;
-                }
-            }
-            *prev_hf_energy = 0.85 * *prev_hf_energy + 0.15 * hf_energy;
+                    let mut c = spectrum[k].scale(smooth_g);
 
-            // 4. Ephraim-Malah Decision-Directed a priori SNR + Parametric Wiener gain.
-            for k in 0..bins {
-                let inst_p = spectrum[k].norm_sq();
-                let lambda_d = (noise_psd[k] * over_sub).max(1e-10);
-                let gamma = (inst_p / lambda_d).clamp(0.0, 10_000.0);
+                    // Optional subtle comfort noise injection on suppressed bins.
+                    if comfort_amp > 0.0 && smooth_g < min_gain * 1.5 && k > 1 && k + 1 < bins {
+                        *rng_state ^= *rng_state << 13;
+                        *rng_state ^= *rng_state >> 17;
+                        *rng_state ^= *rng_state << 5;
+                        let phase = (*rng_state as f32 / u32::MAX as f32) * std::f32::consts::TAU;
+                        let cn = comfort_amp * (fft_size as f32).sqrt();
+                        c.re += cn * phase.cos();
+                        c.im += cn * phase.sin();
+                    }
 
-                // Decision-Directed a priori SNR estimate xi(k, l)
-                let prev_clean_snr = prev_gain[k] * prev_gain[k] * prev_post_snr[k];
-                let ml_snr = (gamma - 1.0).max(0.0);
-                let xi = (dd_alpha * prev_clean_snr + (1.0 - dd_alpha) * ml_snr).max(1e-4);
-
-                // Parametric MMSE/Wiener spectral amplitude gain:
-                // G = (xi / (1 + xi)) with slight perceptual exponent smoothing to eliminate musical noise.
-                let wiener = xi / (1.0 + xi);
-                // Smooth perceptual suppression curve between Wiener amplitude & MMSE-STSA.
-                let mut g = wiener.powf(0.85);
-
-                // Apply soft speech presence probability weighting for residual noise pockets.
-                let q_floor = 0.25 + 0.75 * speech_prob[k];
-                g *= q_floor.max(wiener);
-
-                if k >= hf_start_bin {
-                    g *= transient_scale;
+                    spectrum[k] = c;
+                    // Maintain exact Hermitian conjugate symmetry for real-valued IFFT output.
+                    if k > 0 && k < fft_size / 2 {
+                        spectrum[fft_size - k] = c.conj();
+                    }
                 }
 
-                g = g.clamp(min_gain, 1.0);
-                gain_buf[k] = g;
-                prev_post_snr[k] = gamma;
-            }
-
-            // 5. Light 3-bin spectral gain smoothing prevents isolated musical-noise tones.
-            for k in 0..bins {
-                let g_prev = if k > 0 { gain_buf[k - 1] } else { gain_buf[k] };
-                let g_curr = gain_buf[k];
-                let g_next = if k + 1 < bins {
-                    gain_buf[k + 1]
-                } else {
-                    gain_buf[k]
-                };
-                let smooth_g = (0.2 * g_prev + 0.6 * g_curr + 0.2 * g_next).clamp(min_gain, 1.0);
-                prev_gain[k] = smooth_g;
-
-                let mut c = spectrum[k].scale(smooth_g);
-
-                // Optional subtle comfort noise injection on suppressed bins.
-                if comfort_amp > 0.0 && smooth_g < min_gain * 1.5 && k > 1 && k + 1 < bins {
-                    *rng_state ^= *rng_state << 13;
-                    *rng_state ^= *rng_state >> 17;
-                    *rng_state ^= *rng_state << 5;
-                    let phase = (*rng_state as f32 / u32::MAX as f32) * std::f32::consts::TAU;
-                    let cn = comfort_amp * (fft_size as f32).sqrt();
-                    c.re += cn * phase.cos();
-                    c.im += cn * phase.sin();
-                }
-
-                spectrum[k] = c;
-                // Maintain exact Hermitian conjugate symmetry for real-valued IFFT output.
-                if k > 0 && k < fft_size / 2 {
-                    spectrum[fft_size - k] = c.conj();
-                }
-            }
-
-            // 6. Telemetry update
-            let clean_power = (total_sig_power - total_noise_power).max(1e-10);
-            *last_snr_db = (10.0 * (clean_power / total_noise_power.max(1e-10)).log10())
-                .clamp(-30.0, 60.0);
-            *last_noise_rms = (total_noise_power / (fft_size as f32 * fft_size as f32)).sqrt();
-        });
+                // 6. Telemetry update
+                let clean_power = (total_sig_power - total_noise_power).max(1e-10);
+                *last_snr_db = (10.0 * (clean_power / total_noise_power.max(1e-10)).log10())
+                    .clamp(-30.0, 60.0);
+                *last_noise_rms = (total_noise_power / (fft_size as f32 * fft_size as f32)).sqrt();
+            });
     }
 }

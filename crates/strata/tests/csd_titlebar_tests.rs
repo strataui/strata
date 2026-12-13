@@ -227,9 +227,12 @@ fn test_mouseenter_signal_mutation_marks_dirty_signals() {
         vec![NodeBlueprint::element(
             Tag::Button,
             vec!["w-[80px] h-[30px]".to_string()],
-            vec![Attribute::event_listener(EventType::MouseEnter, move |_| {
-                sig_clone.set("Edit");
-            })],
+            vec![Attribute::event_listener(
+                EventType::MouseEnter,
+                move |_| {
+                    sig_clone.set("Edit");
+                },
+            )],
             vec![NodeBlueprint::text("Edit")],
         )],
     );
@@ -244,4 +247,3 @@ fn test_mouseenter_signal_mutation_marks_dirty_signals() {
     );
     let _ = strata_dom::reactive::take_dirty_signals();
 }
-

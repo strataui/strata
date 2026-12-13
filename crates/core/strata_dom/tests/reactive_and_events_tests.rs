@@ -509,10 +509,7 @@ fn test_use_effect_symmetric_into_effect_cleanup_without_trailing_none() {
     assert_eq!(log.borrow().as_slice(), &["unit:1"]);
 
     sig.set(2);
-    assert_eq!(
-        log.borrow().as_slice(),
-        &["unit:1", "unit:2", "cleanup:1"]
-    );
+    assert_eq!(log.borrow().as_slice(), &["unit:1", "unit:2", "cleanup:1"]);
 
     eff_box.dispose();
     eff_unit.dispose();
@@ -521,4 +518,3 @@ fn test_use_effect_symmetric_into_effect_cleanup_without_trailing_none() {
         &["unit:1", "unit:2", "cleanup:1", "cleanup:2"]
     );
 }
-

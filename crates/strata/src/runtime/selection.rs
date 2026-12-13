@@ -31,7 +31,9 @@ impl AppRuntime {
         if self.active_focus.is_none() {
             return false;
         }
-        let elapsed_ms = now.saturating_duration_since(self.caret_blink_epoch).as_millis();
+        let elapsed_ms = now
+            .saturating_duration_since(self.caret_blink_epoch)
+            .as_millis();
         let is_blink_on = (elapsed_ms / 530).is_multiple_of(2);
         if is_blink_on != self.last_caret_blink_state {
             self.last_caret_blink_state = is_blink_on;
@@ -233,10 +235,7 @@ impl AppRuntime {
                         let this_idx = *counter;
                         *counter += 1;
                         if AppRuntime::input_blueprint_matches_target(
-                            attributes,
-                            this_idx,
-                            target_idx,
-                            target_id,
+                            attributes, this_idx, target_idx, target_id,
                         ) {
                             return true;
                         }
@@ -461,7 +460,10 @@ impl AppRuntime {
         (lines, line_step)
     }
 
-    pub(crate) fn visual_line_index_for_cursor(lines: &[VisualTextLine], cursor_idx: usize) -> usize {
+    pub(crate) fn visual_line_index_for_cursor(
+        lines: &[VisualTextLine],
+        cursor_idx: usize,
+    ) -> usize {
         lines
             .iter()
             .position(|l| {
@@ -553,8 +555,14 @@ impl AppRuntime {
             );
         }
 
-        let (lines, line_step) =
-            Self::layout_visual_lines(text, content_w, font_size, line_height, is_mono, font_family);
+        let (lines, line_step) = Self::layout_visual_lines(
+            text,
+            content_w,
+            font_size,
+            line_height,
+            is_mono,
+            font_family,
+        );
         if lines.is_empty() {
             return 0;
         }
@@ -631,9 +639,9 @@ impl AppRuntime {
                 } else {
                     delta_lines
                 };
-                let target_line =
-                    (cur_line as isize + step).clamp(0, lines.len().saturating_sub(1) as isize)
-                        as usize;
+                let target_line = (cur_line as isize + step)
+                    .clamp(0, lines.len().saturating_sub(1) as isize)
+                    as usize;
                 let target = &lines[target_line];
                 let line_slice: String = chars[target.start_char..target.end_char].iter().collect();
                 let new_col = Self::calculate_exact_char_index_at_offset(
@@ -738,6 +746,21 @@ impl AppRuntime {
             target_id.as_deref(),
             target_entity_id,
         ) else {
+            if let Some(active) = self.active_focus.take() {
+                let key = active
+                    .input_id
+                    .clone()
+                    .unwrap_or_else(|| format!("input:{}", active.input_index));
+                self.input_states.insert(key.clone(), active.state.clone());
+                if let Some(prev_prop) = self.active_input_last_prop_value.take() {
+                    self.input_last_prop_values.insert(key, prev_prop);
+                }
+                self.drag_selection_active = false;
+                if let Some(ref blur_cb) = active.on_blur {
+                    blur_cb(strata_dom::Event::new(strata_dom::EventType::Blur));
+                }
+            }
+            self.current_focus_path = None;
             return false;
         };
 
@@ -809,8 +832,8 @@ impl AppRuntime {
         let target_id = active.input_id.clone();
         let target_entity_id = active.entity_id;
         let is_multiline = active.is_multiline;
-        let is_password =
-            !is_multiline && self.input_is_password(target_idx, target_id.as_deref(), target_entity_id);
+        let is_password = !is_multiline
+            && self.input_is_password(target_idx, target_id.as_deref(), target_entity_id);
         let text_val = active.state.text.get();
         let cursor_idx = active.state.cursor_index.get();
         let prev_scroll_x = active.state.scroll_x.get();
@@ -894,8 +917,7 @@ impl AppRuntime {
                     if layout.geometry.content_box.width <= 0.0 {
                         layout.geometry.content_box.width = tw;
                     }
-                    layout.geometry.content_box.height =
-                        th.max(layout.geometry.content_box.height);
+                    layout.geometry.content_box.height = th.max(layout.geometry.content_box.height);
                     let (_, computed_scroll_x, _) = Self::compute_input_text_metrics(
                         &display_val,
                         cursor_idx,
@@ -985,7 +1007,8 @@ impl AppRuntime {
                         strata_dom::hooks::set_live_scroll_offset(id, 0.0, next_scroll_y);
                     }
                 }
-                self.scroll_offsets.insert(path.clone(), (0.0, next_scroll_y));
+                self.scroll_offsets
+                    .insert(path.clone(), (0.0, next_scroll_y));
                 if next_scroll_y > 0.0 {
                     self.applied_scroll_offsets
                         .insert(path.clone(), (0.0, next_scroll_y));
@@ -1095,7 +1118,11 @@ impl AppRuntime {
         let is_mono = strata_layout::is_monospace_family(layout.style.font_family);
         let font_family = layout.style.font_family;
         let is_password = !active.is_multiline
-            && self.input_is_password(active.input_index, active.input_id.as_deref(), active.entity_id);
+            && self.input_is_password(
+                active.input_index,
+                active.input_id.as_deref(),
+                active.entity_id,
+            );
         let raw_text = active.state.text.get();
         let text = if is_password {
             Self::mask_password_text(&raw_text)
@@ -1130,8 +1157,10 @@ impl AppRuntime {
             let max_scroll = (total_h - content_box.height).max(0.0);
             let scroll_y = active.state.scroll_y.get().clamp(0.0, max_scroll);
             let caret_h = line_step.min(content_box.height).max(12.0);
-            let caret_x = (content_box.x + caret_rel_x)
-                .clamp(content_box.x, content_box.x + (content_box.width - caret_w).max(0.0));
+            let caret_x = (content_box.x + caret_rel_x).clamp(
+                content_box.x,
+                content_box.x + (content_box.width - caret_w).max(0.0),
+            );
             let caret_y = content_box.y + line_y - scroll_y;
             let caret_rect = strata_layout::Rect::new(caret_x, caret_y, caret_w, caret_h);
 
@@ -1147,7 +1176,9 @@ impl AppRuntime {
                             if e <= line.start_char && !(s == e) {
                                 continue;
                             }
-                            if s >= line_span_end && !(s == line.start_char && line.start_char == line.end_char) {
+                            if s >= line_span_end
+                                && !(s == line.start_char && line.start_char == line.end_char)
+                            {
                                 continue;
                             }
                             let seg_start = s.max(line.start_char).min(line.end_char);

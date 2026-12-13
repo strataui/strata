@@ -273,7 +273,11 @@ pub fn parse_nmea_sentence(sentence: &str) -> Option<GeoCoordinates> {
             }
             let lat = parse_nmea_deg_min(fields[2], fields[3], false)?;
             let lon = parse_nmea_deg_min(fields[4], fields[5], true)?;
-            let hdop = fields[8].parse::<f64>().ok().filter(|v| *v > 0.0).unwrap_or(1.5);
+            let hdop = fields[8]
+                .parse::<f64>()
+                .ok()
+                .filter(|v| *v > 0.0)
+                .unwrap_or(1.5);
             let accuracy = (hdop * 5.0).clamp(1.0, 250.0);
             let alt = fields[9].parse::<f64>().ok().filter(|v| v.is_finite());
 
@@ -381,10 +385,8 @@ pub fn parse_geoclue_dbus_output(text: &str) -> Option<GeoCoordinates> {
     let accuracy = extract_named_f64(text, "Accuracy")
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(50.0);
-    let altitude = extract_named_f64(text, "Altitude")
-        .filter(|v| v.is_finite() && *v > -1.0e6);
-    let speed = extract_named_f64(text, "Speed")
-        .filter(|v| v.is_finite() && *v >= 0.0);
+    let altitude = extract_named_f64(text, "Altitude").filter(|v| v.is_finite() && *v > -1.0e6);
+    let speed = extract_named_f64(text, "Speed").filter(|v| v.is_finite() && *v >= 0.0);
     let heading = extract_named_f64(text, "Heading")
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|d| d.rem_euclid(360.0));
@@ -468,7 +470,10 @@ fn json_to_f64(v: &serde_json::Value) -> Option<f64> {
 
 #[inline]
 fn is_valid_lat_lon(lat: f64, lon: f64) -> bool {
-    lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
 }
 
 /// Calculates great-circle distance between two WGS84 coordinates using the Haversine formula.

@@ -375,7 +375,10 @@ fn test_single_line_input_nowrap_clip_and_caret_follow_scroll_x() {
     runtime.step_event(&PlatformEvent::ReceivedCharacter('9'));
     runtime.tick_frame();
     let focus_after_type = runtime.active_focus.as_ref().unwrap();
-    assert_eq!(focus_after_type.state.text.get(), format!("{LONG_ENDPOINT}9"));
+    assert_eq!(
+        focus_after_type.state.text.get(),
+        format!("{LONG_ENDPOINT}9")
+    );
     assert!(focus_after_type.state.scroll_x.get() >= scroll_after_end);
     let typed_caret = caret_rect(&runtime).expect("caret after typing");
     assert!(
@@ -454,7 +457,10 @@ fn test_multiple_inputs_with_empty_id_attribute_never_collide() {
     runtime.dispatch_pointer_up(second_box.x + 8.0, second_box.y + 8.0);
     let active_second = runtime.active_focus.as_ref().expect("second input focused");
     assert_eq!(active_second.input_index, 1);
-    assert_eq!(active_second.input_id, None, "empty id must resolve to None");
+    assert_eq!(
+        active_second.input_id, None,
+        "empty id must resolve to None"
+    );
     runtime.step_event(&PlatformEvent::KeyDown {
         key: strata_platform::KeyCode::End,
         modifiers: Modifiers::default(),
@@ -503,5 +509,3 @@ fn test_multiple_inputs_with_empty_id_attribute_never_collide() {
         "second!"
     );
 }
-
-

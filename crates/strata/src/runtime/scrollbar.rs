@@ -143,7 +143,12 @@ impl AppRuntime {
                 && (local_border.height - bar.bounds.height).abs() < 0.5;
 
             let (mut thumb_bounds, track_bounds, container_bounds, clip_bounds) = if untransformed {
-                (bar.thumb_bounds, bar.track_bounds, bar.bounds, bar.clip_bounds)
+                (
+                    bar.thumb_bounds,
+                    bar.track_bounds,
+                    bar.bounds,
+                    bar.clip_bounds,
+                )
             } else {
                 let track_width = 10.0;
                 let inner_box = if local_padding.width > 0.0 && local_padding.height > 0.0 {

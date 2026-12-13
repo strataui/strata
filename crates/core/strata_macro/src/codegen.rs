@@ -208,7 +208,10 @@ fn lower_element(el: &RsxElement, errors: &mut Vec<String>) -> String {
                     } else {
                         "event_listener"
                     };
-                    format!("strata_dom::Attribute::{}({}, {})", method, event_type, stream)
+                    format!(
+                        "strata_dom::Attribute::{}({}, {})",
+                        method, event_type, stream
+                    )
                 }
                 RsxAttrValue::Literal(_) | RsxAttrValue::Flag | RsxAttrValue::Spread(_) => {
                     errors.push(format!(

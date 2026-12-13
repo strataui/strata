@@ -30,6 +30,104 @@ pub enum FillRule {
     EvenOdd,
 }
 
+/// Coordinate space for an SVG `<linearGradient>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgGradientUnits {
+    /// Coordinates `(x1, y1, x2, y2)` are normalized fractions (`0.0..=1.0`) of the target shape's bounding box.
+    #[default]
+    ObjectBoundingBox,
+    /// Coordinates `(x1, y1, x2, y2)` are expressed directly in the SVG `viewBox` user coordinate space.
+    UserSpaceOnUse,
+}
+
+/// Spread behavior outside `[0.0, 1.0]` along an SVG `<linearGradient>` vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvgSpreadMethod {
+    #[default]
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+/// A single color stop in an SVG `<linearGradient>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgGradientStop {
+    /// Normalized stop offset in `0.0..=1.0`.
+    pub offset: f32,
+    /// Stop color with `stop-opacity` already applied to its alpha channel.
+    pub color: strata_style::types::Color,
+}
+
+/// Resolved SVG `<linearGradient>` definition attached to an SVG shape's fill or stroke paint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgLinearGradient {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub units: SvgGradientUnits,
+    pub spread: SvgSpreadMethod,
+    pub stops: Vec<SvgGradientStop>,
+}
+
+impl SvgLinearGradient {
+    /// Evaluates the gradient color at normalized parameter `t` along the `(x1, y1) -> (x2, y2)` vector.
+    pub fn sample(&self, t: f32) -> strata_style::types::Color {
+        if self.stops.is_empty() {
+            return strata_style::types::Color::rgba(0, 0, 0, 0);
+        }
+        if self.stops.len() == 1 {
+            return self.stops[0].color;
+        }
+        let u = match self.spread {
+            SvgSpreadMethod::Pad => t.clamp(0.0, 1.0),
+            SvgSpreadMethod::Repeat => t.rem_euclid(1.0),
+            SvgSpreadMethod::Reflect => {
+                let m = t.rem_euclid(2.0);
+                if m > 1.0 {
+                    2.0 - m
+                } else {
+                    m
+                }
+            }
+        };
+        if u <= self.stops[0].offset {
+            return self.stops[0].color;
+        }
+        let last = self.stops[self.stops.len() - 1];
+        if u >= last.offset {
+            return last.color;
+        }
+        for pair in self.stops.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            if u <= b.offset {
+                let span = b.offset - a.offset;
+                let f = if span > 1e-6 {
+                    ((u - a.offset) / span).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let r = a.color.r() + (b.color.r() - a.color.r()) * f;
+                let g = a.color.g() + (b.color.g() - a.color.g()) * f;
+                let bl = a.color.b() + (b.color.b() - a.color.b()) * f;
+                let al = a.color.a() + (b.color.a() - a.color.a()) * f;
+                return strata_style::types::Color::from_f32(r, g, bl, al);
+            }
+        }
+        last.color
+    }
+
+    /// Returns a representative solid color (midpoint sample) for backends without native gradient fills.
+    pub fn fallback_color(&self) -> Option<strata_style::types::Color> {
+        if self.stops.is_empty() {
+            None
+        } else {
+            Some(self.sample(0.5))
+        }
+    }
+}
+
 /// An SVG `<text>` or `<tspan>` text span positioned within an `<svg>` coordinate system.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SvgTextData {
@@ -48,6 +146,8 @@ pub struct SvgItem {
     pub text: Option<SvgTextData>,
     pub stroke_color: Option<strata_style::types::Color>,
     pub fill_color: Option<strata_style::types::Color>,
+    pub fill_gradient: Option<SvgLinearGradient>,
+    pub stroke_gradient: Option<SvgLinearGradient>,
     pub stroke_is_current_color: bool,
     pub fill_is_current_color: bool,
     pub stroke_width: f32,
@@ -65,6 +165,8 @@ impl SvgItem {
             text: None,
             stroke_color: None,
             fill_color: None,
+            fill_gradient: None,
+            stroke_gradient: None,
             stroke_is_current_color: false,
             fill_is_current_color: false,
             stroke_width: 1.0,
@@ -90,7 +192,8 @@ pub struct ImageResource {
 #[inline]
 pub(crate) fn style_uses_viewport_units(style: &ComputedStyle) -> bool {
     use strata_style::types::Dimension;
-    let is_vp = |d: Dimension| matches!(d, Dimension::Vw(_) | Dimension::Vh(_) | Dimension::Calc(_));
+    let is_vp =
+        |d: Dimension| matches!(d, Dimension::Vw(_) | Dimension::Vh(_) | Dimension::Calc(_));
     is_vp(style.width)
         || is_vp(style.height)
         || is_vp(style.min_width)
@@ -260,7 +363,8 @@ impl IntrinsicCacheCell {
     #[inline]
     pub fn set(&self, parent_size: Option<f32>, sizes: crate::intrinsic::MinMaxSizes) {
         let (slot, key) = Self::encode_key(parent_size);
-        let packed = (sizes.min_content.to_bits() as u64) | ((sizes.max_content.to_bits() as u64) << 32);
+        let packed =
+            (sizes.min_content.to_bits() as u64) | ((sizes.max_content.to_bits() as u64) << 32);
         self.vals[slot].store(packed, std::sync::atomic::Ordering::Relaxed);
         self.keys[slot].store(key, std::sync::atomic::Ordering::Relaxed);
     }
@@ -545,12 +649,14 @@ pub fn solve_anchored_position(
     let max_x = (viewport.x + viewport.width - padding).max(min_x);
     let max_y = (viewport.y + viewport.height - padding).max(min_y);
 
+    let is_point_anchor = anchor.width <= 0.0 && anchor.height <= 0.0;
+
     let axis_score = |cand: AnchorPlacement, cx: f32, cy: f32| -> f32 {
         let left_ov = (min_x - cx).max(0.0);
         let right_ov = (cx + floating_w - max_x).max(0.0);
         let top_ov = (min_y - cy).max(0.0);
         let bottom_ov = (cy + floating_h - max_y).max(0.0);
-        if !shift {
+        if !shift || is_point_anchor {
             return left_ov + right_ov + top_ov + bottom_ov;
         }
         // When shift is enabled, cross-axis overflow (e.g. horizontal clamp on Bottom*) is resolved
@@ -587,7 +693,106 @@ pub fn solve_anchored_position(
         }
     };
 
-    let candidates: [AnchorPlacement; 6] = if shift {
+    let candidates: [AnchorPlacement; 6] = if is_point_anchor {
+        match placement {
+            AnchorPlacement::BottomStart => [
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::LeftStart,
+                AnchorPlacement::RightStart,
+            ],
+            AnchorPlacement::BottomEnd => [
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::RightStart,
+                AnchorPlacement::LeftStart,
+            ],
+            AnchorPlacement::TopStart => [
+                AnchorPlacement::TopStart,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::LeftEnd,
+                AnchorPlacement::RightEnd,
+            ],
+            AnchorPlacement::TopEnd => [
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::RightEnd,
+                AnchorPlacement::LeftEnd,
+            ],
+            AnchorPlacement::Bottom => [
+                AnchorPlacement::Bottom,
+                AnchorPlacement::Top,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::TopEnd,
+            ],
+            AnchorPlacement::Top => [
+                AnchorPlacement::Top,
+                AnchorPlacement::Bottom,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::BottomEnd,
+            ],
+            AnchorPlacement::RightStart => [
+                AnchorPlacement::RightStart,
+                AnchorPlacement::LeftStart,
+                AnchorPlacement::RightEnd,
+                AnchorPlacement::LeftEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::TopStart,
+            ],
+            AnchorPlacement::RightEnd => [
+                AnchorPlacement::RightEnd,
+                AnchorPlacement::LeftEnd,
+                AnchorPlacement::RightStart,
+                AnchorPlacement::LeftStart,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::BottomStart,
+            ],
+            AnchorPlacement::Right => [
+                AnchorPlacement::Right,
+                AnchorPlacement::Left,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::TopStart,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::TopEnd,
+            ],
+            AnchorPlacement::LeftStart => [
+                AnchorPlacement::LeftStart,
+                AnchorPlacement::RightStart,
+                AnchorPlacement::LeftEnd,
+                AnchorPlacement::RightEnd,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::TopEnd,
+            ],
+            AnchorPlacement::LeftEnd => [
+                AnchorPlacement::LeftEnd,
+                AnchorPlacement::RightEnd,
+                AnchorPlacement::LeftStart,
+                AnchorPlacement::RightStart,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::BottomEnd,
+            ],
+            AnchorPlacement::Left => [
+                AnchorPlacement::Left,
+                AnchorPlacement::Right,
+                AnchorPlacement::BottomEnd,
+                AnchorPlacement::TopEnd,
+                AnchorPlacement::BottomStart,
+                AnchorPlacement::TopStart,
+            ],
+        }
+    } else if shift {
         match placement {
             AnchorPlacement::BottomStart => [
                 AnchorPlacement::BottomStart,
@@ -791,7 +996,11 @@ pub fn solve_anchored_position(
     let (mut x, mut y) = chosen.raw_coords(anchor, floating_w, floating_h, offset);
 
     if flip {
-        let eval_len = if shift { 4 } else { candidates.len() };
+        let eval_len = if shift && !is_point_anchor {
+            4
+        } else {
+            candidates.len()
+        };
         let mut best_score = axis_score(chosen, x, y);
         if best_score > 0.001 {
             for &cand in &candidates[1..eval_len] {
@@ -820,10 +1029,12 @@ pub fn solve_anchored_position(
     (x, y, chosen)
 }
 
-/// Configuration attaching a top-layer portal or CSS anchor-positioned box to a trigger element.
+/// Configuration attaching a top-layer portal or CSS anchor-positioned box to a trigger element
+/// or explicit viewport coordinate point.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortalAnchorSpec {
     pub anchor_id: String,
+    pub anchor_point: Option<(f32, f32)>,
     pub placement: AnchorPlacement,
     pub offset: f32,
     pub flip: bool,
@@ -837,8 +1048,23 @@ impl PortalAnchorSpec {
     pub fn new(anchor_id: impl Into<String>, placement: AnchorPlacement) -> Self {
         Self {
             anchor_id: anchor_id.into(),
+            anchor_point: None,
             placement,
             offset: 4.0,
+            flip: true,
+            shift: true,
+            viewport_padding: 8.0,
+            match_width: false,
+            min_width_from_anchor: false,
+        }
+    }
+
+    pub fn from_point(x: f32, y: f32, placement: AnchorPlacement) -> Self {
+        Self {
+            anchor_id: String::new(),
+            anchor_point: Some((x, y)),
+            placement,
+            offset: 0.0,
             flip: true,
             shift: true,
             viewport_padding: 8.0,
@@ -997,6 +1223,8 @@ impl LayoutNode {
             path_data: svg_path,
             stroke_color: None,
             fill_color: None,
+            fill_gradient: None,
+            stroke_gradient: None,
             stroke_is_current_color: true,
             fill_is_current_color: false,
             stroke_width: 2.0,
@@ -1474,7 +1702,7 @@ impl LayoutNode {
                 final_w,
                 final_h,
             ),
-            self.style.padding,
+            self.style.effective_padding_with_scrollbar_gutter(),
             self.style.border_width,
             self.style.margin,
         );
@@ -1498,8 +1726,7 @@ impl LayoutNode {
 
     /// Computes layout geometry for this node and all descendants given available bounds.
     pub fn compute_layout(&mut self, available_width: f32, available_height: f32) {
-        let _vp_guard =
-            crate::box_model::push_layout_viewport(available_width, available_height);
+        let _vp_guard = crate::box_model::push_layout_viewport(available_width, available_height);
         let session_root = crate::intrinsic::begin_layout_session();
         let _guard = crate::prof::LayoutGuard::new();
         let guard = LayoutDepthGuard::root();
@@ -1516,8 +1743,7 @@ impl LayoutNode {
         exclusions: Option<&mut crate::exclusions::ExclusionSpace>,
         bfc_offset_y: f32,
     ) {
-        let _vp_guard =
-            crate::box_model::push_layout_viewport(available_width, available_height);
+        let _vp_guard = crate::box_model::push_layout_viewport(available_width, available_height);
         let guard = LayoutDepthGuard::root();
         self.compute_layout_guarded(
             available_width,
@@ -1632,8 +1858,12 @@ impl LayoutNode {
     #[inline]
     fn is_self_height_dependent(&self) -> bool {
         use strata_style::types::{Dimension, Position};
-        let is_h_dep =
-            |d: Dimension| matches!(d, Dimension::Percent(_) | Dimension::Vh(_) | Dimension::Calc(_));
+        let is_h_dep = |d: Dimension| {
+            matches!(
+                d,
+                Dimension::Percent(_) | Dimension::Vh(_) | Dimension::Calc(_)
+            )
+        };
         is_h_dep(self.style.height)
             || is_h_dep(self.style.min_height)
             || is_h_dep(self.style.max_height)
@@ -1853,13 +2083,10 @@ impl LayoutNode {
         let border = self.style.border_width;
         let margin = self.style.margin;
 
-        let w = crate::box_model::resolve_dimension_with_node(
-            self.style.width,
-            available_width,
-            self,
-        )
-        .unwrap_or(available_width)
-        .max(0.0);
+        let w =
+            crate::box_model::resolve_dimension_with_node(self.style.width, available_width, self)
+                .unwrap_or(available_width)
+                .max(0.0);
         let h = crate::box_model::resolve_dimension(self.style.height, available_height)
             .unwrap_or_else(|| {
                 if self.text.is_some() {
@@ -2099,8 +2326,7 @@ impl LayoutNode {
             if !behind_px_height && node.is_self_height_dependent() {
                 return true;
             }
-            let next_behind_px =
-                behind_px_height || matches!(node.style.height, Dimension::Px(_));
+            let next_behind_px = behind_px_height || matches!(node.style.height, Dimension::Px(_));
             for grand in &node.children {
                 stack.push((grand, next_behind_px));
             }
@@ -2543,20 +2769,43 @@ impl LayoutNode {
     }
 
     /// Evaluates child geometry to compute `scroll_bounds` and `has_scroll` for this container.
+    ///
+    /// Compensates for `self.geometry.scroll_offset` so calling `update_scroll_metrics()` on a
+    /// container whose children are already translated by `-scroll_offset` produces the exact same
+    /// unshifted `scroll_bounds` and `max_scroll()` without shrinking bounds or clipping top rows.
     pub fn update_scroll_metrics(&mut self) {
         let origin_x = self.geometry.padding_box.x;
         let origin_y = self.geometry.padding_box.y;
+        let scroll_x = if self.geometry.scroll_offset.x.is_finite() {
+            self.geometry.scroll_offset.x
+        } else {
+            0.0
+        };
+        let scroll_y = if self.geometry.scroll_offset.y.is_finite() {
+            self.geometry.scroll_offset.y
+        } else {
+            0.0
+        };
+        let target_fixed_cb = self.style.establishes_fixed_containing_block();
+        let target_abs_cb =
+            self.style.position != strata_style::types::Position::Static || target_fixed_cb;
+
         let mut max_extent_x = self.geometry.content_box.width;
         let mut max_extent_y = self.geometry.content_box.height;
 
         for child in &self.children {
-            if child.style.display == strata_style::types::Display::None
+            if child.is_top_layer
+                || child.style.display == strata_style::types::Display::None
                 || child.style.position == strata_style::types::Position::Fixed
             {
                 continue;
             }
-            let child_end_x = child.geometry.border_box.max_x() - origin_x;
-            let child_end_y = child.geometry.border_box.max_y() - origin_y;
+            let child_shifted = child.style.position != strata_style::types::Position::Absolute
+                || target_abs_cb;
+            let comp_x = if child_shifted { scroll_x } else { 0.0 };
+            let comp_y = if child_shifted { scroll_y } else { 0.0 };
+            let child_end_x = child.geometry.border_box.max_x() + comp_x - origin_x;
+            let child_end_y = child.geometry.border_box.max_y() + comp_y - origin_y;
             if child_end_x.is_finite() && child_end_x > max_extent_x {
                 max_extent_x = child_end_x;
             }
@@ -2566,8 +2815,8 @@ impl LayoutNode {
         }
 
         for line in &self.line_boxes {
-            let line_end_x = line.bounds.max_x() - origin_x;
-            let line_end_y = line.bounds.max_y() - origin_y;
+            let line_end_x = line.bounds.max_x() + scroll_x - origin_x;
+            let line_end_y = line.bounds.max_y() + scroll_y - origin_y;
             if line_end_x.is_finite() && line_end_x > max_extent_x {
                 max_extent_x = line_end_x;
             }

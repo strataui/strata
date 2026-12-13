@@ -259,9 +259,21 @@ fn test_image_object_fit_contain_and_cover_preserve_aspect_ratio() {
         object_fit: ObjectFit::Contain,
     });
     fb_contain.execute_display_list(&dl_contain);
-    assert_eq!(fb_contain.get_pixel(5, 20).a, 0, "left letterbox must stay empty");
-    assert_eq!(fb_contain.get_pixel(75, 20).a, 0, "right letterbox must stay empty");
-    assert_eq!(fb_contain.get_pixel(40, 20).r, 255, "centered square must be red");
+    assert_eq!(
+        fb_contain.get_pixel(5, 20).a,
+        0,
+        "left letterbox must stay empty"
+    );
+    assert_eq!(
+        fb_contain.get_pixel(75, 20).a,
+        0,
+        "right letterbox must stay empty"
+    );
+    assert_eq!(
+        fb_contain.get_pixel(40, 20).r,
+        255,
+        "centered square must be red"
+    );
 
     // Rasterize `object-fit: cover` inside an offset sub-rect: must fill container completely
     // AND clip strictly to container bounds (never bleed above/below).
@@ -274,10 +286,26 @@ fn test_image_object_fit_contain_and_cover_preserve_aspect_ratio() {
         object_fit: ObjectFit::Cover,
     });
     fb_cover.execute_display_list(&dl_cover);
-    assert_eq!(fb_cover.get_pixel(15, 25).r, 255, "cover fills left edge of container");
-    assert_eq!(fb_cover.get_pixel(85, 55).r, 255, "cover fills right edge of container");
-    assert_eq!(fb_cover.get_pixel(50, 10).a, 0, "cover must clip above container");
-    assert_eq!(fb_cover.get_pixel(50, 70).a, 0, "cover must clip below container");
+    assert_eq!(
+        fb_cover.get_pixel(15, 25).r,
+        255,
+        "cover fills left edge of container"
+    );
+    assert_eq!(
+        fb_cover.get_pixel(85, 55).r,
+        255,
+        "cover fills right edge of container"
+    );
+    assert_eq!(
+        fb_cover.get_pixel(50, 10).a,
+        0,
+        "cover must clip above container"
+    );
+    assert_eq!(
+        fb_cover.get_pixel(50, 70).a,
+        0,
+        "cover must clip below container"
+    );
 }
 
 #[test]
@@ -293,6 +321,8 @@ fn test_svg_vector_path_rasterization() {
         path_data,
         stroke_color: Some(Color::from_f32(1.0, 0.0, 0.0, 1.0)),
         fill_color: Some(Color::from_f32(0.0, 1.0, 0.0, 1.0)),
+        fill_gradient: None,
+        stroke_gradient: None,
         stroke_width: 2.0,
         stroke_linecap: StrokeLineCap::Butt,
         stroke_linejoin: StrokeLineJoin::Miter,
@@ -508,6 +538,8 @@ fn test_svg_vector_path_even_odd_vs_nonzero_winding_rule() {
         path_data: path_data.clone(),
         stroke_color: None,
         fill_color: Some(Color::from_f32(0.0, 1.0, 0.0, 1.0)),
+        fill_gradient: None,
+        stroke_gradient: None,
         stroke_width: 0.0,
         stroke_linecap: StrokeLineCap::Butt,
         stroke_linejoin: StrokeLineJoin::Miter,
@@ -531,6 +563,8 @@ fn test_svg_vector_path_even_odd_vs_nonzero_winding_rule() {
         path_data,
         stroke_color: None,
         fill_color: Some(Color::from_f32(0.0, 1.0, 0.0, 1.0)),
+        fill_gradient: None,
+        stroke_gradient: None,
         stroke_width: 0.0,
         stroke_linecap: StrokeLineCap::Butt,
         stroke_linejoin: StrokeLineJoin::Miter,
@@ -618,4 +652,71 @@ fn test_dirty_rect_damage_scissoring() {
     // Undamaged center region must remain black
     let px_center = fb.get_pixel(50, 50);
     assert_eq!(px_center, Color::BLACK);
+}
+
+#[test]
+fn test_cpu_backdrop_filter_blur_vibrancy_and_rounded_corner_clipping() {
+    use strata_style::effects::{BackdropFilter, FilterOp};
+    use strata_style::types::BorderRadius;
+
+    let mut fb = FrameBuffer::new(200, 160);
+    fb.clear(Color::BLACK);
+
+    let mut dl = DisplayList::new();
+    // Sharp split at x = 100: left half dark teal (40, 120, 100), right half white (255, 255, 255)
+    dl.push(DrawCommand::DrawRect {
+        bounds: Rect::new(0.0, 0.0, 100.0, 160.0),
+        color: Color::rgb(40, 120, 100),
+    });
+    dl.push(DrawCommand::DrawRect {
+        bounds: Rect::new(100.0, 0.0, 100.0, 160.0),
+        color: Color::WHITE,
+    });
+    // Rounded glass card [40..160, 30..130] with 28px corner radius + blur + vibrancy
+    dl.push(DrawCommand::PushBackdropFilter {
+        bounds: Rect::new(40.0, 30.0, 120.0, 100.0),
+        radius: BorderRadius::all(28.0),
+        filter: BackdropFilter::new(vec![
+            FilterOp::Blur(12.0),
+            FilterOp::Saturate(1.8),
+            FilterOp::Brightness(1.1),
+            FilterOp::Contrast(1.05),
+        ]),
+    });
+    dl.push(DrawCommand::PopBackdropFilter);
+
+    fb.execute_display_list(&dl);
+
+    // 1. Outside the card (y = 10), split remains razor-sharp
+    assert_eq!(fb.get_pixel(98, 10), Color::rgb(40, 120, 100));
+    assert_eq!(fb.get_pixel(102, 10), Color::WHITE);
+
+    // 2. Rectangular corner outside the 28px rounded arc at (42, 32) must remain untouched (zero bleed!)
+    assert_eq!(
+        fb.get_pixel(42, 32),
+        Color::rgb(40, 120, 100),
+        "Rounded corner exterior must not be blurred or brightened"
+    );
+
+    // 3. Inside the card near the split (x = 97 and x = 103, y = 80), pixels are smoothly blurred
+    let left_in = fb.get_pixel(97, 80);
+    let right_in = fb.get_pixel(103, 80);
+    assert!(
+        left_in.r > 60 && left_in.r < 220,
+        "Left of split inside blurred card should blend across edge, got {:?}",
+        left_in
+    );
+    assert!(
+        right_in.r > 90 && right_in.r < 240,
+        "Right of split inside blurred card should blend across edge, got {:?}",
+        right_in
+    );
+
+    // 4. Away from the split inside the teal half (x = 65, y = 80), saturate(1.8) + brightness(1.1) boosts green chroma
+    let vibrant = fb.get_pixel(65, 80);
+    assert!(
+        vibrant.g > 135 && vibrant.g > vibrant.r + 70,
+        "Vibrancy saturate(1.8)+brightness(1.1) must boost teal chroma, got {:?}",
+        vibrant
+    );
 }

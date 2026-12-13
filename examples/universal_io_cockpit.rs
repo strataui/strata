@@ -2,8 +2,8 @@
 //! Sensors, Native Notifications, Haptics, and 1-Click Vector PDF Export.
 
 use strata::hardware::{
-    DeadzoneConfig, HapticPattern, HapticsEngine, MockBleAdapter, MockSerialEndpoint,
-    SerialConfig, UUID_HEART_RATE_MEASUREMENT,
+    DeadzoneConfig, HapticPattern, HapticsEngine, MockBleAdapter, MockSerialEndpoint, SerialConfig,
+    UUID_HEART_RATE_MEASUREMENT,
 };
 use strata::media::{use_camera, CameraConfig};
 use strata::platform::{
@@ -49,7 +49,10 @@ fn main() {
     gcs.write(b"HEARTBEAT_TX");
     let mut rx = [0u8; 32];
     let n = uav.read(&mut rx);
-    println!("UART loopback received: {}", String::from_utf8_lossy(&rx[..n]));
+    println!(
+        "UART loopback received: {}",
+        String::from_utf8_lossy(&rx[..n])
+    );
 
     // 4. BLE GATT Heart Rate Monitor bridged cleanly into `strata::device::use_heart_rate()`
     let ble = MockBleAdapter::with_demo_heart_rate_monitor();

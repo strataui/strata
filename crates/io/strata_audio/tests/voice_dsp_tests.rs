@@ -392,7 +392,10 @@ fn test_dynamics_agc_limiter_gate_deesser_eq_and_voice_pipeline() {
     let before = rms(&tone[1024..]);
     eq.process_in_place(&mut tone);
     let after = rms(&tone[1024..]);
-    assert!(after > before * 1.7, "ParametricEq boost failed: {after} vs {before}");
+    assert!(
+        after > before * 1.7,
+        "ParametricEq boost failed: {after} vs {before}"
+    );
 
     // 6. Unified VoicePipeline end-to-end latency < 10 ms and finite clean output
     let mut pipe = VoicePipeline::new(VoicePipelineConfig::telephony(sr));

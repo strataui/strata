@@ -633,7 +633,10 @@ fn test_percentage_max_height_on_overflow_y_auto_preserves_intrinsic_and_clamps_
         definite_parent.children[1].geometry.border_box.height, 240.0,
         "tall content inside 300px CB with max-h-[80%] must clamp to 240px, not collapse to 0"
     );
-    assert_eq!(definite_parent.children[1].geometry.scroll_bounds.height, 500.0);
+    assert_eq!(
+        definite_parent.children[1].geometry.scroll_bounds.height,
+        500.0
+    );
     assert_eq!(definite_parent.children[1].geometry.max_scroll().y, 260.0);
 
     // Case B: Indefinite / zero-height relative wrapper (only absolute child) with max-h-[80%]:

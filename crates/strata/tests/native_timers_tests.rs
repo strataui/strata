@@ -336,7 +336,11 @@ fn gtk_launch_with_frame_runs_10ms_interval_and_reinvokes_root() {
             FrameOutcome::Unchanged
         },
     );
-    assert!(phase3_res.is_ok(), "GTK signal wakeup test failed: {:?}", phase3_res);
+    assert!(
+        phase3_res.is_ok(),
+        "GTK signal wakeup test failed: {:?}",
+        phase3_res
+    );
     assert!(
         sig_root_calls.get() >= 3,
         "initial build + Signal::set + mark_dirty with FrameOutcome::Unchanged must trigger rebuilds, got {} root calls",
@@ -348,12 +352,7 @@ fn gtk_launch_with_frame_runs_10ms_interval_and_reinvokes_root() {
 fn native_animation_tick_rebuilds_on_programmatic_signal_and_mark_dirty() {
     let _ = strata_dom::reactive::take_dirty_signals();
     let sig = Signal::new(1i32);
-    let mut rt = AppRuntime::from_root(
-        || counter_view(sig.get() as usize),
-        200.0,
-        100.0,
-        1.0,
-    );
+    let mut rt = AppRuntime::from_root(|| counter_view(sig.get() as usize), 200.0, 100.0, 1.0);
     let _ = strata_dom::reactive::take_dirty_signals();
 
     let mut compositor = strata_render::SwapchainCompositor::new(200, 100, 1.0);
@@ -433,4 +432,3 @@ fn frame_outcome_repaint_canvas_3d_marks_viewport_without_dom_rebuild() {
     );
     assert_eq!(rt.compiles_skipped(), baseline_skipped + 1);
 }
-

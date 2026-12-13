@@ -154,8 +154,10 @@ pub(crate) fn decode_local_file_uri(src: &str) -> Option<std::path::PathBuf> {
 #[derive(Default)]
 struct ImageResourceCache {
     tick: u64,
-    file_entries:
-        std::collections::HashMap<(std::path::PathBuf, u64, u128), (u64, strata_layout::ImageResource)>,
+    file_entries: std::collections::HashMap<
+        (std::path::PathBuf, u64, u128),
+        (u64, strata_layout::ImageResource),
+    >,
     data_entries: std::collections::HashMap<String, (u64, strata_layout::ImageResource)>,
 }
 
@@ -233,7 +235,8 @@ pub(crate) fn load_img_resource(src: &str) -> Option<strata_layout::ImageResourc
             height,
         };
         IMAGE_RESOURCE_CACHE.with(|cell| {
-            cell.borrow_mut().insert_data(trimmed.to_string(), res.clone());
+            cell.borrow_mut()
+                .insert_data(trimmed.to_string(), res.clone());
         });
         return Some(res);
     }
@@ -394,6 +397,295 @@ impl AppRuntime {
     )
     }
 
+    /// Parses an SVG `url(#id)` paint reference (supporting optional quotes and fallback color).
+    fn parse_svg_url_ref(value: &str) -> Option<(String, Option<strata_style::types::Color>)> {
+        let trimmed = value.trim();
+        let rest = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url(") {
+            &trimmed[4..]
+        } else {
+            return None;
+        };
+        let close_idx = rest.find(')')?;
+        let raw_inner = rest[..close_idx].trim();
+        let unquoted = raw_inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                raw_inner
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(raw_inner)
+            .trim();
+        let id = unquoted.strip_prefix('#')?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let trailing = rest[close_idx + 1..].trim();
+        let fallback = if trailing.is_empty() || trailing.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Self::parse_svg_color_attr(trailing)
+        };
+        Some((id.to_string(), fallback))
+    }
+
+    fn parse_svg_gradient_coord(
+        value: &str,
+        units: strata_layout::SvgGradientUnits,
+        axis_extent: f32,
+    ) -> Option<f32> {
+        let trimmed = value.trim();
+        if let Some(pct_str) = trimmed.strip_suffix('%') {
+            let pct = pct_str.trim().parse::<f32>().ok()?;
+            let frac = pct / 100.0;
+            Some(match units {
+                strata_layout::SvgGradientUnits::ObjectBoundingBox => frac,
+                strata_layout::SvgGradientUnits::UserSpaceOnUse => frac * axis_extent,
+            })
+        } else {
+            trimmed.trim_end_matches("px").trim().parse::<f32>().ok()
+        }
+    }
+
+    fn parse_svg_stop_offset(value: &str) -> Option<f32> {
+        let trimmed = value.trim();
+        if let Some(pct_str) = trimmed.strip_suffix('%') {
+            let pct = pct_str.trim().parse::<f32>().ok()?;
+            Some((pct / 100.0).clamp(0.0, 1.0))
+        } else {
+            let v = trimmed.parse::<f32>().ok()?;
+            Some(v.clamp(0.0, 1.0))
+        }
+    }
+
+    fn collect_svg_gradient_stops(
+        children: &[NodeBlueprint],
+        parent_color: strata_style::types::Color,
+        stops: &mut Vec<strata_layout::SvgGradientStop>,
+    ) {
+        for child in children {
+            match child {
+                NodeBlueprint::Element {
+                    tag: Tag::Custom(name),
+                    attributes,
+                    ..
+                } if name.eq_ignore_ascii_case("stop") => {
+                    let mut offset = 0.0f32;
+                    let mut stop_color = strata_style::types::Color::rgba(0, 0, 0, 255);
+                    let mut stop_opacity = 1.0f32;
+                    for attr in attributes {
+                        if let strata_dom::Attribute::Property { key, value } = attr {
+                            match key.as_str() {
+                                "offset" => {
+                                    if let Some(o) = Self::parse_svg_stop_offset(value) {
+                                        offset = o;
+                                    }
+                                }
+                                "stop-color" | "stopColor" => {
+                                    let v = value.trim();
+                                    if v.eq_ignore_ascii_case("currentcolor") {
+                                        stop_color = parent_color;
+                                    } else if let Some(c) = Self::parse_svg_color_attr(v) {
+                                        stop_color = c;
+                                    }
+                                }
+                                "stop-opacity" | "stopOpacity" => {
+                                    if let Ok(op) = value.trim().parse::<f32>() {
+                                        stop_opacity = op.clamp(0.0, 1.0);
+                                    }
+                                }
+                                "style" => {
+                                    for decl in value.split(';') {
+                                        if let Some((prop, val)) = decl.split_once(':') {
+                                            let p = prop.trim();
+                                            let v = val.trim();
+                                            if p.eq_ignore_ascii_case("stop-color") {
+                                                if v.eq_ignore_ascii_case("currentcolor") {
+                                                    stop_color = parent_color;
+                                                } else if let Some(c) =
+                                                    Self::parse_svg_color_attr(v)
+                                                {
+                                                    stop_color = c;
+                                                }
+                                            } else if p.eq_ignore_ascii_case("stop-opacity") {
+                                                if let Ok(op) = v.parse::<f32>() {
+                                                    stop_opacity = op.clamp(0.0, 1.0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let final_a = (stop_color.a() * stop_opacity).clamp(0.0, 1.0);
+                    stops.push(strata_layout::SvgGradientStop {
+                        offset,
+                        color: strata_style::types::Color::from_f32(
+                            stop_color.r(),
+                            stop_color.g(),
+                            stop_color.b(),
+                            final_a,
+                        ),
+                    });
+                }
+                NodeBlueprint::Fragment(inner) => {
+                    Self::collect_svg_gradient_stops(inner, parent_color, stops);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_svg_gradients_from_blueprint(
+        blueprint: &NodeBlueprint,
+        default_view_box: (f32, f32),
+        parent_color: strata_style::types::Color,
+        out: &mut std::collections::HashMap<String, strata_layout::SvgLinearGradient>,
+        href_links: &mut Vec<(String, String)>,
+    ) {
+        match blueprint {
+            NodeBlueprint::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if let Tag::Custom(name) = tag {
+                    if name.eq_ignore_ascii_case("lineargradient") {
+                        let mut id: Option<String> = None;
+                        let mut units = strata_layout::SvgGradientUnits::ObjectBoundingBox;
+                        let mut spread = strata_layout::SvgSpreadMethod::Pad;
+                        let mut raw_x1: Option<&str> = None;
+                        let mut raw_y1: Option<&str> = None;
+                        let mut raw_x2: Option<&str> = None;
+                        let mut raw_y2: Option<&str> = None;
+                        let mut href: Option<String> = None;
+
+                        for attr in attributes {
+                            if let strata_dom::Attribute::Property { key, value } = attr {
+                                match key.as_str() {
+                                    "id" => {
+                                        let trimmed = value.trim();
+                                        if !trimmed.is_empty() {
+                                            id = Some(trimmed.to_string());
+                                        }
+                                    }
+                                    "gradientUnits" | "gradient-units" => {
+                                        if value.trim().eq_ignore_ascii_case("userspaceonuse") {
+                                            units = strata_layout::SvgGradientUnits::UserSpaceOnUse;
+                                        } else {
+                                            units =
+                                                strata_layout::SvgGradientUnits::ObjectBoundingBox;
+                                        }
+                                    }
+                                    "spreadMethod" | "spread-method" => {
+                                        let v = value.trim();
+                                        if v.eq_ignore_ascii_case("reflect") {
+                                            spread = strata_layout::SvgSpreadMethod::Reflect;
+                                        } else if v.eq_ignore_ascii_case("repeat") {
+                                            spread = strata_layout::SvgSpreadMethod::Repeat;
+                                        } else {
+                                            spread = strata_layout::SvgSpreadMethod::Pad;
+                                        }
+                                    }
+                                    "x1" => raw_x1 = Some(value.as_str()),
+                                    "y1" => raw_y1 = Some(value.as_str()),
+                                    "x2" => raw_x2 = Some(value.as_str()),
+                                    "y2" => raw_y2 = Some(value.as_str()),
+                                    "href" | "xlink:href" => {
+                                        if let Some(target) = value.trim().strip_prefix('#') {
+                                            if !target.is_empty() {
+                                                href = Some(target.to_string());
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        if let Some(grad_id) = id {
+                            let default_x2 = match units {
+                                strata_layout::SvgGradientUnits::ObjectBoundingBox => 1.0,
+                                strata_layout::SvgGradientUnits::UserSpaceOnUse => {
+                                    default_view_box.0
+                                }
+                            };
+                            let x1 = raw_x1
+                                .and_then(|v| {
+                                    Self::parse_svg_gradient_coord(v, units, default_view_box.0)
+                                })
+                                .unwrap_or(0.0);
+                            let y1 = raw_y1
+                                .and_then(|v| {
+                                    Self::parse_svg_gradient_coord(v, units, default_view_box.1)
+                                })
+                                .unwrap_or(0.0);
+                            let x2 = raw_x2
+                                .and_then(|v| {
+                                    Self::parse_svg_gradient_coord(v, units, default_view_box.0)
+                                })
+                                .unwrap_or(default_x2);
+                            let y2 = raw_y2
+                                .and_then(|v| {
+                                    Self::parse_svg_gradient_coord(v, units, default_view_box.1)
+                                })
+                                .unwrap_or(0.0);
+
+                            let mut stops = Vec::new();
+                            Self::collect_svg_gradient_stops(children, parent_color, &mut stops);
+                            stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+
+                            if stops.is_empty() {
+                                if let Some(target_id) = href {
+                                    href_links.push((grad_id.clone(), target_id));
+                                }
+                            }
+
+                            out.insert(
+                                grad_id,
+                                strata_layout::SvgLinearGradient {
+                                    x1,
+                                    y1,
+                                    x2,
+                                    y2,
+                                    units,
+                                    spread,
+                                    stops,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                }
+                for child in children {
+                    Self::collect_svg_gradients_from_blueprint(
+                        child,
+                        default_view_box,
+                        parent_color,
+                        out,
+                        href_links,
+                    );
+                }
+            }
+            NodeBlueprint::Fragment(children) => {
+                for child in children {
+                    Self::collect_svg_gradients_from_blueprint(
+                        child,
+                        default_view_box,
+                        parent_color,
+                        out,
+                        href_links,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Helper function to extract all SVG vector shapes from a blueprint hierarchy.
     pub(crate) fn collect_svg_items_from_blueprint(
         blueprint: &NodeBlueprint,
@@ -407,11 +699,31 @@ impl AppRuntime {
         inherited_fill_rule: strata_layout::FillRule,
         parent_color: strata_style::types::Color,
     ) -> Vec<strata_layout::SvgItem> {
+        let mut gradients = std::collections::HashMap::new();
+        let mut href_links = Vec::new();
+        Self::collect_svg_gradients_from_blueprint(
+            blueprint,
+            default_view_box,
+            parent_color,
+            &mut gradients,
+            &mut href_links,
+        );
+        for (grad_id, target_id) in href_links {
+            if let Some(target_stops) = gradients.get(&target_id).map(|g| g.stops.clone()) {
+                if let Some(grad) = gradients.get_mut(&grad_id) {
+                    if grad.stops.is_empty() {
+                        grad.stops = target_stops;
+                    }
+                }
+            }
+        }
         Self::collect_svg_items_with_transform(
             blueprint,
             default_view_box,
             inherited_stroke,
             inherited_fill,
+            None,
+            None,
             false,
             false,
             inherited_stroke_width,
@@ -421,6 +733,7 @@ impl AppRuntime {
             inherited_fill_rule,
             parent_color,
             (0.0, default_view_box.0 * 0.5, default_view_box.1 * 0.5),
+            &gradients,
         )
     }
 
@@ -430,6 +743,8 @@ impl AppRuntime {
         default_view_box: (f32, f32),
         inherited_stroke: Option<strata_style::types::Color>,
         inherited_fill: Option<strata_style::types::Color>,
+        inherited_stroke_gradient: Option<strata_layout::SvgLinearGradient>,
+        inherited_fill_gradient: Option<strata_layout::SvgLinearGradient>,
         inherited_stroke_is_current: bool,
         inherited_fill_is_current: bool,
         inherited_stroke_width: f32,
@@ -439,6 +754,7 @@ impl AppRuntime {
         inherited_fill_rule: strata_layout::FillRule,
         parent_color: strata_style::types::Color,
         inherited_rotation: (f32, f32, f32),
+        gradients: &std::collections::HashMap<String, strata_layout::SvgLinearGradient>,
     ) -> Vec<strata_layout::SvgItem> {
         let mut items = Vec::new();
         match blueprint {
@@ -448,9 +764,28 @@ impl AppRuntime {
                 children,
                 ..
             } => {
+                // Skip non-rendering definition & metadata subtrees (<defs>, <linearGradient>, <stop>, etc.)
+                if let Tag::Custom(name) = tag {
+                    if name.eq_ignore_ascii_case("defs")
+                        || name.eq_ignore_ascii_case("lineargradient")
+                        || name.eq_ignore_ascii_case("radialgradient")
+                        || name.eq_ignore_ascii_case("stop")
+                        || name.eq_ignore_ascii_case("title")
+                        || name.eq_ignore_ascii_case("desc")
+                        || name.eq_ignore_ascii_case("metadata")
+                        || name.eq_ignore_ascii_case("clippath")
+                        || name.eq_ignore_ascii_case("mask")
+                        || name.eq_ignore_ascii_case("pattern")
+                    {
+                        return items;
+                    }
+                }
+
                 let mut d = None;
                 let mut stroke = inherited_stroke;
                 let mut fill = inherited_fill;
+                let mut stroke_gradient = inherited_stroke_gradient;
+                let mut fill_gradient = inherited_fill_gradient;
                 let mut stroke_is_current = inherited_stroke_is_current;
                 let mut fill_is_current = inherited_fill_is_current;
                 let mut stroke_width = inherited_stroke_width;
@@ -506,27 +841,53 @@ impl AppRuntime {
                             "d" => d = Some(value.clone()),
                             "stroke" => {
                                 let v = value.trim();
-                                if v.eq_ignore_ascii_case("currentcolor") {
+                                if let Some((id, fallback)) = Self::parse_svg_url_ref(v) {
+                                    if let Some(grad) = gradients.get(&id) {
+                                        stroke_gradient = Some(grad.clone());
+                                        stroke = None;
+                                        stroke_is_current = false;
+                                    } else {
+                                        stroke_gradient = None;
+                                        stroke = fallback;
+                                        stroke_is_current = false;
+                                    }
+                                } else if v.eq_ignore_ascii_case("currentcolor") {
                                     stroke = Some(parent_color);
+                                    stroke_gradient = None;
                                     stroke_is_current = true;
                                 } else if v.eq_ignore_ascii_case("none") {
                                     stroke = None;
+                                    stroke_gradient = None;
                                     stroke_is_current = false;
                                 } else if let Some(c) = Self::parse_svg_color_attr(v) {
                                     stroke = Some(c);
+                                    stroke_gradient = None;
                                     stroke_is_current = false;
                                 }
                             }
                             "fill" => {
                                 let v = value.trim();
-                                if v.eq_ignore_ascii_case("currentcolor") {
+                                if let Some((id, fallback)) = Self::parse_svg_url_ref(v) {
+                                    if let Some(grad) = gradients.get(&id) {
+                                        fill_gradient = Some(grad.clone());
+                                        fill = None;
+                                        fill_is_current = false;
+                                    } else {
+                                        fill_gradient = None;
+                                        fill = fallback;
+                                        fill_is_current = false;
+                                    }
+                                } else if v.eq_ignore_ascii_case("currentcolor") {
                                     fill = Some(parent_color);
+                                    fill_gradient = None;
                                     fill_is_current = true;
                                 } else if v.eq_ignore_ascii_case("none") {
                                     fill = None;
+                                    fill_gradient = None;
                                     fill_is_current = false;
                                 } else if let Some(c) = Self::parse_svg_color_attr(v) {
                                     fill = Some(c);
+                                    fill_gradient = None;
                                     fill_is_current = false;
                                 }
                             }
@@ -637,7 +998,8 @@ impl AppRuntime {
                                 }
                             }
                             "font-weight" | "fontWeight" => {
-                                text_font_weight = match value.trim().to_ascii_lowercase().as_str() {
+                                text_font_weight = match value.trim().to_ascii_lowercase().as_str()
+                                {
                                     "bold" | "700" | "800" | "900" => {
                                         strata_style::types::FontWeight::Bold
                                     }
@@ -693,6 +1055,8 @@ impl AppRuntime {
                             }),
                             stroke_color: stroke,
                             fill_color: resolved_fill,
+                            fill_gradient: fill_gradient.clone(),
+                            stroke_gradient: stroke_gradient.clone(),
                             stroke_is_current_color: stroke_is_current,
                             fill_is_current_color: resolved_is_current,
                             stroke_width,
@@ -709,6 +1073,8 @@ impl AppRuntime {
                         text: None,
                         stroke_color: stroke,
                         fill_color: fill,
+                        fill_gradient: fill_gradient.clone(),
+                        stroke_gradient: stroke_gradient.clone(),
                         stroke_is_current_color: stroke_is_current,
                         fill_is_current_color: fill_is_current,
                         stroke_width,
@@ -725,6 +1091,8 @@ impl AppRuntime {
                             text: None,
                             stroke_color: stroke,
                             fill_color: fill,
+                            fill_gradient: fill_gradient.clone(),
+                            stroke_gradient: stroke_gradient.clone(),
                             stroke_is_current_color: stroke_is_current,
                             fill_is_current_color: fill_is_current,
                             stroke_width,
@@ -736,12 +1104,19 @@ impl AppRuntime {
                         });
                     }
                 } else if has_line {
+                    let has_explicit_stroke = stroke.is_some() || stroke_gradient.is_some();
                     items.push(strata_layout::SvgItem {
                         path_data: format!("M {} {} L {} {}", x1, y1, x2, y2),
                         text: None,
-                        stroke_color: stroke.or(Some(parent_color)),
+                        stroke_color: if has_explicit_stroke {
+                            stroke
+                        } else {
+                            Some(parent_color)
+                        },
                         fill_color: None,
-                        stroke_is_current_color: stroke_is_current || stroke.is_none(),
+                        fill_gradient: None,
+                        stroke_gradient: stroke_gradient.clone(),
+                        stroke_is_current_color: stroke_is_current || !has_explicit_stroke,
                         fill_is_current_color: false,
                         stroke_width,
                         stroke_linecap,
@@ -758,6 +1133,8 @@ impl AppRuntime {
                         text: None,
                         stroke_color: stroke,
                         fill_color: fill,
+                        fill_gradient: fill_gradient.clone(),
+                        stroke_gradient: stroke_gradient.clone(),
                         stroke_is_current_color: stroke_is_current,
                         fill_is_current_color: fill_is_current,
                         stroke_width,
@@ -775,6 +1152,8 @@ impl AppRuntime {
                         text: None,
                         stroke_color: stroke,
                         fill_color: fill,
+                        fill_gradient: fill_gradient.clone(),
+                        stroke_gradient: stroke_gradient.clone(),
                         stroke_is_current_color: stroke_is_current,
                         fill_is_current_color: fill_is_current,
                         stroke_width,
@@ -816,6 +1195,8 @@ impl AppRuntime {
                         text: None,
                         stroke_color: stroke,
                         fill_color: fill,
+                        fill_gradient: fill_gradient.clone(),
+                        stroke_gradient: stroke_gradient.clone(),
                         stroke_is_current_color: stroke_is_current,
                         fill_is_current_color: fill_is_current,
                         stroke_width,
@@ -834,6 +1215,8 @@ impl AppRuntime {
                         default_view_box,
                         stroke,
                         fill,
+                        stroke_gradient.clone(),
+                        fill_gradient.clone(),
                         stroke_is_current,
                         fill_is_current,
                         stroke_width,
@@ -843,6 +1226,7 @@ impl AppRuntime {
                         fill_rule,
                         parent_color,
                         rotation,
+                        gradients,
                     );
                     items.extend(child_items);
                 }
@@ -854,6 +1238,8 @@ impl AppRuntime {
                         default_view_box,
                         inherited_stroke,
                         inherited_fill,
+                        inherited_stroke_gradient.clone(),
+                        inherited_fill_gradient.clone(),
                         inherited_stroke_is_current,
                         inherited_fill_is_current,
                         inherited_stroke_width,
@@ -863,6 +1249,7 @@ impl AppRuntime {
                         inherited_fill_rule,
                         parent_color,
                         inherited_rotation,
+                        gradients,
                     );
                     items.extend(child_items);
                 }

@@ -111,7 +111,11 @@ impl KeyChord {
             return "space".to_string();
         }
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "space" | "spacebar" if raw == " " || raw.eq_ignore_ascii_case("space") || raw.eq_ignore_ascii_case("spacebar") => {
+            "" | "space" | "spacebar"
+                if raw == " "
+                    || raw.eq_ignore_ascii_case("space")
+                    || raw.eq_ignore_ascii_case("spacebar") =>
+            {
                 "space".to_string()
             }
             "esc" | "escape" => "escape".to_string(),
@@ -409,9 +413,7 @@ pub fn use_clipboard() -> ClipboardHandle {
 mod tests {
     use super::*;
     use crate::events::{Event, EventType};
-    use crate::reactive::{
-        reset_component_hooks, with_root_component_scope, ComponentScopeGuard,
-    };
+    use crate::reactive::{reset_component_hooks, with_root_component_scope, ComponentScopeGuard};
 
     #[test]
     fn test_component_use_cursor_does_not_leak_cursor_requests_across_rerenders_or_unmount() {
@@ -451,7 +453,9 @@ mod tests {
         GLOBAL_POINTER_UP_LISTENERS.with(|l| l.borrow_mut().clear());
         GLOBAL_POINTER_CANCEL_LISTENERS.with(|l| l.borrow_mut().clear());
 
-        let log = Rc::new(RefCell::new(Vec::<(&'static str, f64, Option<String>)>::new()));
+        let log = Rc::new(RefCell::new(
+            Vec::<(&'static str, f64, Option<String>)>::new(),
+        ));
 
         // 1. Unscoped RAII registration unregisters immediately on drop
         {
@@ -480,7 +484,9 @@ mod tests {
 
         assert!(!has_global_pointer_up_listeners());
         assert!(!has_global_pointer_cancel_listeners());
-        assert!(!dispatch_global_pointer_up(&Event::new(EventType::PointerUp)));
+        assert!(!dispatch_global_pointer_up(&Event::new(
+            EventType::PointerUp
+        )));
         assert!(!dispatch_global_pointer_cancel(&Event::new(
             EventType::PointerCancel
         )));
@@ -532,4 +538,3 @@ mod tests {
         );
     }
 }
-

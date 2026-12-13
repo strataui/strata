@@ -721,7 +721,9 @@ fn test_generic_component_option_string_defaults_and_spread() {
     assert!(debug_empty.contains("List"));
 
     // 3. JSX `{..props}` spread on component (later props override earlier spread, and spread overrides earlier defaults)
-    let base = SpreadCard::builder().title("Base Title").subtitle("Base Sub");
+    let base = SpreadCard::builder()
+        .title("Base Title")
+        .subtitle("Base Sub");
     let v_override = rsx! {
         <SpreadCard {..base} title="Override Title" />
     };
@@ -756,7 +758,12 @@ fn test_generic_component_option_string_defaults_and_spread() {
             .collect();
         assert_eq!(
             pairs,
-            vec![("id", "root"), ("data-a", "1"), ("data-b", "2"), ("data-c", "3")]
+            vec![
+                ("id", "root"),
+                ("data-a", "1"),
+                ("data-b", "2"),
+                ("data-c", "3")
+            ]
         );
     } else {
         panic!("Expected Element");
@@ -932,8 +939,16 @@ fn test_component_scoped_hooks_context_and_error_boundary() {
 
     // Mutate only the first sibling's state via WriteSignal
     captured_setters.borrow()[0].set(42);
-    assert_eq!(effect_runs.get(), 3, "tracked effect must re-run on signal write");
-    assert_eq!(cleanup_count.get(), 1, "prior effect cleanup must run before re-execution");
+    assert_eq!(
+        effect_runs.get(),
+        3,
+        "tracked effect must re-run on signal write"
+    );
+    assert_eq!(
+        cleanup_count.get(),
+        1,
+        "prior effect cleanup must run before re-execution"
+    );
 
     // Render 2 (same dep_ver=1): state persists (42 vs 10), memo updates (84 vs 20),
     // use_id & use_callback pointer identity stay identical, no duplicate effects!
@@ -957,11 +972,25 @@ fn test_component_scoped_hooks_context_and_error_boundary() {
         captured_cb_ptrs.clone(),
     );
     let d2 = format!("{:?}", v2.root);
-    assert!(d2.contains("\"42\"") && d2.contains("\"84\""), "first persisted: {d2}");
-    assert!(d2.contains("\"10\"") && d2.contains("\"20\""), "second independent: {d2}");
+    assert!(
+        d2.contains("\"42\"") && d2.contains("\"84\""),
+        "first persisted: {d2}"
+    );
+    assert!(
+        d2.contains("\"10\"") && d2.contains("\"20\""),
+        "second independent: {d2}"
+    );
     assert_eq!(mount_count.get(), 2, "must not remount");
-    assert_eq!(effect_runs.get(), 3, "must not register duplicate effects on re-render");
-    assert_eq!(deps_runs.get(), 2, "unchanged deps must not re-run use_effect_with_deps");
+    assert_eq!(
+        effect_runs.get(),
+        3,
+        "must not register duplicate effects on re-render"
+    );
+    assert_eq!(
+        deps_runs.get(),
+        2,
+        "unchanged deps must not re-run use_effect_with_deps"
+    );
     assert_eq!(captured_ids.borrow()[0], first_id_r1);
     assert_eq!(captured_cb_ptrs.borrow()[0], first_cb_r1);
 
@@ -982,9 +1011,21 @@ fn test_component_scoped_hooks_context_and_error_boundary() {
         captured_ids.clone(),
         captured_cb_ptrs.clone(),
     );
-    assert_eq!(cleanup_count.get(), 2, "unmounted sibling effect cleanup must run");
-    assert_eq!(deps_runs.get(), 3, "first sibling deps effect re-runs on dep change");
-    assert_eq!(deps_cleanups.get(), 2, "both first (dep change) and second (unmount) deps cleanups run");
+    assert_eq!(
+        cleanup_count.get(),
+        2,
+        "unmounted sibling effect cleanup must run"
+    );
+    assert_eq!(
+        deps_runs.get(),
+        3,
+        "first sibling deps effect re-runs on dep change"
+    );
+    assert_eq!(
+        deps_cleanups.get(),
+        2,
+        "both first (dep change) and second (unmount) deps cleanups run"
+    );
     assert_ne!(captured_cb_ptrs.borrow()[0], first_cb_r1);
 
     // Context default value outside provider
@@ -1148,10 +1189,7 @@ fn test_component_non_option_default_empty_values_and_prop_default_attrs() {
 }
 
 #[component]
-fn TypedEventButton(
-    label: String,
-    onclick: Option<Rc<dyn Fn(strata_dom::Event)>>,
-) -> View {
+fn TypedEventButton(label: String, onclick: Option<Rc<dyn Fn(strata_dom::Event)>>) -> View {
     if let Some(cb) = onclick {
         rsx! { <button onclick={cb}>{label}</button> }
     } else {
@@ -1312,12 +1350,19 @@ fn test_component_children_view_and_node_blueprint_support() {
     };
     if let NodeBlueprint::Element { children, .. } = &v_multi.root {
         assert_eq!(children.len(), 2);
-        if let NodeBlueprint::Element { children: body_children, .. } = &children[1] {
+        if let NodeBlueprint::Element {
+            children: body_children,
+            ..
+        } = &children[1]
+        {
             assert_eq!(body_children.len(), 1);
             if let NodeBlueprint::Fragment(inner) = &body_children[0] {
                 assert_eq!(inner.len(), 2);
             } else {
-                panic!("Expected Fragment for 2 children in View, got {:?}", body_children[0]);
+                panic!(
+                    "Expected Fragment for 2 children in View, got {:?}",
+                    body_children[0]
+                );
             }
         } else {
             panic!("Expected .body Element");
@@ -1329,7 +1374,11 @@ fn test_component_children_view_and_node_blueprint_support() {
     // Omitted children on children: View defaults cleanly to NodeBlueprint::Empty
     let v_empty = rsx! { <ViewSlotCard title="Empty" /> };
     if let NodeBlueprint::Element { children, .. } = &v_empty.root {
-        if let NodeBlueprint::Element { children: body_children, .. } = &children[1] {
+        if let NodeBlueprint::Element {
+            children: body_children,
+            ..
+        } = &children[1]
+        {
             assert!(matches!(body_children.as_slice(), [NodeBlueprint::Empty]));
         } else {
             panic!("Expected .body Element");
@@ -1391,9 +1440,7 @@ fn test_component_macro_preserves_source_spans_in_body_and_defaults() {
     let attr_anchor_line = line!();
 
     #[component]
-    fn SpanProbe(
-        #[prop(default = line!())] default_line: u32,
-    ) -> View {
+    fn SpanProbe(#[prop(default = line!())] default_line: u32) -> View {
         let first_body_line = line!();
         let second_body_line = line!();
         let summary = format!("{default_line}:{first_body_line}:{second_body_line}");
@@ -1438,4 +1485,3 @@ fn test_component_macro_preserves_source_spans_in_body_and_defaults() {
         "consecutive lines in #[component] body must retain exact per-line spans"
     );
 }
-

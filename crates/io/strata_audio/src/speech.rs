@@ -224,12 +224,14 @@ impl SpeechRecognizer for MockSpeechRecognizer {
         if mono_samples.is_empty() {
             return None;
         }
-        let rms = (mono_samples.iter().map(|&s| s * s).sum::<f32>() / mono_samples.len() as f32)
-            .sqrt();
+        let rms =
+            (mono_samples.iter().map(|&s| s * s).sum::<f32>() / mono_samples.len() as f32).sqrt();
         self.accumulated_energy += rms;
         self.frames_seen += 1;
 
-        if self.frames_seen >= 2 && self.accumulated_energy > 0.05 && self.index < self.scripted.len()
+        if self.frames_seen >= 2
+            && self.accumulated_energy > 0.05
+            && self.index < self.scripted.len()
         {
             let text = self.scripted[self.index].clone();
             self.index += 1;

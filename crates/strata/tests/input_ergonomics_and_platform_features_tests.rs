@@ -457,29 +457,34 @@ fn test_focused_input_bubbles_keydown_and_honors_prevent_default_and_stop_propag
     let view = View::new(NodeBlueprint::element(
         Tag::Div,
         "w-[400px] h-[160px] p-4",
-        vec![Attribute::event_listener(EventType::KeyDown, move |e: Event| {
-            pk.borrow_mut().push(e.key);
-        })],
+        vec![Attribute::event_listener(
+            EventType::KeyDown,
+            move |e: Event| {
+                pk.borrow_mut().push(e.key);
+            },
+        )],
         vec![NodeBlueprint::element(
             Tag::Input,
             "w-[240px] h-[36px]",
             vec![
                 Attribute::property("id", "find-bar-input"),
                 Attribute::property("value", ""),
-                Attribute::event_listener(EventType::KeyDown, move |e: Event| match e.key.as_str() {
-                    "Escape" => {
-                        esc.set(true);
-                        e.prevent_default();
-                        e.stop_propagation();
-                    }
-                    "Enter" => {
-                        ent.set(true);
-                        e.prevent_default();
-                        e.stop_propagation();
-                    }
-                    _ => {
-                        // Prevent bubbling into outer editor, but allow native <input> editing!
-                        e.stop_propagation();
+                Attribute::event_listener(EventType::KeyDown, move |e: Event| {
+                    match e.key.as_str() {
+                        "Escape" => {
+                            esc.set(true);
+                            e.prevent_default();
+                            e.stop_propagation();
+                        }
+                        "Enter" => {
+                            ent.set(true);
+                            e.prevent_default();
+                            e.stop_propagation();
+                        }
+                        _ => {
+                            // Prevent bubbling into outer editor, but allow native <input> editing!
+                            e.stop_propagation();
+                        }
                     }
                 }),
                 Attribute::event_listener(EventType::Blur, move |_e: Event| {

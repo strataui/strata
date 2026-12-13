@@ -545,7 +545,10 @@ mod tests {
         assert_eq!(kids.len(), 5);
 
         assert_eq!(tree.nodes[&kids[0]].name.as_deref(), Some("Save Changes"));
-        assert_eq!(tree.nodes[&kids[1]].name.as_deref(), Some("Satellite Preview"));
+        assert_eq!(
+            tree.nodes[&kids[1]].name.as_deref(),
+            Some("Satellite Preview")
+        );
         assert_eq!(tree.nodes[&kids[2]].name.as_deref(), Some("Toggle Layers"));
         assert_eq!(tree.nodes[&kids[3]].name.as_deref(), Some("Reset Camera"));
         assert_eq!(tree.nodes[&kids[3]].description, None);
@@ -556,4 +559,3 @@ mod tests {
         );
     }
 }
-

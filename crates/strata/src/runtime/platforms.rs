@@ -75,9 +75,7 @@ where
                     .spatial_index
                     .rebuild(&runtime.root_blueprint, &runtime.layout_root);
                 let resize_fired = runtime.dispatch_resize_observers();
-                if resize_fired
-                    || (!signals_before && strata_dom::reactive::has_dirty_signals())
-                {
+                if resize_fired || (!signals_before && strata_dom::reactive::has_dirty_signals()) {
                     needs_rebuild = true;
                 }
                 runtime.mark_paint_dirty();
@@ -176,10 +174,7 @@ where
                     runtime.record_pending_click(btn_idx, *x, *y);
                     runtime.begin_window_drag_candidate(*x, *y);
                     let action = runtime.dispatch_pointer_down_action_with_button_and_modifiers(
-                        *x,
-                        *y,
-                        btn_idx,
-                        mods,
+                        *x, *y, btn_idx, mods,
                     );
                     if action.needs_rebuild() {
                         try_retained_canvas3d_redraw_only(
@@ -201,12 +196,8 @@ where
                 }
             } else if *button == strata_platform::MouseButton::Middle {
                 runtime.record_pending_click(btn_idx, *x, *y);
-                let action = runtime.dispatch_pointer_down_action_with_button_and_modifiers(
-                    *x,
-                    *y,
-                    btn_idx,
-                    mods,
-                );
+                let action = runtime
+                    .dispatch_pointer_down_action_with_button_and_modifiers(*x, *y, btn_idx, mods);
                 if action.needs_rebuild() {
                     try_retained_canvas3d_redraw_only(
                         runtime,
@@ -219,12 +210,8 @@ where
                     needs_redraw = true;
                 }
             } else if *button == strata_platform::MouseButton::Right {
-                let action = runtime.dispatch_pointer_down_action_with_button_and_modifiers(
-                    *x,
-                    *y,
-                    btn_idx,
-                    mods,
-                );
+                let action = runtime
+                    .dispatch_pointer_down_action_with_button_and_modifiers(*x, *y, btn_idx, mods);
                 if action.needs_rebuild() {
                     try_retained_canvas3d_redraw_only(
                         runtime,
@@ -502,13 +489,15 @@ impl NativeFramePresenter {
                 let dpr = window.scale_factor().max(1.0);
                 let phys_w = ((lw.max(1) as f32) * dpr).round().max(1.0) as u32;
                 let phys_h = ((lh.max(1) as f32) * dpr).round().max(1.0) as u32;
+                let transparent = config.uses_transparent_surface();
                 match unsafe {
-                    strata_platform::WgpuWindowPresenter::from_raw_handles(
+                    strata_platform::WgpuWindowPresenter::from_raw_handles_with_transparency(
                         wh,
                         dh,
                         phys_w,
                         phys_h,
                         config.present_mode,
+                        transparent,
                     )
                 } {
                     Ok(mut wgpu) => {
@@ -516,7 +505,7 @@ impl NativeFramePresenter {
                         return Self::Gpu {
                             wgpu: Box::new(wgpu),
                             software,
-                            transparent: config.transparent,
+                            transparent,
                         };
                     }
                     Err(err) => {
@@ -586,6 +575,9 @@ impl NativeFramePresenter {
                     runtime.mark_paint_dirty();
                 }
                 let _ = runtime.compile_display_list_if_dirty();
+                if runtime.poll_canvas2d_dirty() {
+                    let _ = runtime.repaint_canvas2d_in_place();
+                }
                 let clear = if *transparent {
                     [0.0, 0.0, 0.0, 0.0]
                 } else {
@@ -808,6 +800,14 @@ where
                         self.runtime.mark_viewport_3d_dirty();
                         needs_3d_repaint = true;
                     }
+                    FrameOutcome::RepaintCanvas2D => {
+                        self.runtime.mark_canvas2d_dirty();
+                    }
+                    FrameOutcome::RepaintCanvases => {
+                        self.runtime.mark_canvas2d_dirty();
+                        self.runtime.mark_viewport_3d_dirty();
+                        needs_3d_repaint = true;
+                    }
                     FrameOutcome::Unchanged => {}
                 }
                 self.next_frame_hook_at = now + interval;
@@ -824,9 +824,16 @@ where
             needs_rebuild = true;
             needs_redraw = true;
         }
+        if !needs_rebuild
+            && strata_dom::has_pending_focus_commands()
+            && self.runtime.flush_pending_focus_commands()
+        {
+            needs_redraw = true;
+        }
         if anim_changed || scroll_changed || caret_changed || tooltip_changed {
             needs_redraw = true;
         }
+        let needs_2d_canvas_repaint = self.runtime.poll_canvas2d_dirty();
         if self.runtime.poll_retained_3d_dirty() {
             needs_3d_repaint = true;
         }
@@ -857,7 +864,7 @@ where
                 &mut self.compositor,
                 false,
             );
-        } else if needs_3d_repaint {
+        } else if needs_2d_canvas_repaint || needs_3d_repaint {
             self.presenter.present_frame(
                 &mut self.window,
                 &mut self.runtime,
@@ -871,11 +878,8 @@ where
             self.last_applied_cursor = self.runtime.current_cursor;
         }
 
-        let due = launch::compute_next_wakeup(
-            &self.runtime,
-            frame_hook_due_in,
-            self.uncapped_present,
-        );
+        let due =
+            launch::compute_next_wakeup(&self.runtime, frame_hook_due_in, self.uncapped_present);
         (true, dirty_signals, due)
     }
 
@@ -1198,6 +1202,14 @@ where
                                 runtime.mark_viewport_3d_dirty();
                                 needs_3d_repaint = true;
                             }
+                            FrameOutcome::RepaintCanvas2D => {
+                                runtime.mark_canvas2d_dirty();
+                            }
+                            FrameOutcome::RepaintCanvases => {
+                                runtime.mark_canvas2d_dirty();
+                                runtime.mark_viewport_3d_dirty();
+                                needs_3d_repaint = true;
+                            }
                             FrameOutcome::Unchanged => {}
                         }
                         next_frame_hook_at = now + interval;
@@ -1218,9 +1230,16 @@ where
                     needs_rebuild = true;
                     needs_redraw = true;
                 }
+                if !needs_rebuild
+                    && strata_dom::has_pending_focus_commands()
+                    && runtime.flush_pending_focus_commands()
+                {
+                    needs_redraw = true;
+                }
                 if anim_changed || scroll_changed || caret_changed || tooltip_changed {
                     needs_redraw = true;
                 }
+                let needs_2d_canvas_repaint = runtime.poll_canvas2d_dirty();
                 if runtime.poll_retained_3d_dirty() {
                     needs_3d_repaint = true;
                 }
@@ -1287,7 +1306,7 @@ where
                             on_frame(info, &mut runtime);
                         }
                     }
-                } else if needs_3d_repaint {
+                } else if needs_2d_canvas_repaint || needs_3d_repaint {
                     presenter.present_frame(win, &mut runtime, &mut compositor, false);
                 }
 
@@ -1312,8 +1331,7 @@ where
         drain_pending_secondary_native_windows(&mut secondary_windows);
         let mut idx = 0usize;
         while idx < secondary_windows.len() {
-            let (alive, sec_dirty, sec_due) =
-                secondary_windows[idx].tick(broadcast_signal_dirty);
+            let (alive, sec_dirty, sec_due) = secondary_windows[idx].tick(broadcast_signal_dirty);
             if sec_dirty {
                 broadcast_signal_dirty = true;
             }

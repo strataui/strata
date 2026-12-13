@@ -16,16 +16,19 @@ fn test_rich_notification_builder_actions_replace_and_close_recorder() {
     let _ = take_recorded_notifications();
     let _ = take_closed_notification_ids();
 
-    let id1 = NotificationBuilder::new("System Battery Low", "20% remaining — power saver recommended")
-        .app_name("Strata Telemetry")
-        .subtitle("Telemetry Alert")
-        .urgency(NotificationUrgency::Critical)
-        .category("device.battery")
-        .timeout_ms(10_000)
-        .action("power_saver", "Enable Power Saver")
-        .action("dismiss", "Dismiss")
-        .send()
-        .unwrap();
+    let id1 = NotificationBuilder::new(
+        "System Battery Low",
+        "20% remaining — power saver recommended",
+    )
+    .app_name("Strata Telemetry")
+    .subtitle("Telemetry Alert")
+    .urgency(NotificationUrgency::Critical)
+    .category("device.battery")
+    .timeout_ms(10_000)
+    .action("power_saver", "Enable Power Saver")
+    .action("dismiss", "Dismiss")
+    .send()
+    .unwrap();
 
     let id2 = NotificationBuilder::new("System Battery Critical", "15% remaining")
         .replaces_id(id1)

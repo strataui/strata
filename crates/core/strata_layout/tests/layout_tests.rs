@@ -649,10 +649,12 @@ fn test_flex_wrapped_log_rows_clean_subtree_caches_preserved() {
 
     root.compute_layout(640.0, 480.0);
     assert!(root.children[1].children_layout_clean);
-    assert!(root.children[1].intrinsic_cache.get(Some(640.0)).is_some()
-        || root.children[1].intrinsic_cache.get(None).is_some()
-        || root.children[1].measure_cache[0].is_valid
-        || root.children[1].layout_cache.is_valid);
+    assert!(
+        root.children[1].intrinsic_cache.get(Some(640.0)).is_some()
+            || root.children[1].intrinsic_cache.get(None).is_some()
+            || root.children[1].measure_cache[0].is_valid
+            || root.children[1].layout_cache.is_valid
+    );
 
     // Mutate only row 0 to grow taller (causing rows 1..150 to shift down while remaining clean).
     root.children[0] = make_row(
@@ -698,4 +700,3 @@ fn test_flex_wrapped_log_rows_clean_subtree_caches_preserved() {
         );
     }
 }
-

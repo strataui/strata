@@ -139,7 +139,9 @@ pub fn html_fixture_to_blueprint(html: &str) -> NodeBlueprint {
     let mut rest = html;
     while let Some(s) = rest.find("<style") {
         let after_open = &rest[s..];
-        let Some(gt) = after_open.find('>') else { break };
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
         let content_start = &after_open[gt + 1..];
         let Some(end) = content_start.find("</style>") else {
             break;
@@ -233,12 +235,11 @@ pub fn html_fixture_to_blueprint(html: &str) -> NodeBlueprint {
                         "br" | "hr" | "img" | "input" | "meta" | "link"
                     );
                 if is_void {
-                    stack.last_mut().unwrap().children.push(NodeBlueprint::element(
-                        tag,
-                        classes,
-                        attrs,
-                        vec![],
-                    ));
+                    stack
+                        .last_mut()
+                        .unwrap()
+                        .children
+                        .push(NodeBlueprint::element(tag, classes, attrs, vec![]));
                 } else {
                     stack.push(Frame {
                         tag_name: name,

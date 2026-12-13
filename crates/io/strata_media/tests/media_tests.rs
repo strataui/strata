@@ -93,8 +93,14 @@ fn test_mock_screen_capture_and_av_clock_video_player_sync() {
     let mut clock = AvClock::new();
     clock.seek(Duration::from_millis(100));
     assert_eq!(clock.evaluate_frame(100_000), FrameSyncDecision::PresentNow);
-    assert_eq!(clock.evaluate_frame(150_000), FrameSyncDecision::WaitUs(50_000));
-    assert_eq!(clock.evaluate_frame(40_000), FrameSyncDecision::DropLateFrame);
+    assert_eq!(
+        clock.evaluate_frame(150_000),
+        FrameSyncDecision::WaitUs(50_000)
+    );
+    assert_eq!(
+        clock.evaluate_frame(40_000),
+        FrameSyncDecision::DropLateFrame
+    );
 
     // VideoPlayer playback & late-frame drop verification
     let mut player = VideoPlayer::new();
@@ -106,7 +112,9 @@ fn test_mock_screen_capture_and_av_clock_video_player_sync() {
     assert_eq!(p0.sequence, 1);
 
     // Jump forward by 100ms -> drops late intermediate frame(s) and catches up cleanly to frame 3 (~100ms)
-    let p3 = player.tick(Duration::from_millis(100)).expect("caught-up frame");
+    let p3 = player
+        .tick(Duration::from_millis(100))
+        .expect("caught-up frame");
     assert!(p3.pts_us >= 66_666);
     assert!(player.dropped_frames() >= 1);
     assert!(player.current_framebuffer().is_some());

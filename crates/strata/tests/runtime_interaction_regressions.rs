@@ -126,8 +126,16 @@ fn test_onclick_cancelled_on_drag_or_sibling_release_and_allows_child_wobble() {
         x: 102.0,
         y: 20.0,
     });
-    assert_eq!(a_clicks.get(), 0, "Sliding off Button A must not click Button A");
-    assert_eq!(b_clicks.get(), 0, "Releasing on Button B without pressing on it must not click Button B");
+    assert_eq!(
+        a_clicks.get(),
+        0,
+        "Sliding off Button A must not click Button A"
+    );
+    assert_eq!(
+        b_clicks.get(),
+        0,
+        "Releasing on Button B without pressing on it must not click Button B"
+    );
 
     // 3. Press on child span 1 (x=49) inside Button A, wobble 2px onto child span 2 (x=51) -> Button A clicks!
     rt.step_event(&PlatformEvent::MouseDown {
@@ -192,8 +200,14 @@ fn test_header_close_button_unmounts_on_mouse_up_without_stranding_capture() {
         x: 20.0,
         y: 20.0,
     });
-    assert!(!open_check.get(), "Close button onclick must fire on MouseUp");
-    assert!(!rt.is_mouse_down, "is_mouse_down must be cleared on MouseUp");
+    assert!(
+        !open_check.get(),
+        "Close button onclick must fire on MouseUp"
+    );
+    assert!(
+        !rt.is_mouse_down,
+        "is_mouse_down must be cleared on MouseUp"
+    );
     assert!(
         rt.pointer_capture_target.is_none(),
         "pointer capture must not be stranded after header unmount"
@@ -395,7 +409,10 @@ fn test_active_style_clears_cleanly_when_mouse_up_triggers_reconciled_update() {
             vec![
                 NodeBlueprint::element(
                     Tag::Button,
-                    vec!["w-[120px] h-[40px] bg-[#1e293b] hover:bg-[#334155] active:bg-[#0f172a]".to_string()],
+                    vec![
+                        "w-[120px] h-[40px] bg-[#1e293b] hover:bg-[#334155] active:bg-[#0f172a]"
+                            .to_string(),
+                    ],
                     vec![
                         Attribute::property("id", "press-btn"),
                         Attribute::event_listener(EventType::Click, move |_| {
@@ -895,7 +912,12 @@ fn test_controlled_focused_input_syncs_programmatic_value_clear_while_focused() 
         let on_sub_log = submitted.clone();
         View::new(NodeBlueprint::element(
             Tag::Div,
-            vec!["w-full".into(), "h-full".into(), "flex".into(), "flex-col".into()],
+            vec![
+                "w-full".into(),
+                "h-full".into(),
+                "flex".into(),
+                "flex-col".into(),
+            ],
             vec![],
             vec![
                 NodeBlueprint::element(
@@ -973,10 +995,7 @@ fn test_controlled_focused_input_syncs_programmatic_value_clear_while_focused() 
         let cur = controlled_val.borrow().clone();
         rt.update_view(build_view(&cur, &controlled_val, &submitted));
     }
-    assert_eq!(
-        rt.active_focus.as_ref().unwrap().state.text.get(),
-        "ping"
-    );
+    assert_eq!(rt.active_focus.as_ref().unwrap().state.text.get(), "ping");
     assert_eq!(
         rt.active_focus.as_ref().unwrap().state.cursor_index.get(),
         4
@@ -1381,7 +1400,9 @@ fn test_retained_canvas3d_preserves_isolated_boundary_and_patches_hud_in_place()
     let hit_cx = updated_hud_a.x + updated_hud_a.width * 0.5;
     let hit_cy = updated_hud_a.y + updated_hud_a.height * 0.5;
     assert!(
-        rt.spatial_index.query_entity_at_point(hit_cx, hit_cy).is_some(),
+        rt.spatial_index
+            .query_entity_at_point(hit_cx, hit_cy)
+            .is_some(),
         "SpatialIndex point query must hit the updated isolated HUD A"
     );
 
@@ -1441,4 +1462,3 @@ fn test_retained_canvas3d_preserves_isolated_boundary_and_patches_hud_in_place()
         "Changing an isolated boundary's z-index must fall back to full compile_display_list() to preserve stacking order"
     );
 }
-

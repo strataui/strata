@@ -178,7 +178,9 @@ fn test_wgpu_swapchain_presenter_gpu_2d_stencil_clips_and_hybrid_viewport() {
         gtk_gpu_2d_enabled, PresentMode, SurfaceConfig, SurfacePresenter, WgpuSwapchainPresenter,
     };
     use strata_render::scene3d::{RetainedCameraUniforms, RetainedScene3D};
-    use strata_render::{Canvas2DContext, CanvasLineCap, CanvasLineJoin, FrameBuffer, SwapchainFormat};
+    use strata_render::{
+        Canvas2DContext, CanvasLineCap, CanvasLineJoin, FrameBuffer, SwapchainFormat,
+    };
 
     let _ = gtk_gpu_2d_enabled();
     let cfg = SurfaceConfig {
@@ -288,7 +290,10 @@ fn test_wgpu_swapchain_presenter_gpu_2d_stencil_clips_and_hybrid_viewport() {
     );
 
     // Dashed StrokeRect dash on (25, 180) vs gap (38, 180)
-    assert!(px_bgra(25, 180)[2] > 180, "dash on pixel should be rose/red");
+    assert!(
+        px_bgra(25, 180)[2] > 180,
+        "dash on pixel should be rose/red"
+    );
     assert!(
         px_bgra(38, 180)[2] < 40,
         "dash gap must stay dark card background"
@@ -306,7 +311,9 @@ fn test_wgpu_swapchain_presenter_gpu_2d_stencil_clips_and_hybrid_viewport() {
     assert_eq!(swapchain.damage_clipped_frames, 1);
 
     let fb = FrameBuffer::new(240, 240);
-    swapchain.present(&fb, None).expect("SurfacePresenter::present");
+    swapchain
+        .present(&fb, None)
+        .expect("SurfacePresenter::present");
     assert_eq!(swapchain.presented_frames, 3);
     assert_eq!(swapchain.surface_size(), (240, 240));
 }

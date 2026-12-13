@@ -60,10 +60,7 @@ pub fn detect_audio_format(bytes: &[u8], hint_ext: Option<&str>) -> AudioCodecFo
 
 /// Decodes encoded audio bytes (WAV always supported; MP3/FLAC/OGG/AAC/MP4 under `codecs` feature)
 /// into a normalized floating-point [`AudioBuffer`].
-pub fn decode_audio_bytes(
-    bytes: &[u8],
-    hint_ext: Option<&str>,
-) -> Result<AudioBuffer, AudioError> {
+pub fn decode_audio_bytes(bytes: &[u8], hint_ext: Option<&str>) -> Result<AudioBuffer, AudioError> {
     let fmt = detect_audio_format(bytes, hint_ext);
     if fmt == AudioCodecFormat::Wav {
         return decode_wav_bytes(bytes);

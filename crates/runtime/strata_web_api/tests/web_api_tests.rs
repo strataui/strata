@@ -275,7 +275,10 @@ fn test_nmea_gpsd_geoclue_geoip_and_env_decoders() {
     assert!((c_ip2.latitude - 51.5074).abs() < 1e-4);
     assert!((c_ip2.longitude - (-0.1278)).abs() < 1e-4);
 
-    assert!(parse_ip_geolocation_json(r#"{"success":false,"latitude":10.0,"longitude":20.0}"#).is_none());
+    assert!(
+        parse_ip_geolocation_json(r#"{"success":false,"latitude":10.0,"longitude":20.0}"#)
+            .is_none()
+    );
     assert!(parse_ip_geolocation_json(r#"{"latitude":0.0,"longitude":0.0}"#).is_none());
 
     // 6. Env lat/lon parser
@@ -328,4 +331,3 @@ fn test_geolocation_os_provider_bridge_and_mock_precedence() {
 
     Geolocation::clear_os_provider();
 }
-

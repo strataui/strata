@@ -700,8 +700,7 @@ impl AppRuntime {
                     } else if let Some(scene_arc) =
                         strata_render::scene3d::extract_scene3d_arc_from_blueprint(blueprint)
                     {
-                        canvas_node.scene_3d =
-                            Some(strata_layout::ViewportSceneHandle(scene_arc));
+                        canvas_node.scene_3d = Some(strata_layout::ViewportSceneHandle(scene_arc));
                     }
                     Self::apply_portal_and_anchor_metadata(&mut canvas_node, tag, attributes);
                     return canvas_node;
@@ -1059,7 +1058,13 @@ impl AppRuntime {
                         style.position = strata_style::types::Position::Fixed;
                         return;
                     }
-                    "data-portal-anchor" | "anchor" | "position-anchor" if !v.is_empty() => {
+                    "data-portal-anchor"
+                    | "anchor"
+                    | "position-anchor"
+                    | "data-portal-anchor-x"
+                    | "data-portal-anchor-y"
+                        if !v.is_empty() =>
+                    {
                         style.position = strata_style::types::Position::Fixed;
                         return;
                     }
@@ -1090,6 +1095,8 @@ impl AppRuntime {
         let mut anchor_name: Option<String> = None;
         let mut is_portal_attr = false;
         let mut anchor_target: Option<String> = None;
+        let mut anchor_x_opt: Option<f32> = None;
+        let mut anchor_y_opt: Option<f32> = None;
         let mut placement_raw: Option<String> = None;
         let mut offset_opt: Option<f32> = None;
         let mut flip_opt: Option<bool> = None;
@@ -1126,6 +1133,20 @@ impl AppRuntime {
                     "data-portal-anchor" | "anchor" | "position-anchor" => {
                         if !v.is_empty() {
                             anchor_target = Some(v.to_string());
+                        }
+                    }
+                    "data-portal-anchor-x" => {
+                        if let Ok(parsed) = v.trim_end_matches("px").trim().parse::<f32>() {
+                            if parsed.is_finite() {
+                                anchor_x_opt = Some(parsed);
+                            }
+                        }
+                    }
+                    "data-portal-anchor-y" => {
+                        if let Ok(parsed) = v.trim_end_matches("px").trim().parse::<f32>() {
+                            if parsed.is_finite() {
+                                anchor_y_opt = Some(parsed);
+                            }
                         }
                     }
                     "data-portal-placement" | "placement" | "position-area" | "inset-area" => {
@@ -1188,22 +1209,46 @@ impl AppRuntime {
             }
         }
 
-        let portal_anchor = anchor_target.map(|anchor_id| {
+        let anchor_point = match (anchor_x_opt, anchor_y_opt) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        };
+
+        let portal_anchor = if let Some((x, y)) = anchor_point {
             let placement = placement_raw
                 .as_deref()
                 .and_then(strata_layout::AnchorPlacement::parse)
-                .unwrap_or(strata_layout::AnchorPlacement::BottomEnd);
-            Box::new(strata_layout::PortalAnchorSpec {
-                anchor_id,
+                .unwrap_or(strata_layout::AnchorPlacement::BottomStart);
+            Some(Box::new(strata_layout::PortalAnchorSpec {
+                anchor_id: anchor_target.unwrap_or_default(),
+                anchor_point: Some((x, y)),
                 placement,
-                offset: offset_opt.unwrap_or(4.0),
+                offset: offset_opt.unwrap_or(0.0),
                 flip: flip_opt.unwrap_or(true),
                 shift: shift_opt.unwrap_or(true),
                 viewport_padding: padding_opt.unwrap_or(8.0),
-                match_width: match_width_opt.unwrap_or(false),
-                min_width_from_anchor: min_width_from_anchor_opt.unwrap_or(false),
+                match_width: false,
+                min_width_from_anchor: false,
+            }))
+        } else {
+            anchor_target.map(|anchor_id| {
+                let placement = placement_raw
+                    .as_deref()
+                    .and_then(strata_layout::AnchorPlacement::parse)
+                    .unwrap_or(strata_layout::AnchorPlacement::BottomEnd);
+                Box::new(strata_layout::PortalAnchorSpec {
+                    anchor_id,
+                    anchor_point: None,
+                    placement,
+                    offset: offset_opt.unwrap_or(4.0),
+                    flip: flip_opt.unwrap_or(true),
+                    shift: shift_opt.unwrap_or(true),
+                    viewport_padding: padding_opt.unwrap_or(8.0),
+                    match_width: match_width_opt.unwrap_or(false),
+                    min_width_from_anchor: min_width_from_anchor_opt.unwrap_or(false),
+                })
             })
-        });
+        };
 
         node.element_id = element_id;
         node.anchor_name = anchor_name;
@@ -1249,6 +1294,7 @@ impl AppRuntime {
         self.spatial_index
             .rebuild(&self.root_blueprint, &self.layout_root);
         self.compile_display_list();
+        self.flush_pending_focus_commands();
     }
 
     /// Number of full layout computations performed by this runtime.
@@ -2121,10 +2167,7 @@ impl AppRuntime {
         // grid track resolves to. Only atomic inline containers (`inline-flex` /
         // `inline-block`) that are not flexible (`flex-grow == 0`) or explicitly
         // `min-w-0` should receive eager single-text intrinsic dimensions.
-        let is_atomic_inline = matches!(
-            style.display,
-            Display::InlineFlex | Display::InlineBlock
-        );
+        let is_atomic_inline = matches!(style.display, Display::InlineFlex | Display::InlineBlock);
         let is_flexible_or_min_zero =
             style.flex_grow > 0.0 || matches!(style.min_width, Dimension::Px(px) if px == 0.0);
         if is_atomic_inline

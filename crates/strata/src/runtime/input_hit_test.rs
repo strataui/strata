@@ -214,7 +214,7 @@ impl AppRuntime {
         })
     }
 
-    fn find_input_target_at_path_guarded(
+    pub(crate) fn find_input_target_at_path_guarded(
         blueprint: &NodeBlueprint,
         layout: &LayoutNode,
         target_path: &[usize],

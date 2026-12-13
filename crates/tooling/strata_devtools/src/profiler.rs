@@ -329,10 +329,17 @@ impl TraceJsonExporter {
         samples: &[FrameTimingSample],
         worker_spans: &[WorkerTraceSpan],
     ) -> String {
-        let mut events: Vec<String> = Vec::with_capacity(samples.len() * 12 + worker_spans.len() + 6);
+        let mut events: Vec<String> =
+            Vec::with_capacity(samples.len() * 12 + worker_spans.len() + 6);
         let default_pid = samples
             .first()
-            .map(|s| if s.pid != 0 { s.pid } else { std::process::id() })
+            .map(|s| {
+                if s.pid != 0 {
+                    s.pid
+                } else {
+                    std::process::id()
+                }
+            })
             .unwrap_or_else(std::process::id);
 
         // Emit thread_name metadata events for distinct UI / GPU / Worker tracks.

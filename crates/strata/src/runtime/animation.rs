@@ -10,9 +10,7 @@ fn fnv1a_mix(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn blueprint_explicit_identity_attrs(
-    bp: Option<&NodeBlueprint>,
-) -> Vec<(&str, &str)> {
+fn blueprint_explicit_identity_attrs(bp: Option<&NodeBlueprint>) -> Vec<(&str, &str)> {
     let Some(NodeBlueprint::Element { attributes, .. }) = bp else {
         return Vec::new();
     };
@@ -33,19 +31,36 @@ fn blueprint_has_explicit_identity(bp: Option<&NodeBlueprint>) -> bool {
     !blueprint_explicit_identity_attrs(bp).is_empty()
 }
 
-fn blueprint_node_identity_hash(
+pub(crate) fn blueprint_node_identity_hash(
     parent_hash: u64,
     child_index: usize,
     bp: Option<&NodeBlueprint>,
 ) -> u64 {
-    if let Some(NodeBlueprint::Element { tag, .. }) = bp {
+    if let Some(NodeBlueprint::Element {
+        tag, attributes, ..
+    }) = bp
+    {
         let explicit_keys = blueprint_explicit_identity_attrs(bp);
         if !explicit_keys.is_empty() {
-            // Elements with explicit `key`, `data-key`, or `id` derive transition identity
-            // strictly from `(parent_hash, tag, key_attrs)` — independent of `child_index` —
-            // so list insertions, removals, and reversals keep each item's own transitions
-            // instead of cross-animating onto neighboring elements.
-            let mut hash = fnv1a_mix(parent_hash, &[0x11]);
+            let has_global_id = explicit_keys.iter().any(|(k, _)| *k == "id");
+            let is_canvas3d = attributes.iter().any(|a| {
+                matches!(
+                    a,
+                    strata_dom::Attribute::Property { key, value }
+                        if key == "data-strata-canvas3d" && value == "true"
+                )
+            });
+            // Elements with a document-unique `id` (or `Canvas3D` elements with an explicit
+            // `key`/`id`) derive identity independently of `parent_hash` so conditionally wrapping
+            // or unwrapping ancestor split containers preserves transition and ResizeObserver state.
+            // List-scoped `key`/`data-key` attributes on other elements stay scoped to `parent_hash`
+            // so independent lists reusing keys such as `"0"` or `"1"` never collide.
+            let seed = if has_global_id || is_canvas3d {
+                0xcbf29ce484222325u64
+            } else {
+                parent_hash
+            };
+            let mut hash = fnv1a_mix(seed, &[0x11]);
             let mut tag_hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(tag, &mut tag_hasher);
             hash = fnv1a_mix(hash, &std::hash::Hasher::finish(&tag_hasher).to_le_bytes());
@@ -321,8 +336,7 @@ impl AppRuntime {
             // Walk O(depth) from root to compute exact parent_hash for the boundary's parent.
             let mut cur_layout = &self.layout_root;
             let mut cur_bp: Option<&NodeBlueprint> = Some(&self.root_blueprint);
-            let mut parent_hash =
-                blueprint_node_identity_hash(0xcbf29ce484222325u64, 0, cur_bp);
+            let mut parent_hash = blueprint_node_identity_hash(0xcbf29ce484222325u64, 0, cur_bp);
             for (step_idx, &child_idx) in bp_path.iter().enumerate() {
                 let flat = flattened_blueprint_children(cur_bp);
                 let next_bp = flat.get(child_idx).copied();
@@ -528,12 +542,8 @@ impl AppRuntime {
 
                 let old_ref = resolved_old_buf.as_ref().unwrap_or(old_style);
                 let new_ref = resolved_new_buf.as_ref().unwrap_or(&node.style);
-                trans_events.extend(transition_manager.update_styles(
-                    node_id,
-                    old_ref,
-                    new_ref,
-                    now_ms,
-                ));
+                trans_events
+                    .extend(transition_manager.update_styles(node_id, old_ref, new_ref, now_ms));
             }
         }
 
@@ -635,12 +645,8 @@ impl AppRuntime {
                 if !new_base.transitions.is_empty()
                     || transition_manager.has_node_transitions(node_id)
                 {
-                    trans_events.extend(transition_manager.update_styles(
-                        node_id,
-                        &old,
-                        &new_base,
-                        now_ms,
-                    ));
+                    trans_events
+                        .extend(transition_manager.update_styles(node_id, &old, &new_base, now_ms));
                 }
             }
             // Keep `previous_node_styles` in lockstep with `base_node_styles` so a
@@ -1008,14 +1014,52 @@ impl AppRuntime {
             return false;
         }
 
-        // Capture layout-affecting node IDs before advancing: a transition or animation that
-        // finishes on this tick is removed/settled by `advance`, but the final layout value it
-        // produced still has to be laid out once with invalidated ancestor/sibling caches.
+        // Capture active node IDs before advancing so transitions finishing on this tick are
+        // included when computing layout invalidations and localized portal/hover patches.
         let mut layout_node_ids = self.transition_manager.layout_affecting_node_ids();
         layout_node_ids.extend(self.animation_manager.layout_affecting_node_ids());
         let layout_affecting = !layout_node_ids.is_empty()
             || self.transition_manager.has_layout_affecting_transitions()
             || self.animation_manager.has_layout_affecting_animations();
+
+        let paint_only_paths: Option<Vec<Vec<usize>>> =
+            if !layout_affecting && !self.view_transition_manager.has_active_transitions() {
+                let mut active_ids = self.transition_manager.active_node_ids();
+                active_ids.extend(self.animation_manager.active_node_ids());
+                if active_ids.is_empty() {
+                    None
+                } else {
+                    let mut paths = Vec::with_capacity(active_ids.len());
+                    let mut all_resolved = true;
+                    for id in active_ids {
+                        if let Some(p) = self.node_paths.get(&id) {
+                            if !paths.contains(p) {
+                                paths.push(p.clone());
+                            }
+                        } else {
+                            all_resolved = false;
+                            break;
+                        }
+                    }
+                    if all_resolved {
+                        Some(paths)
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+        let mut pre_damage_rects: Option<Vec<strata_layout::Rect>> =
+            paint_only_paths.as_ref().and_then(|paths| {
+                let mut rects = Vec::with_capacity(paths.len());
+                for p in paths {
+                    let node = Self::get_layout_node(&self.layout_root, p)?;
+                    rects.push(Self::compute_node_paint_damage_rect(node)?);
+                }
+                Some(rects)
+            });
 
         let now_ms = now
             .saturating_duration_since(self.runtime_start_epoch)
@@ -1038,10 +1082,37 @@ impl AppRuntime {
 
         // Paint-only animations (colour, opacity, transform, shadow, ...) write new style
         // values onto the existing layout tree. Only properties that feed box layout require
-        // a fresh layout pass; everything else just needs the display list recompiled.
+        // a fresh layout pass; everything else can splice portal/isolated slots or recompile.
         if layout_affecting {
             self.invalidate_layout_for_node_ids(&layout_node_ids);
             self.tick_frame();
+        } else if let Some(paths) = paint_only_paths {
+            for p in &paths {
+                if let Some(node) = Self::find_layout_node_mut(&mut self.layout_root, p) {
+                    strata_layout::box_model::refresh_inline_fragment_styles(node);
+                }
+            }
+            if let Some(ref mut rects) = pre_damage_rects {
+                let mut post_ok = true;
+                for p in &paths {
+                    match Self::get_layout_node(&self.layout_root, p)
+                        .and_then(Self::compute_node_paint_damage_rect)
+                    {
+                        Some(r) => rects.push(r),
+                        None => {
+                            post_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !post_ok {
+                    pre_damage_rects = None;
+                }
+            }
+            if !self.try_patch_display_list_for_restyled_paths(&paths, pre_damage_rects) {
+                strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
+                self.compile_display_list();
+            }
         } else {
             strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
             self.compile_display_list();

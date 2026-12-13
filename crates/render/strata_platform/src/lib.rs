@@ -176,7 +176,8 @@ pub use gtk_window::{
     gtk_present_active_gpu_surface_now_timed, gtk_prev_tick_vsync_presented,
     gtk_primary_refresh_interval, gtk_reset_ime, gtk_set_clipboard_text, gtk_set_cursor,
     gtk_set_gpu_2d_enabled, gtk_set_ime_cursor_location, gtk_set_ime_surrounding_text,
-    gtk_set_pending_scroll_blit, gtk_set_title, gtk_set_window_title, gtk_spawn_secondary_window,
+    gtk_set_pending_cairo_damage, gtk_set_pending_overlay_damage, gtk_set_pending_scroll_blit,
+    gtk_set_title, gtk_set_window_title, gtk_spawn_secondary_window,
     gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos, gtk_toggle_fullscreen,
     gtk_toggle_maximize, gtk_toggle_maximize_window, gtk_toggle_window_fullscreen, gtk_warp_cursor,
     init_pango_text_measurement, launch_gtk_window, launch_gtk_window_with_config,
@@ -190,7 +191,7 @@ pub use mcp_cursor::McpCursorState;
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu_surface::{
     clear_thread_wgpu_renderer, render_scene_3d_wgpu_bgra, render_scene_3d_wgpu_bgra_msaa,
-    WgpuSwapchainPresenter, WgpuWindowPresenter,
+    select_wgpu_alpha_mode, select_wgpu_present_mode, WgpuSwapchainPresenter, WgpuWindowPresenter,
 };
 /// Pure-Rust headless software rasterization into an owned RGBA pixel buffer.
 pub fn render_to_captured_buffer_pure(
@@ -542,6 +543,14 @@ pub fn gtk_take_scroll_is_continuous() -> bool {
 }
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_set_pending_scroll_blit(_hint: Option<strata_render::compositor::ScrollBlitHint>) {}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_pending_overlay_damage(
+    _rects: Option<Vec<strata_layout::Rect>>,
+    _portal_only: bool,
+) {
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_pending_cairo_damage(_rects: Option<Vec<strata_layout::Rect>>) {}
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_set_gpu_2d_enabled(_enabled: bool) {}
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]

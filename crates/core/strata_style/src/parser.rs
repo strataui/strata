@@ -4,8 +4,9 @@ use crate::selector::Selector;
 use crate::types::{
     AnimationDirection, AnimationFillMode, AnimationIterationCount, AnimationPlayState,
     AnimationRange, AnimationRangeName, AnimationSpec, AnimationTimeline, BackfaceVisibility,
-    BorderStyle, BoxShadow, Color, ColorStop, Cursor, Dimension, EdgeInsets, Gradient, GridTrack,
-    GridTrackBreadth, PointerEvents, ScrollAxis, ScrollTimelineSource, TextDecoration,
+    BorderStyle, BoxShadow, Color, ColorStop, Cursor, Dimension, EdgeInsets, Gradient,
+    GridAutoRepeatMode, GridTrack, GridTrackBreadth, PointerEvents, ScrollAxis,
+    ScrollTimelineSource, TextDecoration,
     TextTransform, TransformOp, TransformOrigin, TransformStyle, TransitionBehavior,
     TransitionEasing, TransitionProperty, TransitionSpec, UserSelect, VerticalAlign, Visibility,
     WhiteSpace,
@@ -651,9 +652,28 @@ fn expand_grid_track_token(token: &str, out: &mut Vec<GridTrack>) {
     if let Some((name, inner)) = split_grid_function(trimmed) {
         if name.eq_ignore_ascii_case("repeat") {
             if let Some((count_part, list_part)) = split_top_level_comma(inner) {
+                let count_trimmed = count_part.trim();
                 let inner_tokens = tokenize_grid_track_tokens(list_part);
-                match count_part.trim().parse::<u32>() {
-                    Ok(count) if count > 0 => {
+                if count_trimmed.eq_ignore_ascii_case("auto-fill")
+                    || count_trimmed.eq_ignore_ascii_case("auto-fit")
+                {
+                    let mode = if count_trimmed.eq_ignore_ascii_case("auto-fit") {
+                        GridAutoRepeatMode::AutoFit
+                    } else {
+                        GridAutoRepeatMode::AutoFill
+                    };
+                    let mut pattern = Vec::new();
+                    for inner_token in &inner_tokens {
+                        expand_grid_track_token(inner_token, &mut pattern);
+                        if pattern.len() >= MAX_GRID_TRACKS {
+                            break;
+                        }
+                    }
+                    if !pattern.is_empty() {
+                        out.push(GridTrack::AutoRepeat(mode, pattern));
+                    }
+                } else if let Ok(count) = count_trimmed.parse::<u32>() {
+                    if count > 0 {
                         for _ in 0..count {
                             for inner_token in &inner_tokens {
                                 expand_grid_track_token(inner_token, out);
@@ -663,13 +683,12 @@ fn expand_grid_track_token(token: &str, out: &mut Vec<GridTrack>) {
                             }
                         }
                     }
-                    _ => {
-                        // `auto-fill` / `auto-fit` and invalid counts expand once.
-                        for inner_token in &inner_tokens {
-                            expand_grid_track_token(inner_token, out);
-                            if out.len() >= MAX_GRID_TRACKS {
-                                return;
-                            }
+                } else {
+                    // Invalid counts expand once.
+                    for inner_token in &inner_tokens {
+                        expand_grid_track_token(inner_token, out);
+                        if out.len() >= MAX_GRID_TRACKS {
+                            return;
                         }
                     }
                 }

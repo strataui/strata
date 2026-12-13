@@ -21,9 +21,12 @@ pub enum WindowMode {
 /// Window frame decoration style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowDecoration {
+    /// Standard operating-system titlebar and resize frame.
     #[default]
     NativeOs,
+    /// Frameless opaque window with client-rendered titlebar and client-side edge resize.
     ClientSideDecorations,
+    /// Frameless transparent RGBA window with client-side edge resize.
     FramelessTransparent,
 }
 
@@ -355,6 +358,29 @@ impl WindowConfig {
             )),
             None => None,
         }
+    }
+
+    /// Returns `true` when this window requires a transparent RGBA backing visual and
+    /// alpha-composited swapchain (`transparent == true` or [`WindowDecoration::FramelessTransparent`]).
+    ///
+    /// [`WindowDecoration::ClientSideDecorations`] remains opaque unless `transparent` is
+    /// explicitly enabled, avoiding transparent background flicker on desktop apps.
+    pub fn uses_transparent_surface(&self) -> bool {
+        self.transparent || self.decoration == WindowDecoration::FramelessTransparent
+    }
+
+    /// Returns `true` when the platform layer should provide client-side frameless edge/corner
+    /// resizing and directional resize cursors.
+    ///
+    /// Enabled for both opaque [`WindowDecoration::ClientSideDecorations`] and transparent
+    /// [`WindowDecoration::FramelessTransparent`] windows whenever resizable and undocked.
+    pub fn supports_frameless_resize(&self) -> bool {
+        self.resizable
+            && !self.is_docked()
+            && matches!(
+                self.decoration,
+                WindowDecoration::ClientSideDecorations | WindowDecoration::FramelessTransparent
+            )
     }
 }
 

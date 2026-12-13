@@ -133,6 +133,7 @@ impl AppRuntime {
                                 atomic.bounds.y += applied_y;
                             }
                         }
+                        target.geometry.scroll_offset = strata_layout::Point::ZERO;
                     }
                 }
             }
@@ -174,9 +175,20 @@ impl AppRuntime {
         ];
         let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
         let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
-        let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
-        let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
-        strata_layout::Rect::new(min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+        let max_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        strata_layout::Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        )
     }
 
     fn apply_node_transform(
@@ -190,13 +202,18 @@ impl AppRuntime {
         let local_mat = node.style.compute_transform_matrix(b.width, b.height);
         let origin_mat = strata_primitives::geom::Matrix4x4::translation(b.x, b.y, 0.0)
             .multiply(&local_mat)
-            .multiply(&strata_primitives::geom::Matrix4x4::translation(-b.x, -b.y, 0.0));
+            .multiply(&strata_primitives::geom::Matrix4x4::translation(
+                -b.x, -b.y, 0.0,
+            ));
         parent_mat.multiply(&origin_mat)
     }
 
     /// Walks from `root` to `path`, accumulating CSS `style.transform` matrices and returning the
     /// screen-space axis-aligned bounding box of the target node.
-    fn effective_screen_border_box(root: &LayoutNode, path: &[usize]) -> Option<strata_layout::Rect> {
+    fn effective_screen_border_box(
+        root: &LayoutNode,
+        path: &[usize],
+    ) -> Option<strata_layout::Rect> {
         let mut mat = strata_primitives::geom::Matrix4x4::identity();
         let mut cur = root;
         for &idx in path {
@@ -249,10 +266,10 @@ impl AppRuntime {
             {
                 continue;
             }
-            max_child_x =
-                max_child_x.max(child.geometry.border_box.x + child.geometry.border_box.width + applied_x);
-            max_child_y =
-                max_child_y.max(child.geometry.border_box.y + child.geometry.border_box.height + applied_y);
+            max_child_x = max_child_x
+                .max(child.geometry.border_box.x + child.geometry.border_box.width + applied_x);
+            max_child_y = max_child_y
+                .max(child.geometry.border_box.y + child.geometry.border_box.height + applied_y);
         }
         for line in &layout.line_boxes {
             max_child_x = max_child_x.max(line.bounds.x + line.bounds.width + applied_x);
@@ -391,8 +408,10 @@ impl AppRuntime {
                 };
                 let clamped_y = stored_y.clamp(0.0, max_scroll_y);
 
-                let border_box = Self::transform_rect_aabb(&node_transform, layout.geometry.border_box);
-                let padding_box = Self::transform_rect_aabb(&node_transform, layout.geometry.padding_box);
+                let border_box =
+                    Self::transform_rect_aabb(&node_transform, layout.geometry.border_box);
+                let padding_box =
+                    Self::transform_rect_aabb(&node_transform, layout.geometry.padding_box);
                 let mut clip_bounds = border_box;
                 if let Some(vp) = viewport_clip {
                     clip_bounds = clip_bounds
@@ -413,12 +432,11 @@ impl AppRuntime {
                 } else {
                     border_box
                 };
-                let track_x =
-                    (inner_track_box.x + inner_track_box.width - track_width).max(inner_track_box.x);
+                let track_x = (inner_track_box.x + inner_track_box.width - track_width)
+                    .max(inner_track_box.x);
                 let track_y = inner_track_box.y;
                 let track_h = inner_track_box.height;
-                let track_bounds =
-                    strata_layout::Rect::new(track_x, track_y, track_width, track_h);
+                let track_bounds = strata_layout::Rect::new(track_x, track_y, track_width, track_h);
 
                 let min_thumb = 24.0_f32.min(track_h);
                 let thumb_h =
@@ -429,8 +447,7 @@ impl AppRuntime {
                 } else {
                     track_y
                 };
-                let thumb_bounds =
-                    strata_layout::Rect::new(track_x, thumb_y, track_width, thumb_h);
+                let thumb_bounds = strata_layout::Rect::new(track_x, thumb_y, track_width, thumb_h);
 
                 out.push(ActiveScrollbar {
                     bounds: border_box,
@@ -648,20 +665,28 @@ impl AppRuntime {
                 continue;
             };
 
-            let key = spec.anchor_id.trim();
-            let anchor_path_opt = anchor_paths
-                .get(key)
-                .or_else(|| key.strip_prefix("--").and_then(|s| anchor_paths.get(s)));
-            let Some(anchor_rect) = anchor_path_opt
-                .and_then(|ap| Self::effective_screen_border_box(&self.layout_root, ap))
-            else {
-                continue;
+            let (anchor_rect, is_point_anchor) = if let Some((ax, ay)) = spec.anchor_point {
+                (strata_layout::Rect::new(ax, ay, 0.0, 0.0), true)
+            } else {
+                let key = spec.anchor_id.trim();
+                let anchor_path_opt = anchor_paths
+                    .get(key)
+                    .or_else(|| key.strip_prefix("--").and_then(|s| anchor_paths.get(s)));
+                let Some(rect) = anchor_path_opt
+                    .and_then(|ap| Self::effective_screen_border_box(&self.layout_root, ap))
+                else {
+                    continue;
+                };
+                (rect, false)
             };
 
             let mut active_box = cur_box;
             let mut portal_relayout = false;
             let max_vp_width = (viewport_rect.width - 2.0 * spec.viewport_padding).max(0.0);
-            if spec.match_width && (active_box.width - anchor_rect.width).abs() > 0.5 {
+            if !is_point_anchor
+                && spec.match_width
+                && (active_box.width - anchor_rect.width).abs() > 0.5
+            {
                 let prior = self
                     .applied_portal_offsets
                     .remove(&portal_path)
@@ -681,7 +706,7 @@ impl AppRuntime {
                     active_box = target.geometry.border_box;
                     portal_relayout = true;
                 }
-            } else if !spec.match_width && spec.min_width_from_anchor {
+            } else if !is_point_anchor && !spec.match_width && spec.min_width_from_anchor {
                 let target_min_w = if max_vp_width > 0.0 {
                     anchor_rect.width.min(max_vp_width)
                 } else {
@@ -886,6 +911,7 @@ impl AppRuntime {
                         atomic.bounds.y -= clamped_y;
                     }
                 }
+                layout.geometry.scroll_offset = strata_layout::Point::new(clamped_x, clamped_y);
                 applied_scroll_offsets.insert(current_path.clone(), (clamped_x, clamped_y));
             }
         }
@@ -975,9 +1001,8 @@ impl AppRuntime {
                 target.geometry.scroll_offset.y = new_scroll_y;
             } else {
                 let target_fixed_cb = target.style.establishes_fixed_containing_block();
-                let target_abs_cb =
-                    target.style.position != strata_style::types::Position::Static
-                        || target_fixed_cb;
+                let target_abs_cb = target.style.position != strata_style::types::Position::Static
+                    || target_fixed_cb;
                 for child in &mut target.children {
                     child.translate_scrolled(-dx, -dy, target_abs_cb, target_fixed_cb);
                 }
@@ -994,6 +1019,7 @@ impl AppRuntime {
                         atomic.bounds.y -= dy;
                     }
                 }
+                target.geometry.scroll_offset = strata_layout::Point::new(new_scroll_x, new_scroll_y);
             }
             let (_, ch, _, _) =
                 Self::compute_container_scroll_extents(target, new_scroll_x, new_scroll_y);
@@ -1002,19 +1028,18 @@ impl AppRuntime {
         if is_text_leaf {
             if let Some(ref active) = self.active_focus {
                 if active.is_multiline {
-                    let matches_active = (is_id
-                        && !id.is_empty()
-                        && active.input_id.as_deref() == Some(id))
-                        || (target_entity_id.is_some() && active.entity_id == target_entity_id)
-                        || Self::find_layout_path_for_focus(
-                            &self.root_blueprint,
-                            &self.layout_root,
-                            active.input_index,
-                            active.input_id.as_deref(),
-                            active.entity_id,
-                        )
-                        .as_deref()
-                            == Some(path);
+                    let matches_active =
+                        (is_id && !id.is_empty() && active.input_id.as_deref() == Some(id))
+                            || (target_entity_id.is_some() && active.entity_id == target_entity_id)
+                            || Self::find_layout_path_for_focus(
+                                &self.root_blueprint,
+                                &self.layout_root,
+                                active.input_index,
+                                active.input_id.as_deref(),
+                                active.entity_id,
+                            )
+                            .as_deref()
+                                == Some(path);
                     if matches_active {
                         active.state.scroll_y.set(new_scroll_y);
                     }
@@ -1089,7 +1114,12 @@ impl AppRuntime {
             self.scroll_offsets_by_id
                 .get(id)
                 .map(|(x, _)| *x)
-                .unwrap_or_else(|| self.scroll_offsets.get(path).map(|(x, _)| *x).unwrap_or(0.0))
+                .unwrap_or_else(|| {
+                    self.scroll_offsets
+                        .get(path)
+                        .map(|(x, _)| *x)
+                        .unwrap_or(0.0)
+                })
         } else {
             self.scroll_offsets
                 .get(path)
@@ -1205,17 +1235,11 @@ impl AppRuntime {
                 }
             }
         }
-        let (handled, default_prevented) = self.dispatch_bubbling_event_at(
-            strata_dom::EventType::Wheel,
-            px,
-            py,
-            0,
-            0,
-            |ev| {
+        let (handled, default_prevented) =
+            self.dispatch_bubbling_event_at(strata_dom::EventType::Wheel, px, py, 0, 0, |ev| {
                 ev.delta_x = delta_x as f64;
                 ev.delta_y = delta_y as f64;
-            },
-        );
+            });
         (handled, default_prevented, false)
     }
 
@@ -1332,13 +1356,7 @@ impl AppRuntime {
                     None
                 }
             });
-            out.push((
-                current_path.clone(),
-                elem_id,
-                0.0,
-                0.0,
-                node_in_top_layer,
-            ));
+            out.push((current_path.clone(), elem_id, 0.0, 0.0, node_in_top_layer));
         }
 
         let mut next_steps = Vec::with_capacity(eff_inherited.len() + 1);
@@ -1393,7 +1411,10 @@ impl AppRuntime {
                     .or_else(|| self.scroll_offsets.get(&path).copied())
                     .unwrap_or((0.0, 0.0))
             } else {
-                self.scroll_offsets.get(&path).copied().unwrap_or((0.0, 0.0))
+                self.scroll_offsets
+                    .get(&path)
+                    .copied()
+                    .unwrap_or((0.0, 0.0))
             };
             let (applied_x, applied_y) = self
                 .applied_scroll_offsets
@@ -1415,13 +1436,7 @@ impl AppRuntime {
                 let is_id = elem_id.is_some();
                 let id_str = elem_id.unwrap_or_default();
                 self.apply_scroll_xy_delta_to_container(
-                    &path,
-                    is_id,
-                    &id_str,
-                    target_x,
-                    cur_y,
-                    dx,
-                    0.0,
+                    &path, is_id, &id_str, target_x, cur_y, dx, 0.0,
                 );
                 return true;
             }
@@ -1438,7 +1453,11 @@ impl AppRuntime {
 
     #[inline]
     fn quantize_scroll_to_device_pixel(y: f32, dpr: f32) -> f32 {
-        let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+        let scale = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
         (y * scale).round() / scale
     }
 
@@ -1462,8 +1481,7 @@ impl AppRuntime {
         }
         while let Some((cur, abs_cb_inside, fixed_cb_inside)) = stack.pop() {
             if cur.style.display == strata_style::types::Display::None
-                || cur.style.content_visibility
-                    == strata_style::types::ContentVisibility::Hidden
+                || cur.style.content_visibility == strata_style::types::ContentVisibility::Hidden
             {
                 continue;
             }
@@ -1476,8 +1494,7 @@ impl AppRuntime {
             {
                 return false;
             }
-            let next_fixed_cb =
-                fixed_cb_inside || cur.style.establishes_fixed_containing_block();
+            let next_fixed_cb = fixed_cb_inside || cur.style.establishes_fixed_containing_block();
             let next_abs_cb = abs_cb_inside
                 || cur.style.position != strata_style::types::Position::Static
                 || next_fixed_cb;
@@ -1516,7 +1533,15 @@ impl AppRuntime {
         dy: f32,
     ) {
         let old_thumb = self.find_scrollbar_thumb_bounds(path, is_id, id);
-        self.apply_scroll_xy_delta_to_container(path, is_id, id, new_scroll_x, new_scroll_y, dx, dy);
+        self.apply_scroll_xy_delta_to_container(
+            path,
+            is_id,
+            id,
+            new_scroll_x,
+            new_scroll_y,
+            dx,
+            dy,
+        );
         let new_thumb = self.find_scrollbar_thumb_bounds(path, is_id, id);
 
         if !self.patch_display_list_for_scroll(path, new_thumb) {
@@ -1536,11 +1561,9 @@ impl AppRuntime {
                         } else {
                             node.geometry.border_box
                         };
-                        let opaque_background = node
-                            .style
-                            .background_color
-                            .is_some_and(|c| c.a == 255)
-                            && node.style.background_gradient.is_none();
+                        let opaque_background =
+                            node.style.background_color.is_some_and(|c| c.a == 255)
+                                && node.style.background_gradient.is_none();
                         let hint = strata_render::compositor::ScrollBlitHint {
                             clip_bounds,
                             clip_radius: node.style.border_radius,
@@ -1554,8 +1577,10 @@ impl AppRuntime {
                             Some(ref mut prev)
                                 if (prev.clip_bounds.x - hint.clip_bounds.x).abs() < 0.5
                                     && (prev.clip_bounds.y - hint.clip_bounds.y).abs() < 0.5
-                                    && (prev.clip_bounds.width - hint.clip_bounds.width).abs() < 0.5
-                                    && (prev.clip_bounds.height - hint.clip_bounds.height).abs()
+                                    && (prev.clip_bounds.width - hint.clip_bounds.width).abs()
+                                        < 0.5
+                                    && (prev.clip_bounds.height - hint.clip_bounds.height)
+                                        .abs()
                                         < 0.5 =>
                             {
                                 prev.dy_px = prev.dy_px.saturating_add(hint.dy_px);
@@ -1935,10 +1960,7 @@ impl AppRuntime {
     /// Matches an active scrollbar thumb drag against a live [`ActiveScrollbar`],
     /// preferring stable `id` when present.
     #[inline]
-    pub(super) fn scrollbar_drag_matches_bar(
-        drag: &ScrollbarDrag,
-        bar: &ActiveScrollbar,
-    ) -> bool {
+    pub(super) fn scrollbar_drag_matches_bar(drag: &ScrollbarDrag, bar: &ActiveScrollbar) -> bool {
         if drag.is_id && bar.is_id {
             !drag.id.is_empty() && drag.id == bar.id
         } else if !drag.is_id && !bar.is_id {
@@ -1991,10 +2013,9 @@ impl AppRuntime {
                         .copied()
                         .unwrap_or((0.0, live_bar.scroll_y))
                 };
-                let raw_y = (cur_y
-                    + pending.delta_y
-                    + self.smooth_scroll_phase.direct_subpixel_rem_y)
-                    .clamp(0.0, live_bar.max_scroll_y);
+                let raw_y =
+                    (cur_y + pending.delta_y + self.smooth_scroll_phase.direct_subpixel_rem_y)
+                        .clamp(0.0, live_bar.max_scroll_y);
                 let q_y = if raw_y <= 0.001 {
                     0.0
                 } else if raw_y >= live_bar.max_scroll_y - 0.001 {
@@ -2231,7 +2252,12 @@ impl AppRuntime {
                 .map(|b| b.path.clone())
                 .or_else(|| {
                     let mut buf = Vec::new();
-                    Self::find_element_path_by_id(&self.root_blueprint, &self.layout_root, id, &mut buf)
+                    Self::find_element_path_by_id(
+                        &self.root_blueprint,
+                        &self.layout_root,
+                        id,
+                        &mut buf,
+                    )
                 })
         };
 
@@ -2274,13 +2300,7 @@ impl AppRuntime {
                     if dx.abs() > 0.01 || dy.abs() > 0.01 {
                         self.last_scroll_interaction = Some(self.now());
                         self.apply_scroll_xy_delta_to_container(
-                            &path,
-                            is_id,
-                            id,
-                            clamped_x,
-                            clamped_y,
-                            dx,
-                            dy,
+                            &path, is_id, id, clamped_x, clamped_y, dx, dy,
                         );
                         return true;
                     }

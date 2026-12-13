@@ -5,7 +5,9 @@ use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::error::{clear_last_error_internal, ffi_guard, ffi_guard_ptr, set_last_error, StrataStatus};
+use crate::error::{
+    clear_last_error_internal, ffi_guard, ffi_guard_ptr, set_last_error, StrataStatus,
+};
 
 /// Global dirty flag set whenever any FFI signal changes from any thread so `strata_runtime_tick`
 /// detects cross-thread mutations even when the UI runtime lives on a different thread.
@@ -406,7 +408,8 @@ pub unsafe extern "C" fn strata_signal_set_str(
         };
         let cell = &(*sig).cell;
         if let Ok(mut guard) = cell.inner.write() {
-            let changed = !matches!(&guard.typed_value, SignalValue::Utf8String(old) if old == &new_str);
+            let changed =
+                !matches!(&guard.typed_value, SignalValue::Utf8String(old) if old == &new_str);
             guard.typed_value = SignalValue::Utf8String(new_str);
             if changed {
                 mark_ffi_signal_dirty();

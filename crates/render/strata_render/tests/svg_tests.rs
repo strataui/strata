@@ -58,6 +58,8 @@ fn test_svg_compositor_display_list_emission() {
             path_data,
             stroke_color,
             fill_color,
+            fill_gradient,
+            stroke_gradient,
             stroke_width,
             stroke_linecap,
             stroke_linejoin,
@@ -69,6 +71,8 @@ fn test_svg_compositor_display_list_emission() {
             assert_eq!(path_data, "M 10 10 H 90 V 90 H 10 Z");
             assert_eq!(*stroke_color, Some(Color::rgb(30, 41, 59)));
             assert_eq!(*fill_color, Some(Color::rgb(59, 130, 246)));
+            assert!(fill_gradient.is_none());
+            assert!(stroke_gradient.is_none());
             assert_eq!(*stroke_width, 2.0);
             assert_eq!(*stroke_linecap, StrokeLineCap::Square);
             assert_eq!(*stroke_linejoin, StrokeLineJoin::Miter);
@@ -129,4 +133,173 @@ fn test_svg_multi_item_complex_group_compositing() {
         }
         _ => panic!("Expected third path"),
     }
+}
+
+#[test]
+fn test_svg_linear_gradient_compositing_suppresses_fallback_stroke() {
+    use strata_render::{SvgGradientStop, SvgGradientUnits, SvgLinearGradient, SvgSpreadMethod};
+
+    let style = ComputedStyle {
+        color: Color::rgb(255, 255, 255),
+        ..Default::default()
+    };
+
+    let mut item = SvgItem::new("M 0 0 h 100 v 40 h -100 Z".to_string(), (100.0, 40.0));
+    item.fill_gradient = Some(SvgLinearGradient {
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0,
+        y2: 0.0,
+        units: SvgGradientUnits::ObjectBoundingBox,
+        spread: SvgSpreadMethod::Pad,
+        stops: vec![
+            SvgGradientStop {
+                offset: 0.0,
+                color: Color::rgb(255, 0, 0),
+            },
+            SvgGradientStop {
+                offset: 1.0,
+                color: Color::rgb(0, 0, 255),
+            },
+        ],
+    });
+
+    let mut node = LayoutNode::with_svg_items(style, vec![item]);
+    node.geometry = LayoutGeometry {
+        border_box: Rect::new(0.0, 0.0, 100.0, 40.0),
+        padding_box: Rect::new(0.0, 0.0, 100.0, 40.0),
+        content_box: Rect::new(0.0, 0.0, 100.0, 40.0),
+        margin_box: Rect::new(0.0, 0.0, 100.0, 40.0),
+        ..Default::default()
+    };
+
+    let display_list = Compositor::build_display_list(&node);
+    assert_eq!(display_list.commands.len(), 1);
+    match &display_list.commands[0] {
+        DrawCommand::DrawSvgPath {
+            fill_color,
+            stroke_color,
+            fill_gradient,
+            ..
+        } => {
+            assert!(fill_color.is_none());
+            assert!(
+                stroke_color.is_none(),
+                "Gradient-filled SVG item must not synthesize a fallback solid stroke"
+            );
+            let grad = fill_gradient.as_ref().expect("fill_gradient present");
+            assert_eq!(grad.stops.len(), 2);
+        }
+        other => panic!("Expected DrawSvgPath, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_svg_linear_gradient_software_rasterizer_object_bbox_and_user_space() {
+    use strata_render::{
+        DisplayList, FrameBuffer, SvgGradientStop, SvgGradientUnits, SvgLinearGradient,
+        SvgSpreadMethod,
+    };
+
+    // 1. ObjectBoundingBox horizontal gradient on an inset rect [20..80, 10..50]
+    let mut fb = FrameBuffer::new(100, 60);
+    let mut dl = DisplayList::new();
+    dl.push(DrawCommand::DrawSvgPath {
+        bounds: Rect::new(0.0, 0.0, 100.0, 60.0),
+        path_data: "M 20 10 L 80 10 L 80 50 L 20 50 Z".to_string(),
+        stroke_color: None,
+        fill_color: None,
+        fill_gradient: Some(SvgLinearGradient {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 0.0,
+            units: SvgGradientUnits::ObjectBoundingBox,
+            spread: SvgSpreadMethod::Pad,
+            stops: vec![
+                SvgGradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(255, 0, 0),
+                },
+                SvgGradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0, 0, 255),
+                },
+            ],
+        }),
+        stroke_gradient: None,
+        stroke_width: 0.0,
+        stroke_linecap: StrokeLineCap::Butt,
+        stroke_linejoin: StrokeLineJoin::Miter,
+        stroke_dasharray: Vec::new(),
+        fill_rule: FillRule::NonZero,
+        view_box: (100.0, 60.0),
+    });
+    fb.execute_display_list(&dl);
+
+    let px_left = fb.get_pixel(22, 30);
+    let px_mid = fb.get_pixel(50, 30);
+    let px_right = fb.get_pixel(78, 30);
+    assert!(
+        px_left.r > 220 && px_left.b < 40,
+        "Left edge of objectBoundingBox rect should be red, got {:?}",
+        px_left
+    );
+    assert!(
+        px_mid.r > 100 && px_mid.r < 160 && px_mid.b > 100 && px_mid.b < 160,
+        "Midpoint of objectBoundingBox rect should be purple, got {:?}",
+        px_mid
+    );
+    assert!(
+        px_right.b > 220 && px_right.r < 40,
+        "Right edge of objectBoundingBox rect should be blue, got {:?}",
+        px_right
+    );
+
+    // 2. UserSpaceOnUse vertical gradient with 3 stops
+    let mut fb2 = FrameBuffer::new(40, 80);
+    let mut dl2 = DisplayList::new();
+    dl2.push(DrawCommand::DrawSvgPath {
+        bounds: Rect::new(0.0, 0.0, 40.0, 80.0),
+        path_data: "M 0 0 L 40 0 L 40 80 L 0 80 Z".to_string(),
+        stroke_color: None,
+        fill_color: None,
+        fill_gradient: Some(SvgLinearGradient {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 0.0,
+            y2: 80.0,
+            units: SvgGradientUnits::UserSpaceOnUse,
+            spread: SvgSpreadMethod::Pad,
+            stops: vec![
+                SvgGradientStop {
+                    offset: 0.0,
+                    color: Color::rgb(255, 0, 0),
+                },
+                SvgGradientStop {
+                    offset: 0.5,
+                    color: Color::rgb(0, 255, 0),
+                },
+                SvgGradientStop {
+                    offset: 1.0,
+                    color: Color::rgb(0, 0, 255),
+                },
+            ],
+        }),
+        stroke_gradient: None,
+        stroke_width: 0.0,
+        stroke_linecap: StrokeLineCap::Butt,
+        stroke_linejoin: StrokeLineJoin::Miter,
+        stroke_dasharray: Vec::new(),
+        fill_rule: FillRule::NonZero,
+        view_box: (40.0, 80.0),
+    });
+    fb2.execute_display_list(&dl2);
+
+    let top = fb2.get_pixel(20, 2);
+    let mid = fb2.get_pixel(20, 40);
+    let bot = fb2.get_pixel(20, 77);
+    assert!(top.r > 220 && top.g < 40, "Top should be red: {:?}", top);
+    assert!(mid.g > 220 && mid.r < 40, "Mid should be green: {:?}", mid);
+    assert!(bot.b > 220 && bot.g < 40, "Bot should be blue: {:?}", bot);
 }

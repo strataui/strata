@@ -624,3 +624,139 @@ fn test_cairo_multi_stop_linear_and_radial_rgba_gradients() {
         (re, _ge, be)
     );
 }
+
+#[component]
+fn SvgLinearGradientIconApp() -> View {
+    rsx! {
+        <div class="w-[200px] h-[120px] bg-black">
+            <svg viewBox="0 0 200 120" width="200" height="120">
+                <defs>
+                    <linearGradient id="metal-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#ff0000" />
+                        <stop offset="50%" stop-color="#00ff00" />
+                        <stop offset="100%" stop-color="#0000ff" />
+                    </linearGradient>
+                    <linearGradient id="glass-sheen" x1="0" y1="60" x2="0" y2="120" gradientUnits="userSpaceOnUse">
+                        <stop offset="0%" stop-color="#ffffff" stop-opacity="1.0" />
+                        <stop offset="100%" stop-color="#0000ff" stop-opacity="0.5" />
+                    </linearGradient>
+                    <linearGradient id="inherited-grad" href="#metal-bar" x1="0%" y1="0%" x2="100%" y2="0%" />
+                </defs>
+                <rect x="0" y="0" width="200" height="50" fill="url(#metal-bar)" />
+                <path d="M 0 60 L 200 60 L 200 120 L 0 120 Z" fill="url('#glass-sheen')" />
+            </svg>
+        </div>
+    }
+}
+
+#[test]
+fn test_svg_defs_linear_gradient_parses_without_spurious_items() {
+    let mut runtime = AppRuntime::new(SvgLinearGradientIconApp(), 200.0, 120.0, 1.0);
+    runtime.compile_display_list();
+
+    let svg_cmds: Vec<_> = runtime
+        .display_list
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCommand::DrawSvgPath { .. }))
+        .collect();
+
+    assert_eq!(
+        svg_cmds.len(),
+        2,
+        "<defs>/<linearGradient>/<stop> must not emit bogus shapes; expected exactly <rect> + <path>"
+    );
+
+    match svg_cmds[0] {
+        DrawCommand::DrawSvgPath {
+            fill_color,
+            stroke_color,
+            fill_gradient,
+            ..
+        } => {
+            assert!(fill_color.is_none());
+            assert!(stroke_color.is_none());
+            let g = fill_gradient.as_ref().expect("rect must resolve url(#metal-bar)");
+            assert_eq!(g.stops.len(), 3);
+            assert_eq!(g.stops[0].offset, 0.0);
+            assert_eq!(g.stops[1].offset, 0.5);
+            assert_eq!(g.stops[2].offset, 1.0);
+        }
+        _ => unreachable!(),
+    }
+
+    match svg_cmds[1] {
+        DrawCommand::DrawSvgPath {
+            fill_gradient,
+            stroke_color,
+            ..
+        } => {
+            assert!(stroke_color.is_none());
+            let g = fill_gradient
+                .as_ref()
+                .expect("path must resolve quoted url('#glass-sheen')");
+            assert_eq!(g.units, strata_render::SvgGradientUnits::UserSpaceOnUse);
+            assert_eq!(g.stops.len(), 2);
+            assert!(
+                g.stops[1].color.a() > 0.45 && g.stops[1].color.a() < 0.55,
+                "stop-opacity=0.5 must modulate stop alpha"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_cairo_svg_defs_linear_gradient_renders_rect_and_path() {
+    let mut runtime = AppRuntime::new(SvgLinearGradientIconApp(), 200.0, 120.0, 1.0);
+    runtime.compile_display_list();
+
+    let mut surface = strata_platform::cairo::ImageSurface::create(
+        strata_platform::cairo::Format::ARgb32,
+        200,
+        120,
+    )
+    .expect("create ImageSurface");
+    {
+        let cr = strata_platform::cairo::Context::new(&surface).expect("create Context");
+        strata_platform::render_display_list_to_cairo(&cr, &runtime.display_list);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().expect("read ImageSurface data");
+
+    // 1. <rect> at y=25: horizontal red -> green -> blue gradient
+    let (rl, gl, bl, _) = read_argb32_rgba(&data, stride, 4, 25);
+    assert!(
+        rl > 220 && gl < 40 && bl < 40,
+        "SVG <rect> gradient left stop must be red, got {:?}",
+        (rl, gl, bl)
+    );
+    let (rm, gm, bm, _) = read_argb32_rgba(&data, stride, 100, 25);
+    assert!(
+        gm > 220 && rm < 40 && bm < 40,
+        "SVG <rect> gradient midpoint must be green, got {:?}",
+        (rm, gm, bm)
+    );
+    let (rr, gr, br, _) = read_argb32_rgba(&data, stride, 196, 25);
+    assert!(
+        br > 220 && rr < 40 && gr < 40,
+        "SVG <rect> gradient right stop must be blue, got {:?}",
+        (rr, gr, br)
+    );
+
+    // 2. <path> at y=60..120: vertical userSpaceOnUse white -> 50% blue over black bg
+    let (rt, gt, bt, _) = read_argb32_rgba(&data, stride, 100, 62);
+    assert!(
+        rt > 220 && gt > 220 && bt > 220,
+        "SVG <path> userSpaceOnUse top stop must be white, got {:?}",
+        (rt, gt, bt)
+    );
+    let (rb, gb, bb, _) = read_argb32_rgba(&data, stride, 100, 118);
+    assert!(
+        rb < 30 && gb < 30 && bb > 100 && bb < 160,
+        "SVG <path> userSpaceOnUse bottom stop (blue @ 0.5 alpha over black) must be ~128 blue, got {:?}",
+        (rb, gb, bb)
+    );
+}

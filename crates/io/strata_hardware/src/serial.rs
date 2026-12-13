@@ -233,22 +233,24 @@ impl SerialPort {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pfd, 1, self.config.read_timeout_ms as libc::c_int) };
+            let ready =
+                unsafe { libc::poll(&mut pfd, 1, self.config.read_timeout_ms as libc::c_int) };
             if ready == 0 {
                 return Ok(0);
             }
             if ready < 0 {
-                return Err(format!("serial poll error: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "serial poll error: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
-            let n = unsafe {
-                libc::read(
-                    self.fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
+            let n =
+                unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 {
-                Err(format!("serial read error: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "serial read error: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(n as usize)
             }
@@ -264,15 +266,13 @@ impl SerialPort {
     pub fn write(&mut self, data: &[u8]) -> Result<usize, String> {
         #[cfg(unix)]
         {
-            let n = unsafe {
-                libc::write(
-                    self.fd,
-                    data.as_ptr() as *const libc::c_void,
-                    data.len(),
-                )
-            };
+            let n =
+                unsafe { libc::write(self.fd, data.as_ptr() as *const libc::c_void, data.len()) };
             if n < 0 {
-                Err(format!("serial write error: {}", std::io::Error::last_os_error()))
+                Err(format!(
+                    "serial write error: {}",
+                    std::io::Error::last_os_error()
+                ))
             } else {
                 Ok(n as usize)
             }
@@ -290,7 +290,10 @@ impl SerialPort {
         {
             let mut status: libc::c_int = 0;
             if unsafe { libc::ioctl(self.fd, libc::TIOCMGET as _, &mut status) } < 0 {
-                return Err(format!("TIOCMGET failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "TIOCMGET failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             if dtr {
                 status |= libc::TIOCM_DTR;
@@ -303,7 +306,10 @@ impl SerialPort {
                 status &= !libc::TIOCM_RTS;
             }
             if unsafe { libc::ioctl(self.fd, libc::TIOCMSET as _, &status) } < 0 {
-                return Err(format!("TIOCMSET failed: {}", std::io::Error::last_os_error()));
+                return Err(format!(
+                    "TIOCMSET failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             Ok(())
         }

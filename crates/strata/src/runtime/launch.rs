@@ -330,7 +330,7 @@ pub(crate) fn compute_next_wakeup(
     if let Some(d) = frame_hook_due_in {
         consider(d);
     }
-    if rt.poll_retained_3d_dirty() {
+    if rt.poll_retained_3d_dirty() || rt.poll_canvas2d_dirty() {
         let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
         if !armed_on_vsync {
             consider(std::time::Duration::ZERO);
@@ -339,7 +339,7 @@ pub(crate) fn compute_next_wakeup(
     if let Some(d) = rt.next_hover_tooltip_due_in() {
         consider(d);
     }
-    if strata_dom::reactive::has_dirty_signals() {
+    if strata_dom::reactive::has_dirty_signals() || strata_dom::has_pending_focus_commands() {
         consider(std::time::Duration::ZERO);
     }
     if rt.has_pending_scroll_frame() {
@@ -502,11 +502,21 @@ where
                 runtime.mark_viewport_3d_dirty();
                 repaint_3d = true;
             }
+            FrameOutcome::RepaintCanvas2D => {
+                runtime.mark_canvas2d_dirty();
+            }
+            FrameOutcome::RepaintCanvases => {
+                runtime.mark_canvas2d_dirty();
+                runtime.mark_viewport_3d_dirty();
+                repaint_3d = true;
+            }
             FrameOutcome::Unchanged => {}
         }
         if force_rebuild || strata_dom::reactive::has_dirty_signals() {
             let _ = strata_dom::reactive::take_dirty_signals();
             runtime.update_root(&mut root_fn);
+        } else if strata_dom::has_pending_focus_commands() {
+            let _ = runtime.flush_pending_focus_commands();
         }
         let _ = runtime.render_frame(
             &mut compositor,
@@ -904,8 +914,7 @@ where
         None
     }));
 
-    let transparent_bg = config.transparent
-        || config.decoration == strata_platform::WindowDecoration::FramelessTransparent;
+    let transparent_bg = config.uses_transparent_surface();
     let allow_maximize = config.resizable && !config.is_docked();
 
     let last_presented_dl_gen = std::rc::Rc::new(std::cell::Cell::new(0u64));
@@ -951,7 +960,10 @@ where
             let mut rt = runtime_draw.borrow_mut();
             rt.record_signal_drain_time(sig_dur);
             #[cfg(feature = "hot-reload")]
-            let hot_view = hmr_draw.borrow().as_ref().and_then(|h| h.render_active_view());
+            let hot_view = hmr_draw
+                .borrow()
+                .as_ref()
+                .and_then(|h| h.render_active_view());
             #[cfg(not(feature = "hot-reload"))]
             let hot_view: Option<View> = None;
             match hot_view {
@@ -1139,8 +1151,8 @@ where
             if let strata_platform::PlatformEvent::WindowResized { width, height } = event {
                 let wf = (*width).max(1) as f32;
                 let hf = (*height).max(1) as f32;
-                let size_changed = (rt.viewport_width - wf).abs() > 0.01
-                    || (rt.viewport_height - hf).abs() > 0.01;
+                let size_changed =
+                    (rt.viewport_width - wf).abs() > 0.01 || (rt.viewport_height - hf).abs() > 0.01;
                 rt.viewport_width = wf;
                 rt.viewport_height = hf;
                 if size_changed {
@@ -1220,11 +1232,7 @@ where
                 } else if mcp_changed {
                     rt.mark_paint_dirty();
                 }
-                if scroll_changed
-                    || anim_changed
-                    || caret_changed
-                    || tooltip_changed
-                    || mcp_changed
+                if scroll_changed || anim_changed || caret_changed || tooltip_changed || mcp_changed
                 {
                     needs_redraw = true;
                 }
@@ -1241,7 +1249,8 @@ where
                 {
                     let interval = explicit_interval.unwrap_or_else(primary_refresh_interval);
                     let now = std::time::Instant::now();
-                    let deadline = *next_deadline_opt.get_or_insert_with(|| *last_called + interval);
+                    let deadline =
+                        *next_deadline_opt.get_or_insert_with(|| *last_called + interval);
                     let vsync_driven = explicit_interval.is_none()
                         && strata_platform::gtk_prev_tick_vsync_presented();
                     let tolerance = if explicit_interval.is_none() {
@@ -1279,6 +1288,13 @@ where
                                 needs_redraw = true;
                             }
                             FrameOutcome::RepaintCanvas3D => {
+                                rt.mark_viewport_3d_dirty();
+                            }
+                            FrameOutcome::RepaintCanvas2D => {
+                                rt.mark_canvas2d_dirty();
+                            }
+                            FrameOutcome::RepaintCanvases => {
+                                rt.mark_canvas2d_dirty();
                                 rt.mark_viewport_3d_dirty();
                             }
                             FrameOutcome::Unchanged => {}
@@ -1604,6 +1620,13 @@ where
             }
         }
 
+        if !needs_rebuild
+            && strata_dom::has_pending_focus_commands()
+            && runtime_event.borrow_mut().flush_pending_focus_commands()
+        {
+            needs_redraw = true;
+        }
+
         if perf_logging_enabled() && needs_rebuild {
             eprintln!("[perf] rebuild_trigger: {:?}", event);
         }
@@ -1618,6 +1641,8 @@ where
             && !needs_redraw
             && !defer_3d_to_frame_hook
             && runtime_event.borrow().poll_retained_3d_dirty();
+        let canvas_2d_dirty =
+            !needs_rebuild && !needs_redraw && runtime_event.borrow().poll_canvas2d_dirty();
 
         let refresh_pointer_cursor = |rt: &mut AppRuntime| {
             let (px, py) = rt.last_mouse_pos;
@@ -1666,12 +1691,17 @@ where
                 let sig_dur = sig_start.elapsed();
                 let view_start = std::time::Instant::now();
                 #[cfg(feature = "hot-reload")]
-                let hot_view = hmr_event.borrow().as_ref().and_then(|h| h.render_active_view());
+                let hot_view = hmr_event
+                    .borrow()
+                    .as_ref()
+                    .and_then(|h| h.render_active_view());
                 #[cfg(not(feature = "hot-reload"))]
                 let hot_view: Option<View> = None;
                 let new_view = match hot_view {
                     Some(v) => v,
-                    None => strata_dom::with_root_component_scope(|| (root_fn_event.borrow_mut())()),
+                    None => {
+                        strata_dom::with_root_component_scope(|| (root_fn_event.borrow_mut())())
+                    }
                 };
                 let view_dur = view_start.elapsed();
                 {
@@ -1684,14 +1714,17 @@ where
                 if strata_dom::reactive::has_dirty_signals() {
                     let _ = strata_dom::reactive::take_dirty_signals();
                     #[cfg(feature = "hot-reload")]
-                    let follow_hot = hmr_event.borrow().as_ref().and_then(|h| h.render_active_view());
+                    let follow_hot = hmr_event
+                        .borrow()
+                        .as_ref()
+                        .and_then(|h| h.render_active_view());
                     #[cfg(not(feature = "hot-reload"))]
                     let follow_hot: Option<View> = None;
                     let follow_view = match follow_hot {
                         Some(v) => v,
-                        None => strata_dom::with_root_component_scope(|| {
-                            (root_fn_event.borrow_mut())()
-                        }),
+                        None => {
+                            strata_dom::with_root_component_scope(|| (root_fn_event.borrow_mut())())
+                        }
                     };
                     runtime_event.borrow_mut().update_view(follow_view);
                 }
@@ -1720,14 +1753,24 @@ where
                 refresh_pointer_cursor(&mut runtime_event.borrow_mut());
             }
             (true, true)
-        } else if retained_3d_dirty {
+        } else if canvas_2d_dirty || retained_3d_dirty {
             #[cfg(target_os = "linux")]
             if strata_platform::gtk_is_closing() {
                 return (false, false);
             }
-            runtime_event
-                .borrow_mut()
-                .set_rebuild_reason(RebuildReason::RepaintCanvas3D);
+            {
+                let mut rt = runtime_event.borrow_mut();
+                if canvas_2d_dirty {
+                    let _ = rt.repaint_canvas2d_in_place();
+                }
+                let reason = match (canvas_2d_dirty, retained_3d_dirty) {
+                    (true, true) => RebuildReason::RepaintCanvases,
+                    (true, false) => RebuildReason::RepaintCanvas2D,
+                    (false, true) => RebuildReason::RepaintCanvas3D,
+                    (false, false) => unreachable!(),
+                };
+                rt.set_rebuild_reason(reason);
+            }
             if matches!(
                 event,
                 strata_platform::PlatformEvent::MouseDown { .. }
@@ -1806,6 +1849,15 @@ where
                     .as_ref()
                     .is_some_and(|c| c.fade_opacity > 0.001);
                 let overlay_dirty = dl_changed || rebuild_done || mcp_active;
+                let overlay_damage = if overlay_dirty {
+                    rt.take_pending_overlay_damage_rects()
+                } else {
+                    None
+                };
+                let portal_only = overlay_dirty
+                    && !dl_recompiled
+                    && rt.last_repaint_was_portal_only()
+                    && !mcp_active;
                 let (w, h) = (rt.viewport_width, rt.viewport_height);
                 let cursor_tuple = rt
                     .mcp_cursor
@@ -1822,6 +1874,10 @@ where
                 } else {
                     None
                 });
+                strata_platform::gtk_set_pending_overlay_damage(
+                    overlay_damage.clone(),
+                    portal_only,
+                );
                 let gpu_timings = strata_platform::try_present_display_list_gpu_timed(
                     &rt.display_list,
                     w,
@@ -1831,7 +1887,9 @@ where
                     cursor_pair,
                 );
                 strata_platform::gtk_set_pending_scroll_blit(None);
+                strata_platform::gtk_set_pending_overlay_damage(None, false);
                 if gpu_timings.presented {
+                    strata_platform::gtk_set_pending_cairo_damage(None);
                     last_presented_dl_gen_ev.set(dl_gen);
                     rt.record_raster_time(gpu_timings.raster_2d);
                     rt.record_wgpu_3d_submit_time(gpu_timings.wgpu_3d_submit);
@@ -1845,7 +1903,8 @@ where
                     });
                     if let (Some(t0), Some(t1)) = (t_ev_start, t_after_inner) {
                         let now = std::time::Instant::now();
-                        let gap_ms = now.duration_since(last_present_instant).as_secs_f64() * 1000.0;
+                        let gap_ms =
+                            now.duration_since(last_present_instant).as_secs_f64() * 1000.0;
                         last_present_instant = now;
                         let inner_ms = t1.duration_since(t0).as_secs_f64() * 1000.0;
                         let pres_ms = now.duration_since(t1).as_secs_f64() * 1000.0;
@@ -1867,6 +1926,10 @@ where
                     }
                     return false;
                 }
+                strata_platform::gtk_set_pending_cairo_damage(overlay_damage);
+            } else if redraw {
+                let cairo_damage = rt.take_pending_overlay_damage_rects();
+                strata_platform::gtk_set_pending_cairo_damage(cairo_damage);
             }
             return redraw;
         }
@@ -1925,15 +1988,14 @@ where
         {
             return Some(std::time::Duration::ZERO);
         }
-        let hook_due = frame_hook_wakeup
-            .borrow_mut()
-            .as_mut()
-            .map(|(explicit_interval, last_called, next_deadline_opt, _)| {
+        let hook_due = frame_hook_wakeup.borrow_mut().as_mut().map(
+            |(explicit_interval, last_called, next_deadline_opt, _)| {
                 let interval = explicit_interval.unwrap_or_else(primary_refresh_interval);
                 let now = std::time::Instant::now();
                 let deadline = *next_deadline_opt.get_or_insert_with(|| *last_called + interval);
                 deadline.saturating_duration_since(now)
-            });
+            },
+        );
         compute_next_wakeup(&runtime_wakeup.borrow(), hook_due, uncapped_present)
     };
 
@@ -2009,17 +2071,14 @@ mod tests {
 
         // Explicit mark_dirty() must also request immediate wakeup.
         mark_dirty();
-        assert_eq!(
-            compute_next_wakeup(&rt, None, false),
-            Some(Duration::ZERO)
-        );
+        assert_eq!(compute_next_wakeup(&rt, None, false), Some(Duration::ZERO));
         let _ = take_dirty_signals();
     }
 
     #[test]
     fn slow_frame_gate_ignores_healthy_vsync_vblank_wait_and_flags_real_spikes() {
         let target_144hz = 1000.0 / 144.0; // ~6.944 ms
-        // Healthy 144 Hz Fifo VSync frame: present blocks ~6.7 ms waiting for VBlank.
+                                           // Healthy 144 Hz Fifo VSync frame: present blocks ~6.7 ms waiting for VBlank.
         assert!(
             !should_log_slow_frame(6.94, 0.22, 6.72, target_144hz, true),
             "Healthy 144 Hz Fifo frame must not emit slow_frame warning"
@@ -2094,4 +2153,3 @@ mod tests {
         );
     }
 }
-

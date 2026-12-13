@@ -232,7 +232,11 @@ pub fn export_display_list_to_pdf(
                     }
                     emit_alpha_state(&mut content, &mut ext_gstates, alpha_f(frag.style.color.a));
                     emit_fill_rgb(&mut content, frag.style.color);
-                    let font_key = if frag.style.is_monospace { "/F3" } else { "/F1" };
+                    let font_key = if frag.style.is_monospace {
+                        "/F3"
+                    } else {
+                        "/F1"
+                    };
                     let baseline_y = flip_y(frag.bounds.y + frag.style.font_size * 0.82);
                     let _ = writeln!(
                         content,
@@ -249,6 +253,8 @@ pub fn export_display_list_to_pdf(
                 path_data,
                 stroke_color,
                 fill_color,
+                fill_gradient,
+                stroke_gradient,
                 stroke_width,
                 view_box,
                 ..
@@ -267,18 +273,22 @@ pub fn export_display_list_to_pdf(
                 if path_ops.is_empty() {
                     continue;
                 }
-                if let Some(fc) = fill_color {
+                let effective_fill =
+                    (*fill_color).or_else(|| fill_gradient.as_ref().and_then(|g| g.fallback_color()));
+                let effective_stroke = (*stroke_color)
+                    .or_else(|| stroke_gradient.as_ref().and_then(|g| g.fallback_color()));
+                if let Some(fc) = effective_fill {
                     if fc.a > 0 {
                         emit_alpha_state(&mut content, &mut ext_gstates, alpha_f(fc.a));
-                        emit_fill_rgb(&mut content, *fc);
+                        emit_fill_rgb(&mut content, fc);
                         content.push_str(&path_ops);
                         let _ = writeln!(content, "f");
                     }
                 }
-                if let Some(sc) = stroke_color {
+                if let Some(sc) = effective_stroke {
                     if sc.a > 0 && *stroke_width > 0.0 {
                         emit_alpha_state(&mut content, &mut ext_gstates, alpha_f(sc.a));
-                        emit_stroke_rgb(&mut content, *sc);
+                        emit_stroke_rgb(&mut content, sc);
                         let _ = writeln!(content, "{:.3} w", stroke_width);
                         content.push_str(&path_ops);
                         let _ = writeln!(content, "S");
@@ -652,8 +662,7 @@ fn assemble_pdf_document(
     );
 
     // Build Page Resources dictionary (Fonts + ExtGStates + Image XObjects)
-    let mut resources =
-        String::from("<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>");
+    let mut resources = String::from("<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>");
     if !ext_gstates.is_empty() {
         resources.push_str(" /ExtGState <<");
         for (name, alpha) in ext_gstates {
@@ -828,8 +837,10 @@ fn emit_canvas2d_pdf_commands(
                 if segments.is_empty() {
                     let _ = writeln!(out, "[] 0 d");
                 } else {
-                    let parts: Vec<String> =
-                        segments.iter().map(|s| format!("{:.3}", s.max(0.0))).collect();
+                    let parts: Vec<String> = segments
+                        .iter()
+                        .map(|s| format!("{:.3}", s.max(0.0)))
+                        .collect();
                     let _ = writeln!(out, "[{}] {:.3} d", parts.join(" "), offset);
                 }
             }
@@ -839,10 +850,7 @@ fn emit_canvas2d_pdf_commands(
                 }
             }
             CanvasCommand::ClearRect { .. } => {}
-            CanvasCommand::FillRect {
-                bounds: r,
-                color,
-            } => {
+            CanvasCommand::FillRect { bounds: r, color } => {
                 if color.a == 0 || r.width <= 0.0 || r.height <= 0.0 {
                     continue;
                 }
@@ -1042,9 +1050,7 @@ fn emit_canvas2d_pdf_commands(
                     CanvasTextAlign::Left | CanvasTextAlign::Start => *x,
                 };
                 let baseline_y_css = match text_baseline {
-                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => {
-                        *y + font_size * 0.82
-                    }
+                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => *y + font_size * 0.82,
                     CanvasTextBaseline::Middle => *y + font_size * 0.32,
                     CanvasTextBaseline::Bottom | CanvasTextBaseline::Ideographic => {
                         *y - font_size * 0.18
@@ -1101,9 +1107,7 @@ fn emit_canvas2d_pdf_commands(
                     CanvasTextAlign::Left | CanvasTextAlign::Start => *x,
                 };
                 let baseline_y_css = match text_baseline {
-                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => {
-                        *y + font_size * 0.82
-                    }
+                    CanvasTextBaseline::Top | CanvasTextBaseline::Hanging => *y + font_size * 0.82,
                     CanvasTextBaseline::Middle => *y + font_size * 0.32,
                     CanvasTextBaseline::Bottom | CanvasTextBaseline::Ideographic => {
                         *y - font_size * 0.18
@@ -1182,10 +1186,7 @@ fn emit_canvas_verbs_pdf(
                 let c1y = cur_y + (2.0 / 3.0) * (qy - cur_y);
                 let c2x = ex + (2.0 / 3.0) * (qx - ex);
                 let c2y = ey + (2.0 / 3.0) * (qy - ey);
-                let _ = writeln!(
-                    out,
-                    "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c"
-                );
+                let _ = writeln!(out, "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c");
                 cur_x = ex;
                 cur_y = ey;
                 emitted = true;
@@ -1208,10 +1209,7 @@ fn emit_canvas_verbs_pdf(
                     let _ = writeln!(out, "{c1x:.3} {c1y:.3} m");
                     has_point = true;
                 }
-                let _ = writeln!(
-                    out,
-                    "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c"
-                );
+                let _ = writeln!(out, "{c1x:.3} {c1y:.3} {c2x:.3} {c2y:.3} {ex:.3} {ey:.3} c");
                 cur_x = ex;
                 cur_y = ey;
                 emitted = true;
@@ -1335,10 +1333,19 @@ mod tests {
         assert!(text.contains("re f"), "Canvas2D FillRect must emit re f");
         assert!(text.contains("1 J"), "Round line cap must emit 1 J");
         assert!(text.contains("2 j"), "Bevel line join must emit 2 j");
-        assert!(text.contains("[6.000 3.000] 0.000 d"), "Dash pattern must emit d");
-        assert!(text.contains(" c\n"), "Quadratic/Arc curves must emit cubic c operators");
+        assert!(
+            text.contains("[6.000 3.000] 0.000 d"),
+            "Dash pattern must emit d"
+        );
+        assert!(
+            text.contains(" c\n"),
+            "Quadratic/Arc curves must emit cubic c operators"
+        );
         assert!(text.contains("h\n"), "ClosePath must emit h");
-        assert!(text.contains("/F3 14.00 Tf"), "Monospace text must select /F3");
+        assert!(
+            text.contains("/F3 14.00 Tf"),
+            "Monospace text must select /F3"
+        );
         assert!(text.contains("(VECTOR OK) Tj ET"), "FillText must emit Tj");
     }
 }

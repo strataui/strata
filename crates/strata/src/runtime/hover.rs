@@ -55,7 +55,7 @@ impl AppRuntime {
         Self::hit_test_node_path_rec(blueprint, layout, px, py, &mut path)
     }
 
-    fn collect_top_layer_hover_portals<'a>(
+    pub(crate) fn collect_top_layer_hover_portals<'a>(
         bp: &'a NodeBlueprint,
         layout: &'a LayoutNode,
         current_path: &mut Vec<usize>,
@@ -76,9 +76,9 @@ impl AppRuntime {
                 out.push((child_bp, child_layout, current_path.clone()));
             }
             if !child_layout.children.is_empty()
-                && ((child_layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID)
-                    == 0
-                    || (child_layout.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_TOP_LAYER)
+                && ((child_layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID) == 0
+                    || (child_layout.subtree_hit_flags
+                        & strata_layout::tree::SUBTREE_HAS_TOP_LAYER)
                         != 0)
             {
                 Self::collect_top_layer_hover_portals(child_bp, child_layout, current_path, out);
@@ -87,12 +87,153 @@ impl AppRuntime {
         }
     }
 
+    /// Resolves whether a hit-tested document path opts into passing through a fullscreen
+    /// `data-portal-backdrop` overlay (e.g., frameless titlebar drag areas and window controls).
+    ///
+    /// Walks from the innermost hit node outward to the root so nearest explicit attributes win:
+    /// - `data-portal-passthrough="true"` immediately passes through (even on buttons that also
+    ///   declare `data-app-region="no-drag"`).
+    /// - `data-portal-passthrough="false"` immediately blocks.
+    /// - Otherwise `data-app-region="no-drag"` blocks (keeping titlebar menu triggers inert under
+    ///   modal backdrops) and `data-app-region="drag"` passes through.
+    pub(crate) fn path_is_portal_backdrop_passthrough(
+        blueprint: &NodeBlueprint,
+        layout: &LayoutNode,
+        path: &[usize],
+    ) -> bool {
+        let chain = Self::resolve_chain_for_path(blueprint, layout, path);
+        for (bp, _) in chain.into_iter().rev() {
+            let NodeBlueprint::Element { attributes, .. } = bp else {
+                continue;
+            };
+            let mut explicit_passthrough: Option<bool> = None;
+            let mut app_region_drag: Option<bool> = None;
+            for attr in attributes {
+                if let strata_dom::Attribute::Property { key, value } = attr {
+                    if key == "data-portal-passthrough" {
+                        let v = value.trim();
+                        if v.eq_ignore_ascii_case("true")
+                            || v == "1"
+                            || v.eq_ignore_ascii_case("yes")
+                        {
+                            explicit_passthrough = Some(true);
+                        } else if v.eq_ignore_ascii_case("false")
+                            || v == "0"
+                            || v.eq_ignore_ascii_case("no")
+                        {
+                            explicit_passthrough = Some(false);
+                        }
+                    } else if key == "data-app-region" || key == "app-region" {
+                        let v = value.trim();
+                        if v.eq_ignore_ascii_case("no-drag") {
+                            app_region_drag = Some(false);
+                        } else if v.eq_ignore_ascii_case("drag") {
+                            app_region_drag = Some(true);
+                        }
+                    }
+                }
+            }
+            if let Some(pass) = explicit_passthrough {
+                return pass;
+            }
+            if let Some(is_drag) = app_region_drag {
+                return is_drag;
+            }
+        }
+        false
+    }
+
+    /// Returns the path of the topmost transient (`data-portal-dismiss-on-passthrough="true"`)
+    /// portal backdrop covering `(px, py)` when hit-testing passed through it to underlying
+    /// document chrome (such as a frameless titlebar drag region or window control).
+    pub(crate) fn find_passthrough_transient_backdrop_at(
+        blueprint: &NodeBlueprint,
+        layout: &LayoutNode,
+        px: f32,
+        py: f32,
+    ) -> Option<Vec<usize>> {
+        if (layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID) != 0
+            && (layout.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_TOP_LAYER) == 0
+        {
+            return None;
+        }
+        let mut portals = Vec::new();
+        let mut scan_path = Vec::new();
+        Self::collect_top_layer_hover_portals(blueprint, layout, &mut scan_path, &mut portals);
+        let mut blocked_backdrops = false;
+        for (p_bp, p_layout, mut p_path) in portals.into_iter().rev() {
+            let is_backdrop = Self::is_portal_backdrop_bp(p_bp);
+            if blocked_backdrops && is_backdrop {
+                continue;
+            }
+            if let Some(hit) = Self::hit_test_node_path_sc(p_bp, p_layout, px, py, &[], &mut p_path)
+            {
+                if is_backdrop {
+                    let dismiss_on_pass =
+                        Self::bp_attr_is_true(p_bp, "data-portal-dismiss-on-passthrough");
+                    if dismiss_on_pass {
+                        return Some(hit);
+                    }
+                    return None;
+                }
+                return None;
+            }
+            if !is_backdrop
+                && Self::top_layer_portal_node_is_visual_content(p_bp, p_layout, px, py, 0)
+            {
+                blocked_backdrops = true;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn bp_attr_is_true(bp: &NodeBlueprint, attr_name: &str) -> bool {
+        let NodeBlueprint::Element { attributes, .. } = bp else {
+            return false;
+        };
+        attributes.iter().any(|a| {
+            matches!(
+                a,
+                strata_dom::Attribute::Property { key, value }
+                    if key == attr_name
+                        && !value.trim().eq_ignore_ascii_case("false")
+                        && value.trim() != "0"
+                        && !value.trim().eq_ignore_ascii_case("no")
+                        && !value.trim().eq_ignore_ascii_case("off")
+            )
+        })
+    }
+
     pub(crate) fn hit_test_node_path_rec(
         blueprint: &NodeBlueprint,
         layout: &LayoutNode,
         px: f32,
         py: f32,
         current_path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        Self::hit_test_node_path_rec_impl(blueprint, layout, px, py, current_path, false)
+    }
+
+    /// Hit-tests `(px, py)` while skipping `data-portal-backdrop` layers (used when an outside
+    /// right-click just dismissed a transient portal and the paired `ContextMenu` event should
+    /// target the underlying element on the first click).
+    pub(crate) fn hit_test_node_path_skipping_backdrops(
+        blueprint: &NodeBlueprint,
+        layout: &LayoutNode,
+        px: f32,
+        py: f32,
+    ) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        Self::hit_test_node_path_rec_impl(blueprint, layout, px, py, &mut path, true)
+    }
+
+    fn hit_test_node_path_rec_impl(
+        blueprint: &NodeBlueprint,
+        layout: &LayoutNode,
+        px: f32,
+        py: f32,
+        current_path: &mut Vec<usize>,
+        skip_backdrops: bool,
     ) -> Option<Vec<usize>> {
         if current_path.is_empty()
             && ((layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID) == 0
@@ -104,12 +245,31 @@ impl AppRuntime {
             let mut blocked_backdrops = false;
             for (p_bp, p_layout, mut p_path) in portals.into_iter().rev() {
                 let is_backdrop = Self::is_portal_backdrop_bp(p_bp);
-                if blocked_backdrops && is_backdrop {
+                if is_backdrop && (blocked_backdrops || skip_backdrops) {
                     continue;
                 }
                 if let Some(hit) =
                     Self::hit_test_node_path_sc(p_bp, p_layout, px, py, &[], &mut p_path)
                 {
+                    if is_backdrop {
+                        let mut doc_path = Vec::new();
+                        if let Some(under_path) = Self::hit_test_node_path_sc(
+                            blueprint,
+                            layout,
+                            px,
+                            py,
+                            &[],
+                            &mut doc_path,
+                        ) {
+                            if Self::path_is_portal_backdrop_passthrough(
+                                blueprint,
+                                layout,
+                                &under_path,
+                            ) {
+                                return Some(under_path);
+                            }
+                        }
+                    }
                     return Some(hit);
                 }
                 if !is_backdrop
@@ -409,10 +569,12 @@ impl AppRuntime {
             || layout.style.overflow_y != strata_style::types::Overflow::Visible;
         let own_allows = !own_clips || layout.geometry.border_box.contains_point(px, py);
 
-        let need_hoisted = (layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID) == 0
-            || layout.children.iter().any(|c| {
-                (c.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_HOISTED) != 0
-            });
+        let need_hoisted = (layout.subtree_hit_flags & strata_layout::tree::SUBTREE_META_VALID)
+            == 0
+            || layout
+                .children
+                .iter()
+                .any(|c| (c.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_HOISTED) != 0);
         let mut negative_z = Vec::new();
         if need_hoisted {
             let mut base_steps = Vec::with_capacity(eff_inherited.len() + 1);
@@ -453,7 +615,14 @@ impl AppRuntime {
                 let hit = if is_sc {
                     Self::hit_test_node_path_sc(c_bp, c_layout, px, py, &c_steps, &mut path_buf)
                 } else {
-                    Self::hit_test_node_path_in_flow(c_bp, c_layout, px, py, &c_steps, &mut path_buf)
+                    Self::hit_test_node_path_in_flow(
+                        c_bp,
+                        c_layout,
+                        px,
+                        py,
+                        &c_steps,
+                        &mut path_buf,
+                    )
                 };
                 if hit.is_some() {
                     return hit;
@@ -990,30 +1159,50 @@ impl AppRuntime {
         self.dispatch_boundary_events(old_path.as_deref(), new_path.as_deref(), px, py);
         let tooltip_changed = self.sync_hover_tooltip(px, py);
 
+        // When both old and new hover paths exist and no sibling `:hover` combinator is active,
+        // every ancestor along their longest common prefix remained `:hover` before AND after.
+        // Only nodes strictly below the shared prefix flipped `:hover` state, eliminating
+        // spurious repaints when moving between static children inside a hovered button or modal.
+        let shared_prefix_len = match (old_path.as_deref(), new_path.as_deref()) {
+            (Some(op), Some(np)) if !self.stylesheet_index.has_sibling_hover_rule => {
+                Some(op.iter().zip(np.iter()).take_while(|(a, b)| a == b).count())
+            }
+            _ => None,
+        };
+
         let old_has_effects = old_path.as_deref().is_some_and(|p| {
-            Self::node_path_has_hover_effects_with_index(
+            Self::node_path_has_hover_effects_from_depth(
                 &self.root_blueprint,
                 p,
+                shared_prefix_len,
                 &self.cached_stylesheets,
                 &self.stylesheet_index,
             )
         });
         let new_has_effects = new_path.as_deref().is_some_and(|p| {
-            Self::node_path_has_hover_effects_with_index(
+            Self::node_path_has_hover_effects_from_depth(
                 &self.root_blueprint,
                 p,
+                shared_prefix_len,
                 &self.cached_stylesheets,
                 &self.stylesheet_index,
             )
         });
 
         if old_has_effects || new_has_effects {
-            let has_listeners = old_path
-                .as_deref()
-                .is_some_and(|p| Self::path_has_hover_listeners(&self.root_blueprint, p))
-                || new_path
-                    .as_deref()
-                    .is_some_and(|p| Self::path_has_hover_listeners(&self.root_blueprint, p));
+            let has_listeners = old_path.as_deref().is_some_and(|p| {
+                Self::path_has_hover_listeners_from_depth(
+                    &self.root_blueprint,
+                    p,
+                    shared_prefix_len,
+                )
+            }) || new_path.as_deref().is_some_and(|p| {
+                Self::path_has_hover_listeners_from_depth(
+                    &self.root_blueprint,
+                    p,
+                    shared_prefix_len,
+                )
+            });
             let layout_required = old_path.as_deref().is_some_and(|p| {
                 Self::path_hover_affects_layout_with_sheets(
                     &self.root_blueprint,
@@ -1043,7 +1232,7 @@ impl AppRuntime {
             } else {
                 self.hover_paint_only = true;
                 let hover_start = std::time::Instant::now();
-                let fast_ok = self.restyle_hover_subtrees_fast(
+                let fast_ok = self.restyle_hover_subtrees_fast_with_skip(
                     if old_has_effects {
                         old_path.as_deref()
                     } else {
@@ -1054,6 +1243,7 @@ impl AppRuntime {
                     } else {
                         None
                     },
+                    shared_prefix_len,
                 );
                 self.last_hover_fast_path_used = fast_ok;
                 if fast_ok {
@@ -1113,8 +1303,12 @@ impl AppRuntime {
         if transplanted && !has_layout_transition {
             strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
         } else {
-            self.applied_scroll_offsets.clear();
-            self.applied_portal_offsets.clear();
+            if transplanted {
+                self.unapply_scroll_offsets();
+            } else {
+                self.applied_scroll_offsets.clear();
+                self.applied_portal_offsets.clear();
+            }
             if has_layout_transition {
                 self.invalidate_layout_for_node_ids(&layout_node_ids);
             }
@@ -1173,14 +1367,32 @@ impl AppRuntime {
         stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
         index: &StylesheetSelectorIndex,
     ) -> bool {
-        let mut path_nodes: Vec<&NodeBlueprint> = Vec::with_capacity(path.len() + 1);
+        Self::node_path_has_hover_effects_from_depth(blueprint, path, None, stylesheets, index)
+    }
+
+    /// Checks whether any node along `path` whose `:hover` state actually changed (strictly below
+    /// `shared_prefix_len` when both old and new paths share an unchanged hovered ancestor prefix,
+    /// or from root when `None`) has hover styles, `group-hover:` effects, or boundary listeners.
+    pub(crate) fn node_path_has_hover_effects_from_depth(
+        blueprint: &NodeBlueprint,
+        path: &[usize],
+        shared_prefix_len: Option<usize>,
+        stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+        index: &StylesheetSelectorIndex,
+    ) -> bool {
+        let mut diverging_nodes: Vec<&NodeBlueprint> = Vec::with_capacity(path.len() + 1);
         let mut cur_bp = blueprint;
-        if Self::node_has_hover_effects(cur_bp) {
+        let check_root = shared_prefix_len.is_none();
+        if check_root {
+            if Self::node_has_hover_effects(cur_bp) {
+                return true;
+            }
+            diverging_nodes.push(cur_bp);
+        } else if Self::node_has_bubbling_hover_listeners(cur_bp) {
             return true;
         }
-        path_nodes.push(cur_bp);
 
-        for &idx in path {
+        for (step_idx, &idx) in path.iter().enumerate() {
             match cur_bp {
                 NodeBlueprint::Element { children, .. } | NodeBlueprint::Fragment(children) => {
                     let mut flat = Vec::new();
@@ -1194,22 +1406,42 @@ impl AppRuntime {
                 }
                 _ => break,
             }
-            if Self::node_has_hover_effects(cur_bp) {
+            let depth = step_idx + 1;
+            let in_diverging_suffix = shared_prefix_len.is_none_or(|shared| depth > shared);
+            if in_diverging_suffix {
+                if Self::node_has_hover_effects(cur_bp) {
+                    return true;
+                }
+                diverging_nodes.push(cur_bp);
+            } else if Self::node_has_bubbling_hover_listeners(cur_bp) {
                 return true;
             }
-            path_nodes.push(cur_bp);
         }
 
-        if stylesheets.is_empty() || !index.has_any_hover_rule {
+        if stylesheets.is_empty() || !index.has_any_hover_rule || diverging_nodes.is_empty() {
             return false;
         }
 
-        for bp in &path_nodes {
+        for bp in &diverging_nodes {
             if Self::single_node_matches_stylesheet_hover(bp, stylesheets, index) {
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    fn node_has_bubbling_hover_listeners(node: &NodeBlueprint) -> bool {
+        match node {
+            NodeBlueprint::Element { attributes, .. } => attributes.iter().any(|attr| match attr {
+                strata_dom::Attribute::EventListener { event, .. } => matches!(
+                    event,
+                    strata_dom::EventType::MouseOver | strata_dom::EventType::MouseOut
+                ),
+                _ => false,
+            }),
+            _ => false,
+        }
     }
 
     /// Fast paint-only hover restyle that updates only the diverging subtrees along
@@ -1220,7 +1452,21 @@ impl AppRuntime {
         old_path: Option<&[usize]>,
         new_path: Option<&[usize]>,
     ) -> bool {
-        self.restyle_interaction_subtrees_fast(old_path, new_path, false)
+        self.restyle_interaction_subtrees_fast_with_skip(old_path, new_path, false, None)
+    }
+
+    pub(crate) fn restyle_hover_subtrees_fast_with_skip(
+        &mut self,
+        old_path: Option<&[usize]>,
+        new_path: Option<&[usize]>,
+        shared_prefix_len: Option<usize>,
+    ) -> bool {
+        self.restyle_interaction_subtrees_fast_with_skip(
+            old_path,
+            new_path,
+            false,
+            shared_prefix_len,
+        )
     }
 
     pub(crate) fn restyle_interaction_subtrees_fast(
@@ -1229,18 +1475,30 @@ impl AppRuntime {
         new_path: Option<&[usize]>,
         include_active: bool,
     ) -> bool {
-        if Self::node_has_hover_effects(&self.root_blueprint)
-            || Self::single_node_matches_stylesheet_hover(
-                &self.root_blueprint,
-                &self.cached_stylesheets,
-                &self.stylesheet_index,
-            )
-            || (include_active
-                && (Self::node_has_active_classes(&self.root_blueprint)
-                    || Self::path_nodes_match_stylesheet_active(
-                        &[&self.root_blueprint],
-                        &self.cached_stylesheets,
-                    )))
+        self.restyle_interaction_subtrees_fast_with_skip(old_path, new_path, include_active, None)
+    }
+
+    pub(crate) fn restyle_interaction_subtrees_fast_with_skip(
+        &mut self,
+        old_path: Option<&[usize]>,
+        new_path: Option<&[usize]>,
+        include_active: bool,
+        shared_prefix_len: Option<usize>,
+    ) -> bool {
+        let root_hover_flipped = include_active || shared_prefix_len.is_none();
+        if root_hover_flipped
+            && (Self::node_has_hover_effects(&self.root_blueprint)
+                || Self::single_node_matches_stylesheet_hover(
+                    &self.root_blueprint,
+                    &self.cached_stylesheets,
+                    &self.stylesheet_index,
+                )
+                || (include_active
+                    && (Self::node_has_active_classes(&self.root_blueprint)
+                        || Self::path_nodes_match_stylesheet_active(
+                            &[&self.root_blueprint],
+                            &self.cached_stylesheets,
+                        ))))
         {
             self.last_hover_fast_path_bailout = Some("RootHasHoverEffects".to_string());
             return false;
@@ -1250,6 +1508,12 @@ impl AppRuntime {
                 Some("StylesheetSiblingHoverCombinator".to_string());
             return false;
         }
+
+        let skip_shared_depth = if include_active {
+            0
+        } else {
+            shared_prefix_len.unwrap_or(0)
+        };
 
         fn subtree_has_animations(node: &LayoutNode) -> bool {
             if !node.style.animations.is_empty() {
@@ -1271,12 +1535,13 @@ impl AppRuntime {
             layout_root: &mut LayoutNode,
             target_path: &[usize],
             include_active: bool,
+            skip_shared_depth: usize,
             ctx: &InteractionContext,
             stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
             sheet_index: &StylesheetSelectorIndex,
             path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
             base_node_styles: &std::collections::HashMap<u64, ComputedStyle>,
-            restyled_paths: &mut Vec<(Vec<usize>, bool)>,
+            restyled_paths: &mut Vec<(Vec<usize>, bool, Option<strata_layout::Rect>)>,
             bailout: &mut Option<String>,
         ) -> bool {
             let mut cur_bp = bp_root;
@@ -1290,10 +1555,8 @@ impl AppRuntime {
                 // Push current node onto ancestor stack before descending to its child.
                 let next_group_state = if let NodeBlueprint::Element { classes, .. } = cur_bp {
                     if AppRuntime::classes_have_group_marker(classes) {
-                        let self_hovered =
-                            ctx.hovered_path.is_some_and(|h| h.starts_with(&prefix));
-                        let self_focused =
-                            ctx.focused_path.is_some_and(|f| f.starts_with(&prefix));
+                        let self_hovered = ctx.hovered_path.is_some_and(|h| h.starts_with(&prefix));
+                        let self_focused = ctx.focused_path.is_some_and(|f| f.starts_with(&prefix));
                         let self_active = self_hovered && ctx.is_mouse_down;
                         (
                             group_state.0 || self_hovered,
@@ -1335,23 +1598,27 @@ impl AppRuntime {
                 // hover ancestor between old_path and new_path), we are already up to date.
                 if restyled_paths
                     .iter()
-                    .any(|(rp, _)| prefix.starts_with(rp.as_slice()))
+                    .any(|(rp, _, _)| prefix.starts_with(rp.as_slice()))
                 {
                     return true;
                 }
 
-                let node_has_effect = AppRuntime::node_has_hover_effects(child_bp)
-                    || AppRuntime::single_node_matches_stylesheet_hover(
-                        child_bp,
-                        stylesheets,
-                        sheet_index,
-                    )
-                    || (include_active
-                        && (AppRuntime::node_has_active_classes(child_bp)
-                            || AppRuntime::path_nodes_match_stylesheet_active(
-                                &[child_bp],
-                                stylesheets,
-                            )));
+                // Skip shared unchanged hover ancestors (prefix.len() <= skip_shared_depth) so
+                // hovering between buttons inside a hoverable panel or portal only restyles the
+                // diverging buttons themselves.
+                let node_has_effect = prefix.len() > skip_shared_depth
+                    && (AppRuntime::node_has_hover_effects(child_bp)
+                        || AppRuntime::single_node_matches_stylesheet_hover(
+                            child_bp,
+                            stylesheets,
+                            sheet_index,
+                        )
+                        || (include_active
+                            && (AppRuntime::node_has_active_classes(child_bp)
+                                || AppRuntime::path_nodes_match_stylesheet_active(
+                                    &[child_bp],
+                                    stylesheets,
+                                ))));
                 if node_has_effect {
                     let parent_style =
                         parent_base_style.unwrap_or_else(|| cur_layout.style.clone());
@@ -1360,6 +1627,7 @@ impl AppRuntime {
                         *bailout = Some("SubtreeHasKeyframeAnimation".to_string());
                         return false;
                     }
+                    let pre_damage = AppRuntime::compute_node_paint_damage_rect(child_layout);
                     let has_trans = subtree_has_transitions(child_layout);
                     let mut ancestors_meta = AppRuntime::materialize_ancestor_metas(
                         &ancestor_stack,
@@ -1414,7 +1682,7 @@ impl AppRuntime {
                         return false;
                     }
                     *child_layout = rebuilt;
-                    restyled_paths.push((prefix.clone(), has_trans));
+                    restyled_paths.push((prefix.clone(), has_trans, pre_damage));
                     return true;
                 }
                 cur_bp = child_bp;
@@ -1432,7 +1700,7 @@ impl AppRuntime {
             is_mouse_down: self.is_mouse_down,
             is_dark_mode: self.is_dark_mode,
         };
-        let mut restyled_paths: Vec<(Vec<usize>, bool)> = Vec::new();
+        let mut restyled_paths: Vec<(Vec<usize>, bool, Option<strata_layout::Rect>)> = Vec::new();
         let mut bailout: Option<String> = None;
 
         if let Some(p) = old_path {
@@ -1441,6 +1709,7 @@ impl AppRuntime {
                 &mut self.layout_root,
                 p,
                 include_active,
+                skip_shared_depth,
                 &ctx,
                 &self.cached_stylesheets,
                 &self.stylesheet_index,
@@ -1459,6 +1728,7 @@ impl AppRuntime {
                 &mut self.layout_root,
                 p,
                 include_active,
+                skip_shared_depth,
                 &ctx,
                 &self.cached_stylesheets,
                 &self.stylesheet_index,
@@ -1477,23 +1747,58 @@ impl AppRuntime {
         // than flashing the final target text color.
         let now_ms = self.now_ms();
         let anims_active = self.had_active_animations || self.has_active_animations();
-        for (path, has_trans) in &restyled_paths {
+        for (path, has_trans, _) in &restyled_paths {
             if *has_trans {
                 self.sync_subtree_paint_transitions(path, now_ms);
             } else if anims_active {
                 self.sync_subtree_base_styles(path);
             }
         }
-        for (path, _) in &restyled_paths {
+        let mut all_damage_known = !restyled_paths.is_empty();
+        let mut damage_rects = Vec::with_capacity(restyled_paths.len() * 2);
+        for (path, _, pre_damage) in &restyled_paths {
             if let Some(node) = Self::find_layout_node_mut(&mut self.layout_root, path) {
                 strata_layout::box_model::refresh_inline_fragment_styles(node);
+            }
+            if all_damage_known {
+                match (
+                    *pre_damage,
+                    Self::get_layout_node(&self.layout_root, path)
+                        .and_then(Self::compute_node_paint_damage_rect),
+                ) {
+                    (Some(pre), Some(post)) => {
+                        let x1 = pre.x.min(post.x);
+                        let y1 = pre.y.min(post.y);
+                        let x2 = (pre.x + pre.width).max(post.x + post.width);
+                        let y2 = (pre.y + pre.height).max(post.y + post.height);
+                        damage_rects.push(strata_layout::Rect::new(
+                            x1,
+                            y1,
+                            (x2 - x1).max(0.0),
+                            (y2 - y1).max(0.0),
+                        ));
+                    }
+                    _ => {
+                        all_damage_known = false;
+                    }
+                }
             }
         }
 
         self.last_built_is_mouse_down = self.is_mouse_down;
         self.last_hover_fast_path_bailout = None;
         self.sync_active_input_layout();
-        self.compile_display_list();
+
+        let restyled_only_paths: Vec<Vec<usize>> =
+            restyled_paths.into_iter().map(|(p, _, _)| p).collect();
+        let damage_opt = if all_damage_known && !damage_rects.is_empty() {
+            Some(damage_rects)
+        } else {
+            None
+        };
+        if !self.try_patch_display_list_for_restyled_paths(&restyled_only_paths, damage_opt) {
+            self.compile_display_list();
+        }
         true
     }
 
@@ -1575,11 +1880,27 @@ impl AppRuntime {
 
     /// Returns true when any element on the path has mouse boundary listeners.
     pub(crate) fn path_has_hover_listeners(blueprint: &NodeBlueprint, path: &[usize]) -> bool {
+        Self::path_has_hover_listeners_from_depth(blueprint, path, None)
+    }
+
+    /// Returns true when any diverging element (strictly below `shared_prefix_len`) carries
+    /// `mouseenter`/`mouseleave` listeners, or any element along `path` carries bubbling
+    /// `mouseover`/`mouseout` listeners.
+    pub(crate) fn path_has_hover_listeners_from_depth(
+        blueprint: &NodeBlueprint,
+        path: &[usize],
+        shared_prefix_len: Option<usize>,
+    ) -> bool {
         let mut current = blueprint;
-        if Self::node_has_hover_listeners(current) {
+        let check_root = shared_prefix_len.is_none();
+        if if check_root {
+            Self::node_has_hover_listeners(current)
+        } else {
+            Self::node_has_bubbling_hover_listeners(current)
+        } {
             return true;
         }
-        for &idx in path {
+        for (step_idx, &idx) in path.iter().enumerate() {
             let mut flat = Vec::new();
             match current {
                 NodeBlueprint::Element { children, .. } | NodeBlueprint::Fragment(children) => {
@@ -1593,7 +1914,13 @@ impl AppRuntime {
                 return false;
             }
             current = flat[idx];
-            if Self::node_has_hover_listeners(current) {
+            let depth = step_idx + 1;
+            let in_diverging_suffix = shared_prefix_len.is_none_or(|shared| depth > shared);
+            if if in_diverging_suffix {
+                Self::node_has_hover_listeners(current)
+            } else {
+                Self::node_has_bubbling_hover_listeners(current)
+            } {
                 return true;
             }
         }

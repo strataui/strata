@@ -697,4 +697,3 @@ impl IntoClassList for Option<String> {
         self.map_or(ClassList::Empty, IntoClassList::into_class_list)
     }
 }
-

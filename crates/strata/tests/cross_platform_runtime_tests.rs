@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use strata::prelude::*;
 use strata_platform::{
-    KeyCode, Modifiers, MouseButton, PlatformEvent, SoftwareSurfacePresenter,
-    SwapchainCompositor, SwapchainFormat,
+    KeyCode, Modifiers, MouseButton, PlatformEvent, SoftwareSurfacePresenter, SwapchainCompositor,
+    SwapchainFormat,
 };
 use strata_render::orbit_controls::OrbitControls;
 use strata_render::scene3d::{Camera3D, Scene3D};
@@ -75,7 +75,11 @@ fn dispatch_native_platform_event_propagates_live_modifiers_on_mouse_down() {
     }
 
     let recorded = seen_mods.borrow();
-    assert_eq!(recorded.len(), 3, "Expected all 3 MouseDown buttons recorded");
+    assert_eq!(
+        recorded.len(),
+        3,
+        "Expected all 3 MouseDown buttons recorded"
+    );
     for (idx, expected_btn) in [(0, 0i16), (1, 1i16), (2, 2i16)] {
         assert_eq!(
             recorded[idx],

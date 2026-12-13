@@ -482,5 +482,3 @@ fn test_canvas3d_builder_zero_arg_closures_across_all_event_setters() {
         );
     }
 }
-
-
