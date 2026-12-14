@@ -145,6 +145,7 @@ struct DisplayOffscreenTarget {
     format: wgpu::TextureFormat,
     color: wgpu::Texture,
     view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
     readback: wgpu::Buffer,
     padded_bytes_per_row: u32,
 }
@@ -925,6 +926,141 @@ impl WgpuWindowPresenter {
         Ok((wgpu_submit_dur, present_dur))
     }
 
+    /// Configures GPU `backdrop-filter` blur mode (`ExactPerPanel` default vs `SharedQuarterRes`).
+    #[inline]
+    pub fn set_backdrop_blur_mode(&mut self, mode: strata_render::BackdropBlurMode) {
+        self.renderer_2d.set_backdrop_blur_mode(mode);
+    }
+
+    /// Returns the active [`strata_render::BackdropBlurMode`].
+    #[inline]
+    pub fn backdrop_blur_mode(&self) -> strata_render::BackdropBlurMode {
+        self.renderer_2d.backdrop_blur_mode()
+    }
+
+    /// Invalidates the cached 1/4-res shared backdrop blur texture.
+    #[inline]
+    pub fn invalidate_backdrop_blur_cache(&mut self) {
+        self.renderer_2d.invalidate_backdrop_blur_cache();
+    }
+
+    /// Returns `(cache_hits, cache_misses)` for the shared 1/4-res backdrop blur pyramid.
+    #[inline]
+    pub fn backdrop_blur_cache_stats(&self) -> (u64, u64) {
+        self.renderer_2d.backdrop_blur_cache_stats()
+    }
+
+    /// Returns the number of `queue.submit()` calls executed on the most recent frame.
+    #[inline]
+    pub fn last_frame_submit_count(&self) -> u32 {
+        self.renderer_2d.last_frame_submit_count()
+    }
+
+    fn ensure_display_offscreen_target(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let format = self.renderer_2d.color_format();
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let recreate = self
+            .display_offscreen
+            .as_ref()
+            .is_none_or(|o| o.width != w || o.height != h || o.format != format);
+        if recreate {
+            let dev = self.renderer_2d.device();
+            let color = dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some("strata_hybrid_offscreen_color"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = color.create_view(&Default::default());
+            let blit_bg = self.renderer_2d.create_blit_bind_group(&view);
+            let rb = dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("strata_hybrid_offscreen_readback"),
+                size: (padded * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.display_offscreen = Some(DisplayOffscreenTarget {
+                width: w,
+                height: h,
+                format,
+                color,
+                view,
+                blit_bg,
+                readback: rb,
+                padded_bytes_per_row: padded,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_hybrid_backdrop_cache_key(
+        frame: &Hardware2DFrame,
+        end_idx: usize,
+        target_w: u32,
+        target_h: u32,
+        color_format: wgpu::TextureFormat,
+        logical_w: f32,
+        logical_h: f32,
+        clear_color: [f32; 4],
+        damage: Option<Rect>,
+        effective_blur_px: f32,
+    ) -> Option<u64> {
+        if damage.is_some() {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let base_2d = Wgpu2DRenderer::hash_2d_items_prefix(
+            frame,
+            end_idx,
+            target_w,
+            target_h,
+            color_format,
+            logical_w,
+            logical_h,
+            Some(clear_color),
+            damage,
+            effective_blur_px,
+        );
+        base_2d.hash(&mut h);
+        let end = end_idx.min(frame.items.len());
+        for item in &frame.items[..end] {
+            match item {
+                HardwareRenderItem::Viewport3D { bounds, scene } => {
+                    if scene
+                        .retained_handle()
+                        .is_some_and(|rh| rh.gpu_extensions_animating())
+                    {
+                        return None;
+                    }
+                    bounds.x.to_bits().hash(&mut h);
+                    bounds.y.to_bits().hash(&mut h);
+                    bounds.width.to_bits().hash(&mut h);
+                    bounds.height.to_bits().hash(&mut h);
+                    scene.cache_fingerprint().hash(&mut h);
+                }
+                HardwareRenderItem::GpuSurface { .. } => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some(h.finish())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_hybrid_frame_to_view(
         &mut self,
@@ -939,77 +1075,100 @@ impl WgpuWindowPresenter {
         clear_color: [f32; 4],
         damage: Option<Rect>,
     ) {
-        // If this frame contains backdrop filters and the live target texture cannot be copied from
-        // directly (swapchain lacks COPY_SRC), render into a reusable COPY_SRC | TEXTURE_BINDING
-        // intermediate texture and blit back to `target_view` at the end.
-        if frame.has_backdrop_filters() && target_texture.is_none() {
-            let w = target_w.max(1);
-            let h = target_h.max(1);
-            let format = self.renderer_2d.color_format();
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let padded = (w * 4).div_ceil(align) * align;
-            let recreate = self
-                .display_offscreen
-                .as_ref()
-                .is_none_or(|o| o.width != w || o.height != h || o.format != format);
-            if recreate {
-                let dev = self.renderer_2d.device();
-                let color = dev.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("strata_hybrid_offscreen_color"),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                let view = color.create_view(&Default::default());
-                let rb = dev.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("strata_hybrid_offscreen_readback"),
-                    size: (padded * h) as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                self.display_offscreen = Some(DisplayOffscreenTarget {
-                    width: w,
-                    height: h,
-                    format,
-                    color,
-                    view,
-                    readback: rb,
-                    padded_bytes_per_row: padded,
-                });
-            }
-            let off_tex = self.display_offscreen.as_ref().unwrap().color.clone();
-            let off_view = self.display_offscreen.as_ref().unwrap().view.clone();
-            self.render_hybrid_frame_to_view(
-                frame,
-                Some(&off_tex),
-                &off_view,
-                w,
-                h,
-                logical_w,
-                logical_h,
-                dpr,
-                clear_color,
-                damage,
-            );
-            self.renderer_2d.blit_texture_to_view(&off_view, target_view);
-            return;
+        self.render_hybrid_frame_internal(
+            frame,
+            target_texture,
+            target_view,
+            target_w,
+            target_h,
+            logical_w,
+            logical_h,
+            dpr,
+            clear_color,
+            damage,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_hybrid_frame_internal(
+        &mut self,
+        frame: &Hardware2DFrame,
+        target_texture: Option<&wgpu::Texture>,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        dpr: f32,
+        clear_color: [f32; 4],
+        damage: Option<Rect>,
+        copy_to_display_readback: bool,
+    ) {
+        let w = target_w.max(1);
+        let h = target_h.max(1);
+        let need_offscreen_blit = frame.has_backdrop_filters() && target_texture.is_none();
+        if need_offscreen_blit {
+            self.ensure_display_offscreen_target(w, h);
         }
+
+        let (active_tex_owned, active_view_owned): (Option<wgpu::Texture>, Option<wgpu::TextureView>) =
+            if need_offscreen_blit {
+                let off = self.display_offscreen.as_ref().unwrap();
+                (Some(off.color.clone()), Some(off.view.clone()))
+            } else {
+                (None, None)
+            };
+        let active_tex = active_tex_owned.as_ref().or(target_texture);
+        let active_view = active_view_owned.as_ref().unwrap_or(target_view);
 
         self.renderer_2d
             .prepare_frame(frame, logical_w, logical_h, dpr);
+        self.renderer_2d.prepare_backdrop_frame_for_items(frame);
 
-        let sx = target_w as f32 / logical_w.max(1.0);
-        let sy = target_h as f32 / logical_h.max(1.0);
+        let shared_mode = self.renderer_2d.backdrop_blur_mode()
+            == strata_render::BackdropBlurMode::SharedQuarterRes;
+        let first_blurred_idx = if shared_mode {
+            frame.items.iter().position(|it| {
+                matches!(it, HardwareRenderItem::BackdropFilter { filter, .. }
+                    if filter.operations.iter().any(|op| matches!(op, strata_style::effects::FilterOp::Blur(r) if r.is_finite() && *r > 0.05)))
+            })
+        } else {
+            None
+        };
+        let effective_blur_px = if first_blurred_idx.is_some() {
+            Wgpu2DRenderer::compute_shared_blur_radius_px(frame, w, h, logical_w, logical_h)
+        } else {
+            0.0
+        };
+        let mut cache_key = first_blurred_idx.and_then(|first_idx| {
+            Self::compute_hybrid_backdrop_cache_key(
+                frame,
+                first_idx,
+                w,
+                h,
+                self.renderer_2d.color_format(),
+                logical_w,
+                logical_h,
+                clear_color,
+                damage,
+                effective_blur_px,
+            )
+        });
+
+        let mut encoder =
+            self.renderer_2d
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("strata_hybrid_frame_encoder"),
+                });
+        let mut submit_count = 0u32;
+        let mut pending_ts_slot: Option<usize> = None;
+        let mut recorded_3d_in_encoder = false;
+        let mut shared_pyramid_ready = false;
+
+        let sx = w as f32 / logical_w.max(1.0);
+        let sy = h as f32 / logical_h.max(1.0);
         let mut has_drawn = false;
         let mut idx = 0usize;
         let n = frame.items.len();
@@ -1022,12 +1181,13 @@ impl WgpuWindowPresenter {
                         idx += 1;
                     }
                     let clear = if !has_drawn { Some(clear_color) } else { None };
-                    self.renderer_2d.render_batch_slice_to_view(
+                    self.renderer_2d.record_batch_slice_to_view(
+                        &mut encoder,
                         frame,
                         start..idx,
-                        target_view,
-                        target_w,
-                        target_h,
+                        active_view,
+                        w,
+                        h,
                         logical_w,
                         logical_h,
                         clear,
@@ -1036,36 +1196,69 @@ impl WgpuWindowPresenter {
                     has_drawn = true;
                 }
                 HardwareRenderItem::Viewport3D { bounds, scene } => {
+                    // Flush only if a prior Viewport3D already wrote to Wgpu3DRenderer's shared
+                    // camera/instance uniform buffers in this encoder.
+                    if recorded_3d_in_encoder {
+                        self.renderer_2d.queue().submit(Some(encoder.finish()));
+                        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                        submit_count += 1;
+                        encoder = self.renderer_2d.device().create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("strata_hybrid_frame_encoder_cont"),
+                            },
+                        );
+                    }
                     let vp = [
                         bounds.x * sx,
                         bounds.y * sy,
                         bounds.width * sx,
                         bounds.height * sy,
                     ];
-                    if !has_drawn {
-                        self.renderer.render_scene_and_overlay_to_view(
+                    let ts = if !has_drawn {
+                        self.renderer.record_scene_and_overlay_to_view(
+                            &mut encoder,
                             scene,
-                            target_view,
-                            target_w,
-                            target_h,
+                            active_view,
+                            w,
+                            h,
                             Some(vp),
                             false,
                             None,
-                        );
+                        )
                     } else {
-                        self.renderer.render_scene_preserving_color_to_view(
+                        self.renderer.record_scene_preserving_color_to_view(
+                            &mut encoder,
                             scene,
-                            target_view,
-                            target_w,
-                            target_h,
+                            active_view,
+                            w,
+                            h,
                             Some(vp),
                             false,
-                        );
-                    }
+                        )
+                    };
+                    pending_ts_slot = ts;
+                    recorded_3d_in_encoder = true;
                     has_drawn = true;
+                    // If a later 3D viewport renders after an earlier backdrop layer, rebuild
+                    // the shared blur snapshot for panels above this viewport.
+                    if shared_pyramid_ready {
+                        shared_pyramid_ready = false;
+                        cache_key = None;
+                    }
                     idx += 1;
                 }
                 HardwareRenderItem::GpuSurface { bounds, callback } => {
+                    if has_drawn {
+                        self.renderer_2d.queue().submit(Some(encoder.finish()));
+                        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                        submit_count += 1;
+                        encoder = self.renderer_2d.device().create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("strata_hybrid_frame_encoder_post_gpu_surface"),
+                            },
+                        );
+                        recorded_3d_in_encoder = false;
+                    }
                     let phys_bounds = strata_layout::Rect {
                         x: bounds.x * sx,
                         y: bounds.y * sy,
@@ -1079,6 +1272,10 @@ impl WgpuWindowPresenter {
                         user_data: Some(&self.renderer as &dyn std::any::Any),
                     };
                     callback.invoke(&mut ctx);
+                    if shared_pyramid_ready {
+                        shared_pyramid_ready = false;
+                        cache_key = None;
+                    }
                     idx += 1;
                 }
                 HardwareRenderItem::BackdropFilter {
@@ -1088,12 +1285,13 @@ impl WgpuWindowPresenter {
                     clip_rect,
                 } => {
                     if !has_drawn {
-                        self.renderer_2d.render_batch_slice_to_view(
+                        self.renderer_2d.record_batch_slice_to_view(
+                            &mut encoder,
                             frame,
                             0..0,
-                            target_view,
-                            target_w,
-                            target_h,
+                            active_view,
+                            w,
+                            h,
                             logical_w,
                             logical_h,
                             Some(clear_color),
@@ -1101,19 +1299,50 @@ impl WgpuWindowPresenter {
                         );
                         has_drawn = true;
                     }
-                    if let Some(src_tex) = target_texture {
-                        self.renderer_2d.apply_backdrop_filter_to_target(
-                            src_tex,
-                            target_view,
-                            target_w,
-                            target_h,
-                            logical_w,
-                            logical_h,
-                            *bounds,
-                            *radius,
-                            filter,
-                            *clip_rect,
-                        );
+                    if let Some(src_tex) = active_tex {
+                        if shared_mode {
+                            let needs_blur = filter.operations.iter().any(|op| {
+                                matches!(op, strata_style::effects::FilterOp::Blur(r) if r.is_finite() && *r > 0.05)
+                            });
+                            if needs_blur && !shared_pyramid_ready {
+                                self.renderer_2d.record_shared_backdrop_blur_pyramid(
+                                    &mut encoder,
+                                    src_tex,
+                                    w,
+                                    h,
+                                    effective_blur_px,
+                                    cache_key,
+                                );
+                                shared_pyramid_ready = true;
+                            }
+                            self.renderer_2d.record_shared_backdrop_composite(
+                                &mut encoder,
+                                src_tex,
+                                active_view,
+                                w,
+                                h,
+                                logical_w,
+                                logical_h,
+                                *bounds,
+                                *radius,
+                                filter,
+                                *clip_rect,
+                            );
+                        } else {
+                            self.renderer_2d.record_backdrop_filter_to_target(
+                                &mut encoder,
+                                src_tex,
+                                active_view,
+                                w,
+                                h,
+                                logical_w,
+                                logical_h,
+                                *bounds,
+                                *radius,
+                                filter,
+                                *clip_rect,
+                            );
+                        }
                     }
                     idx += 1;
                 }
@@ -1121,18 +1350,56 @@ impl WgpuWindowPresenter {
         }
 
         if !has_drawn {
-            self.renderer_2d.render_batch_slice_to_view(
+            self.renderer_2d.record_batch_slice_to_view(
+                &mut encoder,
                 frame,
                 0..0,
-                target_view,
-                target_w,
-                target_h,
+                active_view,
+                w,
+                h,
                 logical_w,
                 logical_h,
                 Some(clear_color),
                 damage,
             );
         }
+
+        if need_offscreen_blit {
+            let blit_bg = &self.display_offscreen.as_ref().unwrap().blit_bg;
+            self.renderer_2d
+                .record_blit_texture_to_view(&mut encoder, blit_bg, target_view);
+        }
+
+        if copy_to_display_readback {
+            if let Some(ref off) = self.display_offscreen {
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &off.color,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &off.readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(off.padded_bytes_per_row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        self.renderer_2d.queue().submit(Some(encoder.finish()));
+        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+        submit_count += 1;
+        self.renderer_2d.set_last_frame_submit_count(submit_count);
     }
 
     /// Presents an entire `DisplayList` (2D quads, vector paths with caps/joins, dashed strokes,
@@ -1312,9 +1579,10 @@ impl WgpuWindowPresenter {
             .iter()
             .any(|it| matches!(it, HardwareRenderItem::Viewport3D { .. }));
         if !has_3d {
-            return self.renderer_2d.render_display_list_offscreen(
-                &mut self.collector,
-                list,
+            return self.renderer_2d.render_hardware_frame_offscreen(
+                &frame,
+                lw,
+                lh,
                 w,
                 h,
                 dpr,
@@ -1324,53 +1592,11 @@ impl WgpuWindowPresenter {
             );
         }
 
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let unpadded = w * 4;
-        let padded = unpadded.div_ceil(align) * align;
-        let format = self.renderer_2d.color_format();
-        let recreate = self
-            .display_offscreen
-            .as_ref()
-            .is_none_or(|o| o.width != w || o.height != h || o.format != format);
-        if recreate {
-            let dev = self.renderer_2d.device();
-            let color = dev.create_texture(&wgpu::TextureDescriptor {
-                label: Some("strata_hybrid_offscreen_color"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = color.create_view(&Default::default());
-            let rb = dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("strata_hybrid_offscreen_readback"),
-                size: (padded * h) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            self.display_offscreen = Some(DisplayOffscreenTarget {
-                width: w,
-                height: h,
-                format,
-                color,
-                view,
-                readback: rb,
-                padded_bytes_per_row: padded,
-            });
-        }
+        self.ensure_display_offscreen_target(w, h);
 
         let target_tex = self.display_offscreen.as_ref().unwrap().color.clone();
         let target_view = self.display_offscreen.as_ref().unwrap().view.clone();
-        self.render_hybrid_frame_to_view(
+        self.render_hybrid_frame_internal(
             &frame,
             Some(&target_tex),
             &target_view,
@@ -1381,6 +1607,7 @@ impl WgpuWindowPresenter {
             dpr,
             clear_color,
             damage,
+            readback,
         );
 
         let dev = self.renderer_2d.device();
@@ -1390,32 +1617,6 @@ impl WgpuWindowPresenter {
         }
 
         let off = self.display_offscreen.as_ref().unwrap();
-        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("strata_hybrid_readback_encoder"),
-        });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &off.color,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &off.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(off.padded_bytes_per_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.renderer_2d.queue().submit(Some(enc.finish()));
-
         let slice = off.readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -1483,10 +1684,13 @@ impl WgpuWindowPresenter {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: fmt,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = color.create_view(&Default::default());
+            let blit_bg = self.renderer_2d.create_blit_bind_group(&view);
             let rb = dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("strata_cached_3d_offscreen_readback"),
                 size: (padded * h) as u64,
@@ -1499,6 +1703,7 @@ impl WgpuWindowPresenter {
                 format: fmt,
                 color,
                 view,
+                blit_bg,
                 readback: rb,
                 padded_bytes_per_row: padded,
             });
@@ -1729,6 +1934,36 @@ impl WgpuSwapchainPresenter {
             self.damage_clipped_frames += 1;
         }
         Ok(res)
+    }
+
+    /// Configures GPU `backdrop-filter` blur mode (`ExactPerPanel` default vs `SharedQuarterRes`).
+    #[inline]
+    pub fn set_backdrop_blur_mode(&mut self, mode: strata_render::BackdropBlurMode) {
+        self.presenter.set_backdrop_blur_mode(mode);
+    }
+
+    /// Returns the active [`strata_render::BackdropBlurMode`].
+    #[inline]
+    pub fn backdrop_blur_mode(&self) -> strata_render::BackdropBlurMode {
+        self.presenter.backdrop_blur_mode()
+    }
+
+    /// Invalidates the cached 1/4-res shared backdrop blur texture.
+    #[inline]
+    pub fn invalidate_backdrop_blur_cache(&mut self) {
+        self.presenter.invalidate_backdrop_blur_cache();
+    }
+
+    /// Returns `(cache_hits, cache_misses)` for the shared 1/4-res backdrop blur pyramid.
+    #[inline]
+    pub fn backdrop_blur_cache_stats(&self) -> (u64, u64) {
+        self.presenter.backdrop_blur_cache_stats()
+    }
+
+    /// Returns the number of `queue.submit()` calls executed on the most recent frame.
+    #[inline]
+    pub fn last_frame_submit_count(&self) -> u32 {
+        self.presenter.last_frame_submit_count()
     }
 }
 

@@ -251,6 +251,9 @@ pub struct WindowConfig {
     pub present_mode: crate::surface::PresentMode,
     /// Configurable 3D MSAA sample count (`1` default, `4` for 4x hardware MSAA when supported).
     pub msaa_samples: u32,
+    /// GPU `backdrop-filter` blur strategy (`ExactPerPanel` default, or `SharedQuarterRes` for
+    /// 1/4-resolution Dual-Kawase cached glassmorphism across docked panels).
+    pub backdrop_blur_mode: strata_render::BackdropBlurMode,
     /// Pointer dwell delay before native hover tooltips (`title` / `alt`) become visible.
     pub tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
@@ -267,6 +270,12 @@ impl WindowConfig {
     /// Configures 3D MSAA sample count (`1` = disabled, `4` = 4x MSAA when supported by adapter).
     pub fn with_msaa_samples(mut self, samples: u32) -> Self {
         self.msaa_samples = if samples >= 4 { 4 } else { 1 };
+        self
+    }
+
+    /// Configures GPU `backdrop-filter` blur mode (`ExactPerPanel` default vs `SharedQuarterRes`).
+    pub fn with_backdrop_blur_mode(mut self, mode: strata_render::BackdropBlurMode) -> Self {
+        self.backdrop_blur_mode = mode;
         self
     }
 
@@ -406,6 +415,7 @@ impl Default for WindowConfig {
             vibrancy: crate::vibrancy::VibrancyEffect::None,
             present_mode: crate::surface::PresentMode::Fifo,
             msaa_samples: 1,
+            backdrop_blur_mode: strata_render::BackdropBlurMode::ExactPerPanel,
             tooltip_delay: std::time::Duration::from_millis(450),
             tooltip_style: HoverTooltipStyle::default(),
         }

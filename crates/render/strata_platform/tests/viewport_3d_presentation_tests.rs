@@ -408,3 +408,119 @@ fn test_scene3d_offscreen_cache_hits_on_2d_overlay_update_and_misses_on_camera_c
         "GPU memory telemetry must report allocated offscreen/overlay textures"
     );
 }
+
+#[test]
+fn test_window_config_backdrop_blur_mode_builder() {
+    let default_cfg = strata_platform::WindowConfig::default();
+    assert_eq!(
+        default_cfg.backdrop_blur_mode,
+        strata_platform::BackdropBlurMode::ExactPerPanel
+    );
+    let shared_cfg = default_cfg
+        .with_backdrop_blur_mode(strata_platform::BackdropBlurMode::SharedQuarterRes);
+    assert_eq!(
+        shared_cfg.backdrop_blur_mode,
+        strata_platform::BackdropBlurMode::SharedQuarterRes
+    );
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[test]
+fn test_hybrid_shared_quarter_res_backdrop_blur_over_3d_scene_and_cache_invalidation() {
+    use strata_layout::Rect;
+    use strata_platform::wgpu_surface::WgpuWindowPresenter;
+    use strata_render::compositor::{DisplayList, DrawCommand};
+    use strata_render::scene3d::{Background3D, RetainedCameraUniforms, RetainedScene3D, Scene3D};
+    use strata_render::BackdropBlurMode;
+    use strata_style::effects::{BackdropFilter, FilterOp};
+    use strata_style::types::{BorderRadius, Color};
+
+    let Ok(mut presenter) =
+        WgpuWindowPresenter::new_offscreen(strata_platform::surface::PresentMode::Fifo)
+    else {
+        eprintln!("Skipping hybrid shared backdrop blur test: no wgpu adapter available");
+        return;
+    };
+    presenter.set_backdrop_blur_mode(BackdropBlurMode::SharedQuarterRes);
+    assert_eq!(
+        presenter.backdrop_blur_mode(),
+        BackdropBlurMode::SharedQuarterRes
+    );
+
+    let mut cam = RetainedCameraUniforms {
+        background: Background3D::Solid(Color::rgb(20, 90, 210)),
+        ..RetainedCameraUniforms::default()
+    };
+    let retained = RetainedScene3D::new(cam);
+    let scene = std::sync::Arc::new(Scene3D::new().with_retained_handle(retained.clone()));
+
+    let build_dl = |accent: Color| -> DisplayList {
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawViewport3D {
+            bounds: Rect::new(0.0, 0.0, 160.0, 120.0),
+            scene: scene.clone(),
+        });
+        let panels = [
+            Rect::new(8.0, 8.0, 68.0, 48.0),
+            Rect::new(84.0, 8.0, 68.0, 48.0),
+            Rect::new(8.0, 64.0, 68.0, 48.0),
+            Rect::new(84.0, 64.0, 68.0, 48.0),
+        ];
+        for bounds in panels {
+            dl.push(DrawCommand::PushBackdropFilter {
+                bounds,
+                radius: BorderRadius::all(10.0),
+                filter: BackdropFilter::new(vec![
+                    FilterOp::Blur(12.0),
+                    FilterOp::Saturate(1.4),
+                    FilterOp::Brightness(1.05),
+                ]),
+            });
+            dl.push(DrawCommand::PopBackdropFilter);
+            dl.push(DrawCommand::DrawRect {
+                bounds: Rect::new(bounds.x + 4.0, bounds.y + 4.0, 8.0, 8.0),
+                color: accent,
+            });
+        }
+        dl
+    };
+
+    // Frame 1: cold cache -> miss (0, 1), single submit
+    let dl1 = build_dl(Color::rgb(240, 80, 80));
+    let (_, px1) = presenter
+        .render_display_list_offscreen_bgra(&dl1, 160, 120, 1.0, None, [0.0, 0.0, 0.0, 1.0], true)
+        .expect("frame 1 hybrid shared backdrop blur");
+    assert_eq!(presenter.last_frame_submit_count(), 1);
+    assert_eq!(presenter.backdrop_blur_cache_stats(), (0, 1));
+    let sample_idx = (32 * 160 + 40) * 4;
+    // BGRA: blue channel (idx + 0) dominates over red channel (idx + 2)
+    assert!(
+        px1[sample_idx] > 140 && px1[sample_idx] > px1[sample_idx + 2] + 60,
+        "Frame 1 blurred panel over blue 3D scene should be blue-dominant BGRA, got {:?}",
+        &px1[sample_idx..sample_idx + 4]
+    );
+
+    // Frame 2: panel foreground chrome changes, 3D scene unchanged -> cache HIT (1, 1), single submit
+    let dl2 = build_dl(Color::rgb(80, 240, 120));
+    let _ = presenter
+        .render_display_list_offscreen_bgra(&dl2, 160, 120, 1.0, None, [0.0, 0.0, 0.0, 1.0], true)
+        .expect("frame 2 hybrid shared backdrop blur hit");
+    assert_eq!(presenter.last_frame_submit_count(), 1);
+    assert_eq!(presenter.backdrop_blur_cache_stats(), (1, 1));
+
+    // Frame 3: 3D scene background changes -> cache MISS (1, 2), single submit, blurred pixels update
+    cam.background = Background3D::Solid(Color::rgb(220, 150, 20));
+    retained.update_camera(cam);
+    let (_, px3) = presenter
+        .render_display_list_offscreen_bgra(&dl2, 160, 120, 1.0, None, [0.0, 0.0, 0.0, 1.0], true)
+        .expect("frame 3 hybrid shared backdrop blur invalidation");
+    assert_eq!(presenter.last_frame_submit_count(), 1);
+    assert_eq!(presenter.backdrop_blur_cache_stats(), (1, 2));
+    // BGRA: red channel (idx + 2) now dominates over blue channel (idx + 0)
+    assert!(
+        px3[sample_idx + 2] > 160 && px3[sample_idx + 2] > px3[sample_idx] + 80,
+        "Frame 3 blurred panel after 3D update must reflect golden-orange BGRA, got {:?}",
+        &px3[sample_idx..sample_idx + 4]
+    );
+}
+

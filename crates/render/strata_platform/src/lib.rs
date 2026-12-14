@@ -57,6 +57,8 @@ pub mod window_manager;
 #[cfg(target_os = "linux")]
 pub mod x11_window;
 
+pub use strata_render::BackdropBlurMode;
+
 pub use biometrics::{
     authenticate_biometric, probe_biometric_capability, set_mock_biometric_result,
     BiometricAuthResult, BiometricCapability, BiometricKind,

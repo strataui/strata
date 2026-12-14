@@ -9112,6 +9112,36 @@ impl Wgpu3DRenderer {
         unlimited_upload_budget: bool,
         overlay_bind_group: Option<&wgpu::BindGroup>,
     ) {
+        let _ = self.render_scene_to_view_internal(
+            scene,
+            target_view,
+            target_width,
+            target_height,
+            viewport,
+            unlimited_upload_budget,
+            true,
+            false,
+            overlay_bind_group,
+            RenderPassOverrides::default(),
+            None,
+        );
+    }
+
+    /// Records `scene` (and optional 2D HUD `overlay_bind_group`) directly into caller's `encoder`
+    /// with zero `queue.submit()`. Call [`Self::finish_timestamp_slot`] with the returned token
+    /// immediately after submitting `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scene_and_overlay_to_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene3D,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        viewport: Option<[f32; 4]>,
+        unlimited_upload_budget: bool,
+        overlay_bind_group: Option<&wgpu::BindGroup>,
+    ) -> Option<usize> {
         self.render_scene_to_view_internal(
             scene,
             target_view,
@@ -9123,7 +9153,8 @@ impl Wgpu3DRenderer {
             false,
             overlay_bind_group,
             RenderPassOverrides::default(),
-        );
+            Some(encoder),
+        )
     }
 
     /// Renders `scene` into `target_view` inside `viewport` without clearing prior color pixels,
@@ -9137,6 +9168,34 @@ impl Wgpu3DRenderer {
         viewport: Option<[f32; 4]>,
         unlimited_upload_budget: bool,
     ) {
+        let _ = self.render_scene_to_view_internal(
+            scene,
+            target_view,
+            target_width,
+            target_height,
+            viewport,
+            unlimited_upload_budget,
+            false,
+            true,
+            None,
+            RenderPassOverrides::default(),
+            None,
+        );
+    }
+
+    /// Records `scene` into caller's `encoder` without clearing prior color pixels and with zero
+    /// `queue.submit()`. Call [`Self::finish_timestamp_slot`] immediately after submitting `encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scene_preserving_color_to_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene3D,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        viewport: Option<[f32; 4]>,
+        unlimited_upload_budget: bool,
+    ) -> Option<usize> {
         self.render_scene_to_view_internal(
             scene,
             target_view,
@@ -9148,7 +9207,18 @@ impl Wgpu3DRenderer {
             true,
             None,
             RenderPassOverrides::default(),
-        );
+            Some(encoder),
+        )
+    }
+
+    /// Begins async GPU timestamp readback for a slot returned by `record_scene_*_to_view`
+    /// after the caller has submitted the shared `CommandEncoder`.
+    pub fn finish_timestamp_slot(&mut self, slot: Option<usize>) {
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (slot, self.timestamp_profiler.as_mut())
+        {
+            profiler.begin_async_map(slot_idx);
+        }
     }
 
     /// Renders multiple 3D viewports (`(viewport_rect, scene)`) sequentially into `target_view`
@@ -9172,7 +9242,7 @@ impl Wgpu3DRenderer {
         for (idx, &(vp, scene)) in viewports.iter().enumerate() {
             let is_first = idx == 0;
             let is_last = idx + 1 == viewports.len();
-            self.render_scene_to_view_internal(
+            let _ = self.render_scene_to_view_internal(
                 scene,
                 target_view,
                 target_width,
@@ -9183,6 +9253,7 @@ impl Wgpu3DRenderer {
                 multi,
                 if is_last { overlay_bind_group } else { None },
                 RenderPassOverrides::default(),
+                None,
             );
         }
     }
@@ -9200,7 +9271,8 @@ impl Wgpu3DRenderer {
         multi_viewport_mode: bool,
         overlay_bind_group: Option<&wgpu::BindGroup>,
         overrides: RenderPassOverrides,
-    ) {
+        external_encoder: Option<&mut wgpu::CommandEncoder>,
+    ) -> Option<usize> {
         if scene.msaa_samples() > 0 && scene.msaa_samples() != self.sample_count {
             self.set_sample_count(scene.msaa_samples());
         }
@@ -10497,11 +10569,20 @@ impl Wgpu3DRenderer {
             .timestamp_profiler
             .as_mut()
             .and_then(|p| p.acquire_idle_slot(&self.device));
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("strata_3d_render_encoder"),
-            });
+        let mut owned_encoder = if external_encoder.is_none() {
+            Some(
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("strata_3d_render_encoder"),
+                    }),
+            )
+        } else {
+            None
+        };
+        let encoder: &mut wgpu::CommandEncoder = match external_encoder {
+            Some(ext) => ext,
+            None => owned_encoder.as_mut().unwrap(),
+        };
 
         let terrain_mask_view = if build_terrain_water_mask {
             self.terrain_water_mask.as_ref().map(|(_, _, _, v)| v)
@@ -10565,7 +10646,7 @@ impl Wgpu3DRenderer {
         if let Some(ref ctx) = ext_ctx {
             for ext in &gpu_extensions {
                 if let Ok(mut g) = ext.lock() {
-                    g.encode_compute(ctx, &mut encoder);
+                    g.encode_compute(ctx, encoder);
                 }
             }
         }
@@ -11161,14 +11242,15 @@ impl Wgpu3DRenderer {
         {
             profiler.slots[slot_idx].wrote_shadow = wrote_shadow_ts;
             profiler.slots[slot_idx].wrote_main = true;
-            profiler.resolve_and_copy(slot_idx, &mut encoder);
+            profiler.resolve_and_copy(slot_idx, encoder);
         }
-        self.queue.submit(Some(encoder.finish()));
-        if let (Some(slot_idx), Some(ref mut profiler)) =
-            (ts_slot, self.timestamp_profiler.as_mut())
-        {
-            profiler.begin_async_map(slot_idx);
-        }
+        let returned_ts_slot = if let Some(owned) = owned_encoder {
+            self.queue.submit(Some(owned.finish()));
+            self.finish_timestamp_slot(ts_slot);
+            None
+        } else {
+            ts_slot
+        };
         if perf {
             let tot = t_start.elapsed().as_secs_f64() * 1000.0;
             if tot > 3.0 {
@@ -11185,6 +11267,7 @@ impl Wgpu3DRenderer {
                 );
             }
         }
+        returned_ts_slot
     }
 
     fn record_overlay_pass(
@@ -11502,7 +11585,7 @@ impl Wgpu3DRenderer {
 
         let needs_resolve_pass = effective_ss > 1 || options.transparent_background;
         if !needs_resolve_pass {
-            self.render_scene_to_view_internal(
+            let _ = self.render_scene_to_view_internal(
                 &wrapper,
                 &out_view,
                 out_w,
@@ -11513,6 +11596,7 @@ impl Wgpu3DRenderer {
                 false,
                 None,
                 overrides,
+                None,
             );
         } else {
             let src_texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -11532,7 +11616,7 @@ impl Wgpu3DRenderer {
             });
             let src_view = src_texture.create_view(&Default::default());
 
-            self.render_scene_to_view_internal(
+            let _ = self.render_scene_to_view_internal(
                 &wrapper,
                 &src_view,
                 render_w,
@@ -11543,6 +11627,7 @@ impl Wgpu3DRenderer {
                 false,
                 None,
                 overrides,
+                None,
             );
 
             let params = GpuSupersampleResolveParams {

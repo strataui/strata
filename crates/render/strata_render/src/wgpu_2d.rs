@@ -212,9 +212,99 @@ struct Offscreen2DTarget {
     format: wgpu::TextureFormat,
     color: wgpu::Texture,
     view: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
     readback: wgpu::Buffer,
     padded_bytes_per_row: u32,
 }
+
+const WGSL_DUAL_KAWASE_DOWNSAMPLE_SHADER: &str = r#"
+struct KawaseUniforms {
+    halfpixel: vec2<f32>,
+    offset: f32,
+    _pad: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: KawaseUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_sampler: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    let p = pos[vid];
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let hp = u.halfpixel * u.offset;
+    var sum = textureSampleLevel(src_tex, src_sampler, uv, 0.0) * 4.0;
+    sum += textureSampleLevel(src_tex, src_sampler, uv - hp, 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + hp, 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(hp.x, -hp.y), 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv - vec2<f32>(hp.x, -hp.y), 0.0);
+    return sum * 0.125;
+}
+"#;
+
+const WGSL_DUAL_KAWASE_UPSAMPLE_SHADER: &str = r#"
+struct KawaseUniforms {
+    halfpixel: vec2<f32>,
+    offset: f32,
+    _pad: f32,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: KawaseUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_sampler: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    let p = pos[vid];
+    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let hp = u.halfpixel * u.offset;
+    var sum = textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-hp.x * 2.0, 0.0), 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-hp.x, hp.y), 0.0) * 2.0;
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(0.0, hp.y * 2.0), 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(hp.x, hp.y), 0.0) * 2.0;
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(hp.x * 2.0, 0.0), 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(hp.x, -hp.y), 0.0) * 2.0;
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(0.0, -hp.y * 2.0), 0.0);
+    sum += textureSampleLevel(src_tex, src_sampler, uv + vec2<f32>(-hp.x, -hp.y), 0.0) * 2.0;
+    return sum * (1.0 / 12.0);
+}
+"#;
 
 /// Hardware `wgpu` 2D Batch, Stencil Clip, Vector Path, and Slug Text Renderer.
 ///
@@ -454,6 +544,26 @@ impl BackdropCompositeUniformData {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KawaseBlurUniformData {
+    halfpixel: [f32; 2],
+    offset: f32,
+    _pad: f32,
+}
+
+impl KawaseBlurUniformData {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: POD repr(C) struct of 4 f32 fields (16 bytes), zero padding.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self) as *const u8,
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
 struct BackdropGpuTargets {
     width: u32,
     height: u32,
@@ -467,6 +577,35 @@ struct BackdropGpuTargets {
     src_blur_bg: wgpu::BindGroup,
     ping_blur_bg: wgpu::BindGroup,
     pong_comp_bg: wgpu::BindGroup,
+    src_comp_bg: wgpu::BindGroup,
+}
+
+struct SharedBackdropBlurTargets {
+    width: u32,
+    height: u32,
+    half_w: u32,
+    half_h: u32,
+    quarter_w: u32,
+    quarter_h: u32,
+    eighth_w: u32,
+    eighth_h: u32,
+    format: wgpu::TextureFormat,
+    src_tex: wgpu::Texture,
+    _src_view: wgpu::TextureView,
+    _half_tex: wgpu::Texture,
+    half_view: wgpu::TextureView,
+    _quarter_a_tex: wgpu::Texture,
+    quarter_a_view: wgpu::TextureView,
+    _eighth_tex: wgpu::Texture,
+    eighth_view: wgpu::TextureView,
+    _quarter_blur_tex: wgpu::Texture,
+    quarter_blur_view: wgpu::TextureView,
+    src_down_bg: wgpu::BindGroup,
+    half_down_bg: wgpu::BindGroup,
+    quarter_down_bg: wgpu::BindGroup,
+    eighth_up_bg: wgpu::BindGroup,
+    quarter_up_bg: wgpu::BindGroup,
+    shared_comp_bg: wgpu::BindGroup,
     src_comp_bg: wgpu::BindGroup,
 }
 
@@ -503,11 +642,27 @@ pub struct Wgpu2DRenderer {
     backdrop_bgl: wgpu::BindGroupLayout,
     backdrop_blur_pipeline: wgpu::RenderPipeline,
     backdrop_composite_pipeline: wgpu::RenderPipeline,
+    backdrop_kawase_down_pipeline: wgpu::RenderPipeline,
+    backdrop_kawase_up_pipeline: wgpu::RenderPipeline,
+    backdrop_uniform_stride: u32,
     backdrop_blur_ubuf: wgpu::Buffer,
+    backdrop_blur_ubuf_slots: u32,
+    backdrop_blur_slot_cursor: u32,
+    backdrop_kawase_ubuf: wgpu::Buffer,
+    backdrop_kawase_ubuf_slots: u32,
+    backdrop_kawase_slot_cursor: u32,
     backdrop_composite_ubuf: wgpu::Buffer,
+    backdrop_composite_ubuf_slots: u32,
+    backdrop_composite_slot_cursor: u32,
     backdrop_blit_bgl: wgpu::BindGroupLayout,
     backdrop_blit_pipeline: wgpu::RenderPipeline,
     backdrop_targets: Option<BackdropGpuTargets>,
+    shared_backdrop_targets: Option<SharedBackdropBlurTargets>,
+    backdrop_blur_mode: crate::blur::BackdropBlurMode,
+    shared_backdrop_cache_key: Option<u64>,
+    backdrop_cache_hits: u64,
+    backdrop_cache_misses: u64,
+    last_frame_submit_count: u32,
 
     unit_quad_vbuf: wgpu::Buffer,
     signed_quad_vbuf: wgpu::Buffer,
@@ -1042,7 +1197,7 @@ impl Wgpu2DRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: None,
                     },
                     count: None,
@@ -1130,15 +1285,89 @@ impl Wgpu2DRenderer {
                 multiview: None,
                 cache: None,
             });
+        let kawase_down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_2d_kawase_down_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_DUAL_KAWASE_DOWNSAMPLE_SHADER.into()),
+        });
+        let backdrop_kawase_down_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_2d_kawase_down_pipeline"),
+                layout: Some(&backdrop_pl),
+                vertex: wgpu::VertexState {
+                    module: &kawase_down_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &kawase_down_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        let kawase_up_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_2d_kawase_up_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_DUAL_KAWASE_UPSAMPLE_SHADER.into()),
+        });
+        let backdrop_kawase_up_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("strata_2d_kawase_up_pipeline"),
+                layout: Some(&backdrop_pl),
+                vertex: wgpu::VertexState {
+                    module: &kawase_up_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &kawase_up_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let backdrop_uniform_stride = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(256);
+        let backdrop_blur_ubuf_slots = 32u32;
+        let backdrop_kawase_ubuf_slots = 16u32;
+        let backdrop_composite_ubuf_slots = 32u32;
         let backdrop_blur_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("strata_2d_backdrop_blur_ubuf"),
-            size: std::mem::size_of::<BackdropBlurUniformData>() as u64,
+            size: (backdrop_uniform_stride as u64) * (backdrop_blur_ubuf_slots as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let backdrop_kawase_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("strata_2d_backdrop_kawase_ubuf"),
+            size: (backdrop_uniform_stride as u64) * (backdrop_kawase_ubuf_slots as u64),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let backdrop_composite_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("strata_2d_backdrop_composite_ubuf"),
-            size: std::mem::size_of::<BackdropCompositeUniformData>() as u64,
+            size: (backdrop_uniform_stride as u64) * (backdrop_composite_ubuf_slots as u64),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1222,11 +1451,27 @@ impl Wgpu2DRenderer {
             backdrop_bgl,
             backdrop_blur_pipeline,
             backdrop_composite_pipeline,
+            backdrop_kawase_down_pipeline,
+            backdrop_kawase_up_pipeline,
+            backdrop_uniform_stride,
             backdrop_blur_ubuf,
+            backdrop_blur_ubuf_slots,
+            backdrop_blur_slot_cursor: 0,
+            backdrop_kawase_ubuf,
+            backdrop_kawase_ubuf_slots,
+            backdrop_kawase_slot_cursor: 0,
             backdrop_composite_ubuf,
+            backdrop_composite_ubuf_slots,
+            backdrop_composite_slot_cursor: 0,
             backdrop_blit_bgl,
             backdrop_blit_pipeline,
             backdrop_targets: None,
+            shared_backdrop_targets: None,
+            backdrop_blur_mode: crate::blur::BackdropBlurMode::ExactPerPanel,
+            shared_backdrop_cache_key: None,
+            backdrop_cache_hits: 0,
+            backdrop_cache_misses: 0,
+            last_frame_submit_count: 0,
             unit_quad_vbuf,
             signed_quad_vbuf,
             quad_ibuf,
@@ -1260,6 +1505,65 @@ impl Wgpu2DRenderer {
         self.color_format
     }
 
+    /// Configures how GPU `backdrop-filter` blur passes are executed (`ExactPerPanel` default vs
+    /// `SharedQuarterRes` 1/4-resolution Dual-Kawase cached blur).
+    #[inline]
+    pub fn set_backdrop_blur_mode(&mut self, mode: crate::blur::BackdropBlurMode) {
+        if self.backdrop_blur_mode != mode {
+            self.backdrop_blur_mode = mode;
+            self.shared_backdrop_cache_key = None;
+        }
+    }
+
+    /// Returns the active [`crate::blur::BackdropBlurMode`].
+    #[inline]
+    pub fn backdrop_blur_mode(&self) -> crate::blur::BackdropBlurMode {
+        self.backdrop_blur_mode
+    }
+
+    /// Explicitly invalidates the cached 1/4-resolution shared backdrop blur texture so the
+    /// next frame regenerates the Dual-Kawase pyramid.
+    #[inline]
+    pub fn invalidate_backdrop_blur_cache(&mut self) {
+        self.shared_backdrop_cache_key = None;
+    }
+
+    /// Returns `(cache_hits, cache_misses)` for the shared 1/4-res backdrop blur pyramid.
+    #[inline]
+    pub fn backdrop_blur_cache_stats(&self) -> (u64, u64) {
+        (self.backdrop_cache_hits, self.backdrop_cache_misses)
+    }
+
+    /// Returns the number of `queue.submit()` calls executed on the most recent frame.
+    #[inline]
+    pub fn last_frame_submit_count(&self) -> u32 {
+        self.last_frame_submit_count
+    }
+
+    /// Records the frame submit count when an external presenter orchestrates the single frame encoder.
+    #[inline]
+    pub fn set_last_frame_submit_count(&mut self, count: u32) {
+        self.last_frame_submit_count = count;
+    }
+
+    /// Creates a reusable bind group for [`Self::record_blit_texture_to_view`].
+    pub fn create_blit_bind_group(&self, src_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("strata_2d_backdrop_blit_bg"),
+            layout: &self.backdrop_blit_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.backdrop_sampler),
+                },
+            ],
+        })
+    }
+
     /// Returns the underlying hardware stencil clip pipeline bound to [`WGSL_STENCIL_CLIP_SHADER`].
     #[inline]
     pub fn stencil_clip_pipeline(&self) -> &GpuStencilClipPipeline {
@@ -1271,6 +1575,9 @@ impl Wgpu2DRenderer {
         let mut bytes = self.uniform_buffer.size()
             + self.unit_quad_vbuf.size()
             + self.signed_quad_vbuf.size()
+            + self.backdrop_blur_ubuf.size()
+            + self.backdrop_kawase_ubuf.size()
+            + self.backdrop_composite_ubuf.size()
             + self.quad_ibuf_cap_bytes
             + self.path_seg_ibuf_cap_bytes
             + self.slug_inst_ibuf_cap_bytes
@@ -1282,6 +1589,15 @@ impl Wgpu2DRenderer {
         if let Some(ref off) = self.offscreen {
             bytes += (off.width as u64) * (off.height as u64) * 4
                 + (off.padded_bytes_per_row as u64) * (off.height as u64);
+        }
+        if let Some(ref bt) = self.backdrop_targets {
+            bytes += (bt.width as u64) * (bt.height as u64) * 4 * 3;
+        }
+        if let Some(ref st) = self.shared_backdrop_targets {
+            bytes += (st.width as u64) * (st.height as u64) * 4
+                + (st.half_w as u64) * (st.half_h as u64) * 4
+                + (st.quarter_w as u64) * (st.quarter_h as u64) * 4 * 2
+                + (st.eighth_w as u64) * (st.eighth_h as u64) * 4;
         }
         bytes
     }
@@ -1483,6 +1799,48 @@ impl Wgpu2DRenderer {
         clear_color: Option<[f32; 4]>,
         damage: Option<Rect>,
     ) {
+        let has_batches = frame.items[item_range.clone()]
+            .iter()
+            .any(|it| matches!(it, HardwareRenderItem::Batch(_)));
+        if !has_batches && clear_color.is_none() {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("strata_2d_encoder"),
+            });
+        self.record_batch_slice_to_view(
+            &mut encoder,
+            frame,
+            item_range,
+            target_view,
+            target_width,
+            target_height,
+            logical_w,
+            logical_h,
+            clear_color,
+            damage,
+        );
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Records a contiguous range of `frame.items` (`Batch` items only) directly into `encoder`
+    /// with zero `queue.submit()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_batch_slice_to_view(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Hardware2DFrame,
+        item_range: Range<usize>,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        logical_w: f32,
+        logical_h: f32,
+        clear_color: Option<[f32; 4]>,
+        damage: Option<Rect>,
+    ) {
         let w = target_width.max(1);
         let h = target_height.max(1);
         self.ensure_stencil_target(w, h);
@@ -1495,36 +1853,27 @@ impl Wgpu2DRenderer {
             return;
         }
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("strata_2d_encoder"),
-            });
-
         if !has_batches {
             if let Some(c) = clear_color {
-                {
-                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("strata_2d_clear_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: c[0] as f64,
-                                    g: c[1] as f64,
-                                    b: c[2] as f64,
-                                    a: c[3] as f64,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                }
-                self.queue.submit(Some(encoder.finish()));
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("strata_2d_clear_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: c[0] as f64,
+                                g: c[1] as f64,
+                                b: c[2] as f64,
+                                a: c[3] as f64,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
             }
             return;
         }
@@ -1707,7 +2056,311 @@ impl Wgpu2DRenderer {
             }
         }
 
-        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Computes a deterministic 64-bit hash over all 2D `Batch` items in `frame.items[..end_idx]`,
+    /// viewport/target dimensions, clear color, damage rect, and effective shared blur radius.
+    /// Used to invalidate the cached 1/4-res shared backdrop blur texture only when underlying
+    /// pixels actually change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hash_2d_items_prefix(
+        frame: &Hardware2DFrame,
+        end_idx: usize,
+        target_w: u32,
+        target_h: u32,
+        color_format: wgpu::TextureFormat,
+        logical_w: f32,
+        logical_h: f32,
+        clear_color: Option<[f32; 4]>,
+        damage: Option<Rect>,
+        effective_blur_px: f32,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        target_w.hash(&mut h);
+        target_h.hash(&mut h);
+        color_format.hash(&mut h);
+        logical_w.to_bits().hash(&mut h);
+        logical_h.to_bits().hash(&mut h);
+        ((effective_blur_px * 4.0).round() as i32).hash(&mut h);
+        if let Some(c) = clear_color {
+            1u8.hash(&mut h);
+            for ch in c {
+                ch.to_bits().hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+        if let Some(d) = damage {
+            1u8.hash(&mut h);
+            d.x.to_bits().hash(&mut h);
+            d.y.to_bits().hash(&mut h);
+            d.width.to_bits().hash(&mut h);
+            d.height.to_bits().hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
+
+        let quad_bytes = frame.quads.as_bytes();
+        let path_bytes = frame.paths.as_bytes();
+        let slug_inst_bytes = frame.text.instance_bytes();
+        let path_stride = make_path_instance_layout().array_stride as usize;
+        let slug_stride = make_slug_instance_layout().array_stride as usize;
+        let mut saw_text = false;
+
+        let end = end_idx.min(frame.items.len());
+        for item in &frame.items[..end] {
+            if let HardwareRenderItem::Batch(op) = item {
+                std::mem::discriminant(&op.kind).hash(&mut h);
+                op.clip_mask.hash(&mut h);
+                if let Some(sr) = op.scissor_rect {
+                    1u8.hash(&mut h);
+                    sr.x.to_bits().hash(&mut h);
+                    sr.y.to_bits().hash(&mut h);
+                    sr.width.to_bits().hash(&mut h);
+                    sr.height.to_bits().hash(&mut h);
+                } else {
+                    0u8.hash(&mut h);
+                }
+                match op.kind {
+                    HardwareDrawOpKind::Quads => {
+                        let s = op.start.saturating_mul(GpuQuadInstance::BYTE_SIZE);
+                        let e = op.end.saturating_mul(GpuQuadInstance::BYTE_SIZE);
+                        if s <= e && e <= quad_bytes.len() {
+                            quad_bytes[s..e].hash(&mut h);
+                        }
+                    }
+                    HardwareDrawOpKind::Paths => {
+                        let s = op.start.saturating_mul(path_stride);
+                        let e = op.end.saturating_mul(path_stride);
+                        if s <= e && e <= path_bytes.len() {
+                            path_bytes[s..e].hash(&mut h);
+                        }
+                    }
+                    HardwareDrawOpKind::Text => {
+                        saw_text = true;
+                        let s = op.start.saturating_mul(slug_stride);
+                        let e = op.end.saturating_mul(slug_stride);
+                        if s <= e && e <= slug_inst_bytes.len() {
+                            slug_inst_bytes[s..e].hash(&mut h);
+                        }
+                    }
+                }
+                if let Some(mask_idx) = op.clip_mask {
+                    if let Some(mask) = frame.clip_masks.get(mask_idx) {
+                        mask.layers.len().hash(&mut h);
+                        for layer in &mask.layers {
+                            layer.len().hash(&mut h);
+                            for poly in layer {
+                                poly.len().hash(&mut h);
+                                for &(px, py) in poly {
+                                    px.to_bits().hash(&mut h);
+                                    py.to_bits().hash(&mut h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if saw_text {
+            frame.text.curve_bytes().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Computes the effective shared blur radius (in physical pixels) across all blurred
+    /// `BackdropFilter` items in `frame.items`.
+    pub fn compute_shared_blur_radius_px(
+        frame: &Hardware2DFrame,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> f32 {
+        let sx = target_w.max(1) as f32 / logical_w.max(1.0);
+        let sy = target_h.max(1) as f32 / logical_h.max(1.0);
+        let avg_scale = ((sx + sy) * 0.5).max(0.01);
+        let mut max_blur = 0.0f32;
+        for item in &frame.items {
+            if let HardwareRenderItem::BackdropFilter { filter, .. } = item {
+                let mut blur = 0.0f32;
+                for op in &filter.operations {
+                    if let strata_style::effects::FilterOp::Blur(r) = op {
+                        if r.is_finite() && *r > 0.0 {
+                            blur += *r;
+                        }
+                    }
+                }
+                max_blur = max_blur.max(blur * avg_scale);
+            }
+        }
+        max_blur
+    }
+
+    /// Resets per-frame dynamic uniform cursors and pre-grows the backdrop uniform arenas
+    /// BEFORE recording into a single frame `CommandEncoder` so buffers are never reallocated
+    /// mid-encoder.
+    pub fn begin_backdrop_frame(
+        &mut self,
+        blur_slots_needed: u32,
+        kawase_slots_needed: u32,
+        comp_slots_needed: u32,
+    ) {
+        self.backdrop_blur_slot_cursor = 0;
+        self.backdrop_kawase_slot_cursor = 0;
+        self.backdrop_composite_slot_cursor = 0;
+
+        let stride = self.backdrop_uniform_stride as u64;
+        let mut targets_invalidated = false;
+
+        if blur_slots_needed > self.backdrop_blur_ubuf_slots {
+            let next = blur_slots_needed.next_power_of_two().max(32);
+            self.backdrop_blur_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("strata_2d_backdrop_blur_ubuf"),
+                size: stride * (next as u64),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.backdrop_blur_ubuf_slots = next;
+            targets_invalidated = true;
+        }
+        if kawase_slots_needed > self.backdrop_kawase_ubuf_slots {
+            let next = kawase_slots_needed.next_power_of_two().max(16);
+            self.backdrop_kawase_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("strata_2d_backdrop_kawase_ubuf"),
+                size: stride * (next as u64),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.backdrop_kawase_ubuf_slots = next;
+            targets_invalidated = true;
+        }
+        if comp_slots_needed > self.backdrop_composite_ubuf_slots {
+            let next = comp_slots_needed.next_power_of_two().max(32);
+            self.backdrop_composite_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("strata_2d_backdrop_composite_ubuf"),
+                size: stride * (next as u64),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.backdrop_composite_ubuf_slots = next;
+            targets_invalidated = true;
+        }
+
+        if targets_invalidated {
+            self.backdrop_targets = None;
+            self.shared_backdrop_targets = None;
+            self.shared_backdrop_cache_key = None;
+        }
+    }
+
+    /// Pre-sizes backdrop uniform arenas for all `BackdropFilter` items in `frame`.
+    pub fn prepare_backdrop_frame_for_items(&mut self, frame: &Hardware2DFrame) {
+        let bf_count = frame
+            .items
+            .iter()
+            .filter(|it| matches!(it, HardwareRenderItem::BackdropFilter { .. }))
+            .count() as u32;
+        if bf_count == 0 {
+            self.backdrop_blur_slot_cursor = 0;
+            self.backdrop_kawase_slot_cursor = 0;
+            self.backdrop_composite_slot_cursor = 0;
+            return;
+        }
+        let blur_slots = bf_count.saturating_mul(2).max(4);
+        let kawase_slots = 16u32.max(bf_count.saturating_mul(4));
+        let comp_slots = bf_count.max(4);
+        self.begin_backdrop_frame(blur_slots, kawase_slots, comp_slots);
+    }
+
+    fn alloc_blur_uniform_offset(&mut self, data: &BackdropBlurUniformData) -> u32 {
+        let slot = self.backdrop_blur_slot_cursor;
+        debug_assert!(slot < self.backdrop_blur_ubuf_slots);
+        self.backdrop_blur_slot_cursor = slot.saturating_add(1);
+        let off = slot * self.backdrop_uniform_stride;
+        self.queue
+            .write_buffer(&self.backdrop_blur_ubuf, off as u64, data.as_bytes());
+        off
+    }
+
+    fn alloc_kawase_uniform_offset(&mut self, data: &KawaseBlurUniformData) -> u32 {
+        let slot = self.backdrop_kawase_slot_cursor;
+        debug_assert!(slot < self.backdrop_kawase_ubuf_slots);
+        self.backdrop_kawase_slot_cursor = slot.saturating_add(1);
+        let off = slot * self.backdrop_uniform_stride;
+        self.queue
+            .write_buffer(&self.backdrop_kawase_ubuf, off as u64, data.as_bytes());
+        off
+    }
+
+    fn alloc_composite_uniform_offset(&mut self, data: &BackdropCompositeUniformData) -> u32 {
+        let slot = self.backdrop_composite_slot_cursor;
+        debug_assert!(slot < self.backdrop_composite_ubuf_slots);
+        self.backdrop_composite_slot_cursor = slot.saturating_add(1);
+        let off = slot * self.backdrop_uniform_stride;
+        self.queue
+            .write_buffer(&self.backdrop_composite_ubuf, off as u64, data.as_bytes());
+        off
+    }
+
+    fn parse_backdrop_filter_params(
+        filter: &strata_style::effects::BackdropFilter,
+        avg_scale: f32,
+    ) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        let mut blur_radius_px = 0.0f32;
+        let mut saturate = 1.0f32;
+        let mut brightness = 1.0f32;
+        let mut contrast = 1.0f32;
+        let mut grayscale = 0.0f32;
+        let mut invert = 0.0f32;
+        let mut sepia = 0.0f32;
+        let mut hue_rotate_deg = 0.0f32;
+        let mut opacity = 1.0f32;
+
+        for op in &filter.operations {
+            match *op {
+                strata_style::effects::FilterOp::Blur(r) if r.is_finite() && r > 0.0 => {
+                    blur_radius_px += r * avg_scale;
+                }
+                strata_style::effects::FilterOp::Saturate(v) if v.is_finite() => {
+                    saturate *= v.max(0.0);
+                }
+                strata_style::effects::FilterOp::Brightness(v) if v.is_finite() => {
+                    brightness *= v.max(0.0);
+                }
+                strata_style::effects::FilterOp::Contrast(v) if v.is_finite() => {
+                    contrast *= v.max(0.0);
+                }
+                strata_style::effects::FilterOp::Grayscale(v) if v.is_finite() => {
+                    grayscale = (grayscale + v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                }
+                strata_style::effects::FilterOp::Invert(v) if v.is_finite() => {
+                    invert = (invert + v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                }
+                strata_style::effects::FilterOp::Sepia(v) if v.is_finite() => {
+                    sepia = (sepia + v.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                }
+                strata_style::effects::FilterOp::HueRotate(v) if v.is_finite() => {
+                    hue_rotate_deg += v;
+                }
+                strata_style::effects::FilterOp::Opacity(v) if v.is_finite() => {
+                    opacity *= v.clamp(0.0, 1.0);
+                }
+                _ => {}
+            }
+        }
+        (
+            blur_radius_px,
+            saturate,
+            brightness,
+            contrast,
+            grayscale,
+            invert,
+            sepia,
+            hue_rotate_deg,
+            opacity,
+        )
     }
 
     fn ensure_backdrop_targets(&mut self, w: u32, h: u32) {
@@ -1759,14 +2412,26 @@ impl Wgpu2DRenderer {
         });
         let pong_view = pong_tex.create_view(&Default::default());
 
-        let make_bg = |label: &str, ubuf: &wgpu::Buffer, view: &wgpu::TextureView| {
+        let blur_size =
+            std::num::NonZeroU64::new(std::mem::size_of::<BackdropBlurUniformData>() as u64);
+        let comp_size =
+            std::num::NonZeroU64::new(std::mem::size_of::<BackdropCompositeUniformData>() as u64);
+
+        let make_bg = |label: &str,
+                       ubuf: &wgpu::Buffer,
+                       usize_nz: Option<std::num::NonZeroU64>,
+                       view: &wgpu::TextureView| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout: &self.backdrop_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ubuf.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: ubuf,
+                            offset: 0,
+                            size: usize_nz,
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -1780,10 +2445,30 @@ impl Wgpu2DRenderer {
             })
         };
 
-        let src_blur_bg = make_bg("strata_2d_backdrop_src_blur_bg", &self.backdrop_blur_ubuf, &src_view);
-        let ping_blur_bg = make_bg("strata_2d_backdrop_ping_blur_bg", &self.backdrop_blur_ubuf, &ping_view);
-        let pong_comp_bg = make_bg("strata_2d_backdrop_pong_comp_bg", &self.backdrop_composite_ubuf, &pong_view);
-        let src_comp_bg = make_bg("strata_2d_backdrop_src_comp_bg", &self.backdrop_composite_ubuf, &src_view);
+        let src_blur_bg = make_bg(
+            "strata_2d_backdrop_src_blur_bg",
+            &self.backdrop_blur_ubuf,
+            blur_size,
+            &src_view,
+        );
+        let ping_blur_bg = make_bg(
+            "strata_2d_backdrop_ping_blur_bg",
+            &self.backdrop_blur_ubuf,
+            blur_size,
+            &ping_view,
+        );
+        let pong_comp_bg = make_bg(
+            "strata_2d_backdrop_pong_comp_bg",
+            &self.backdrop_composite_ubuf,
+            comp_size,
+            &pong_view,
+        );
+        let src_comp_bg = make_bg(
+            "strata_2d_backdrop_src_comp_bg",
+            &self.backdrop_composite_ubuf,
+            comp_size,
+            &src_view,
+        );
 
         self.backdrop_targets = Some(BackdropGpuTargets {
             width: w,
@@ -1802,13 +2487,228 @@ impl Wgpu2DRenderer {
         });
     }
 
-    /// Executes a real GPU backdrop-filter pass (separable Gaussian blur + CSS vibrancy color
-    /// filters + per-corner rounded-rectangle SDF clipping) sampling pixels directly from
-    /// `source_texture` (which may contain both 2D DOM layers and 3D viewports) and compositing
-    /// onto `target_view`.
+    fn ensure_shared_backdrop_targets(&mut self, w: u32, h: u32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        let recreate = self
+            .shared_backdrop_targets
+            .as_ref()
+            .is_none_or(|t| t.width != w || t.height != h || t.format != self.color_format);
+        if !recreate {
+            return;
+        }
+        self.shared_backdrop_cache_key = None;
+
+        let half_w = (w / 2).max(1);
+        let half_h = (h / 2).max(1);
+        let quarter_w = (w / 4).max(1);
+        let quarter_h = (h / 4).max(1);
+        let eighth_w = (w / 8).max(1);
+        let eighth_h = (h / 8).max(1);
+
+        let make_tex = |label: &str, tw: u32, th: u32, usage: wgpu::TextureUsages| {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: tw,
+                    height: th,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.color_format,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        let rt_usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let (src_tex, src_view) = make_tex(
+            "strata_2d_shared_backdrop_src",
+            w,
+            h,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let (half_tex, half_view) =
+            make_tex("strata_2d_shared_backdrop_half", half_w, half_h, rt_usage);
+        let (quarter_a_tex, quarter_a_view) = make_tex(
+            "strata_2d_shared_backdrop_quarter_a",
+            quarter_w,
+            quarter_h,
+            rt_usage,
+        );
+        let (eighth_tex, eighth_view) = make_tex(
+            "strata_2d_shared_backdrop_eighth",
+            eighth_w,
+            eighth_h,
+            rt_usage,
+        );
+        let (quarter_blur_tex, quarter_blur_view) = make_tex(
+            "strata_2d_shared_backdrop_quarter_blur",
+            quarter_w,
+            quarter_h,
+            rt_usage,
+        );
+
+        let kawase_size =
+            std::num::NonZeroU64::new(std::mem::size_of::<KawaseBlurUniformData>() as u64);
+        let comp_size =
+            std::num::NonZeroU64::new(std::mem::size_of::<BackdropCompositeUniformData>() as u64);
+
+        let make_bg = |label: &str,
+                       ubuf: &wgpu::Buffer,
+                       usize_nz: Option<std::num::NonZeroU64>,
+                       view: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.backdrop_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: ubuf,
+                            offset: 0,
+                            size: usize_nz,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.backdrop_sampler),
+                    },
+                ],
+            })
+        };
+
+        let src_down_bg = make_bg(
+            "strata_2d_shared_src_down_bg",
+            &self.backdrop_kawase_ubuf,
+            kawase_size,
+            &src_view,
+        );
+        let half_down_bg = make_bg(
+            "strata_2d_shared_half_down_bg",
+            &self.backdrop_kawase_ubuf,
+            kawase_size,
+            &half_view,
+        );
+        let quarter_down_bg = make_bg(
+            "strata_2d_shared_quarter_down_bg",
+            &self.backdrop_kawase_ubuf,
+            kawase_size,
+            &quarter_a_view,
+        );
+        let eighth_up_bg = make_bg(
+            "strata_2d_shared_eighth_up_bg",
+            &self.backdrop_kawase_ubuf,
+            kawase_size,
+            &eighth_view,
+        );
+        let quarter_up_bg = make_bg(
+            "strata_2d_shared_quarter_up_bg",
+            &self.backdrop_kawase_ubuf,
+            kawase_size,
+            &quarter_a_view,
+        );
+        let shared_comp_bg = make_bg(
+            "strata_2d_shared_comp_bg",
+            &self.backdrop_composite_ubuf,
+            comp_size,
+            &quarter_blur_view,
+        );
+        let src_comp_bg = make_bg(
+            "strata_2d_shared_src_comp_bg",
+            &self.backdrop_composite_ubuf,
+            comp_size,
+            &src_view,
+        );
+
+        self.shared_backdrop_targets = Some(SharedBackdropBlurTargets {
+            width: w,
+            height: h,
+            half_w,
+            half_h,
+            quarter_w,
+            quarter_h,
+            eighth_w,
+            eighth_h,
+            format: self.color_format,
+            src_tex,
+            _src_view: src_view,
+            _half_tex: half_tex,
+            half_view,
+            _quarter_a_tex: quarter_a_tex,
+            quarter_a_view,
+            _eighth_tex: eighth_tex,
+            eighth_view,
+            _quarter_blur_tex: quarter_blur_tex,
+            quarter_blur_view,
+            src_down_bg,
+            half_down_bg,
+            quarter_down_bg,
+            eighth_up_bg,
+            quarter_up_bg,
+            shared_comp_bg,
+            src_comp_bg,
+        });
+    }
+
+    /// Executes a standalone GPU backdrop-filter pass (separable Gaussian blur + CSS vibrancy
+    /// color filters + per-corner rounded-rectangle SDF clipping) sampling pixels directly from
+    /// `source_texture` and compositing onto `target_view` in a single `queue.submit()`.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_backdrop_filter_to_target(
         &mut self,
+        source_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        bounds: Rect,
+        radius: strata_style::types::BorderRadius,
+        filter: &strata_style::effects::BackdropFilter,
+        clip_rect: Rect,
+    ) {
+        if filter.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return;
+        }
+        self.begin_backdrop_frame(2, 0, 1);
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("strata_2d_backdrop_encoder"),
+            });
+        self.record_backdrop_filter_to_target(
+            &mut enc,
+            source_texture,
+            target_view,
+            target_w,
+            target_h,
+            logical_w,
+            logical_h,
+            bounds,
+            radius,
+            filter,
+            clip_rect,
+        );
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Records an exact per-panel GPU backdrop-filter pass (copy + horizontal Gaussian blur +
+    /// vertical Gaussian blur + rounded-rect vibrancy composite) into `encoder` with **zero**
+    /// `queue.submit()` calls using disjoint dynamic uniform offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_backdrop_filter_to_target(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         source_texture: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         target_w: u32,
@@ -1840,51 +2740,19 @@ impl Wgpu2DRenderer {
             return;
         }
 
-        // Accumulate CSS filter chain parameters.
-        let mut blur_radius_px = 0.0f32;
-        let mut saturate = 1.0f32;
-        let mut brightness = 1.0f32;
-        let mut contrast = 1.0f32;
-        let mut grayscale = 0.0f32;
-        let mut invert = 0.0f32;
-        let mut sepia = 0.0f32;
-        let mut hue_rotate_deg = 0.0f32;
-        let mut opacity = 1.0f32;
+        let (
+            raw_blur_px,
+            saturate,
+            brightness,
+            contrast,
+            grayscale,
+            invert,
+            sepia,
+            hue_rotate_deg,
+            opacity,
+        ) = Self::parse_backdrop_filter_params(filter, avg_scale);
 
-        for op in &filter.operations {
-            match *op {
-                strata_style::effects::FilterOp::Blur(r) if r.is_finite() && r > 0.0 => {
-                    blur_radius_px += r * avg_scale;
-                }
-                strata_style::effects::FilterOp::Saturate(v) if v.is_finite() => {
-                    saturate *= v.max(0.0);
-                }
-                strata_style::effects::FilterOp::Brightness(v) if v.is_finite() => {
-                    brightness *= v.max(0.0);
-                }
-                strata_style::effects::FilterOp::Contrast(v) if v.is_finite() => {
-                    contrast *= v.max(0.0);
-                }
-                strata_style::effects::FilterOp::Grayscale(v) if v.is_finite() => {
-                    grayscale = (grayscale + v).clamp(0.0, 1.0);
-                }
-                strata_style::effects::FilterOp::Invert(v) if v.is_finite() => {
-                    invert = (invert + v).clamp(0.0, 1.0);
-                }
-                strata_style::effects::FilterOp::Sepia(v) if v.is_finite() => {
-                    sepia = (sepia + v).clamp(0.0, 1.0);
-                }
-                strata_style::effects::FilterOp::HueRotate(deg) if deg.is_finite() => {
-                    hue_rotate_deg += deg;
-                }
-                strata_style::effects::FilterOp::Opacity(v) if v.is_finite() => {
-                    opacity *= v.clamp(0.0, 1.0);
-                }
-                _ => {}
-            }
-        }
-
-        blur_radius_px = blur_radius_px.clamp(0.0, 64.0 * avg_scale);
+        let blur_radius_px = raw_blur_px.clamp(0.0, 64.0 * avg_scale);
         let pad_px = (blur_radius_px * 1.5).ceil() as u32;
         let cp_x0 = sc_x0.saturating_sub(pad_px);
         let cp_y0 = sc_y0.saturating_sub(pad_px);
@@ -1895,7 +2763,6 @@ impl Wgpu2DRenderer {
         }
 
         self.ensure_backdrop_targets(w, h);
-        let targets = self.backdrop_targets.as_ref().unwrap();
 
         let uv_min = [
             (cp_x0 as f32 + 0.5) / w as f32,
@@ -1906,13 +2773,57 @@ impl Wgpu2DRenderer {
             (cp_y1 as f32 - 0.5).max(cp_y0 as f32 + 0.5) / h as f32,
         ];
 
-        // 1. Copy the padded backdrop region from source_texture -> targets.src_tex.
-        let mut enc_copy = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("strata_2d_backdrop_copy_and_hblur"),
-            });
-        enc_copy.copy_texture_to_texture(
+        let comp_uni = BackdropCompositeUniformData {
+            viewport_px: [w as f32, h as f32],
+            _pad0: [0.0, 0.0],
+            rect_xywh: [
+                bounds.x * sx,
+                bounds.y * sy,
+                bounds.width * sx,
+                bounds.height * sy,
+            ],
+            radii: [
+                radius.top_left * avg_scale,
+                radius.top_right * avg_scale,
+                radius.bottom_right * avg_scale,
+                radius.bottom_left * avg_scale,
+            ],
+            color_params0: [saturate, brightness, contrast, grayscale],
+            color_params1: [invert, sepia, hue_rotate_deg.to_radians(), opacity],
+        };
+        let comp_off = self.alloc_composite_uniform_offset(&comp_uni);
+
+        let use_blur = blur_radius_px > 0.05;
+        let (h_off, v_off) = if use_blur {
+            let footprint = (blur_radius_px * 1.5).max(1.0);
+            let taps = footprint.ceil().clamp(1.0, 16.0);
+            let stride = (footprint / taps).max(1.0);
+            let sigma_in_taps = ((blur_radius_px * 0.5).max(0.5)) / stride;
+            let h_uni = BackdropBlurUniformData {
+                texel_dir: [stride / w as f32, 0.0],
+                sigma: sigma_in_taps,
+                taps,
+                uv_min,
+                uv_max,
+            };
+            let v_uni = BackdropBlurUniformData {
+                texel_dir: [0.0, stride / h as f32],
+                sigma: sigma_in_taps,
+                taps,
+                uv_min,
+                uv_max,
+            };
+            (
+                self.alloc_blur_uniform_offset(&h_uni),
+                self.alloc_blur_uniform_offset(&v_uni),
+            )
+        } else {
+            (0, 0)
+        };
+
+        let targets = self.backdrop_targets.as_ref().unwrap();
+
+        encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: source_texture,
                 mip_level: 0,
@@ -1940,27 +2851,10 @@ impl Wgpu2DRenderer {
             },
         );
 
-        let use_blur = blur_radius_px > 0.05;
         if use_blur {
-            // Compute tap count (up to 16 per side) and bilinear stride so even large blur radii
-            // cover the full 1.5*radius footprint smoothly without banding.
-            let footprint = (blur_radius_px * 1.5).max(1.0);
-            let taps = footprint.ceil().clamp(1.0, 16.0);
-            let stride = (footprint / taps).max(1.0);
-            let sigma_in_taps = ((blur_radius_px * 0.5).max(0.5)) / stride;
-
-            // Horizontal Gaussian blur: src_tex -> ping_view
-            let h_uni = BackdropBlurUniformData {
-                texel_dir: [stride / w as f32, 0.0],
-                sigma: sigma_in_taps,
-                taps,
-                uv_min,
-                uv_max,
-            };
-            self.queue
-                .write_buffer(&self.backdrop_blur_ubuf, 0, h_uni.as_bytes());
+            // Horizontal Gaussian blur: src_tex -> ping_view (no mid-frame submit!)
             {
-                let mut pass = enc_copy.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("strata_2d_backdrop_hblur"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.ping_view,
@@ -1976,50 +2870,12 @@ impl Wgpu2DRenderer {
                 });
                 pass.set_scissor_rect(cp_x0, cp_y0, cp_x1 - cp_x0, cp_y1 - cp_y0);
                 pass.set_pipeline(&self.backdrop_blur_pipeline);
-                pass.set_bind_group(0, &targets.src_blur_bg, &[]);
+                pass.set_bind_group(0, &targets.src_blur_bg, &[h_off]);
                 pass.draw(0..3, 0..1);
             }
-            self.queue.submit(Some(enc_copy.finish()));
-
-            // Vertical Gaussian blur + Vibrancy Rounded-Rect Composite
-            let v_uni = BackdropBlurUniformData {
-                texel_dir: [0.0, stride / h as f32],
-                sigma: sigma_in_taps,
-                taps,
-                uv_min,
-                uv_max,
-            };
-            self.queue
-                .write_buffer(&self.backdrop_blur_ubuf, 0, v_uni.as_bytes());
-
-            let comp_uni = BackdropCompositeUniformData {
-                viewport_px: [w as f32, h as f32],
-                _pad0: [0.0, 0.0],
-                rect_xywh: [
-                    bounds.x * sx,
-                    bounds.y * sy,
-                    bounds.width * sx,
-                    bounds.height * sy,
-                ],
-                radii: [
-                    radius.top_left * avg_scale,
-                    radius.top_right * avg_scale,
-                    radius.bottom_right * avg_scale,
-                    radius.bottom_left * avg_scale,
-                ],
-                color_params0: [saturate, brightness, contrast, grayscale],
-                color_params1: [invert, sepia, hue_rotate_deg.to_radians(), opacity],
-            };
-            self.queue
-                .write_buffer(&self.backdrop_composite_ubuf, 0, comp_uni.as_bytes());
-
-            let mut enc_v = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("strata_2d_backdrop_vblur_and_composite"),
-                });
+            // Vertical Gaussian blur: ping_view -> pong_view
             {
-                let mut pass = enc_v.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("strata_2d_backdrop_vblur"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.pong_view,
@@ -2035,11 +2891,12 @@ impl Wgpu2DRenderer {
                 });
                 pass.set_scissor_rect(sc_x0, sc_y0, sc_x1 - sc_x0, sc_y1 - sc_y0);
                 pass.set_pipeline(&self.backdrop_blur_pipeline);
-                pass.set_bind_group(0, &targets.ping_blur_bg, &[]);
+                pass.set_bind_group(0, &targets.ping_blur_bg, &[v_off]);
                 pass.draw(0..3, 0..1);
             }
+            // Rounded-Rect Vibrancy Composite: pong_view -> target_view
             {
-                let mut pass = enc_v.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("strata_2d_backdrop_composite"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: target_view,
@@ -2055,38 +2912,177 @@ impl Wgpu2DRenderer {
                 });
                 pass.set_scissor_rect(sc_x0, sc_y0, sc_x1 - sc_x0, sc_y1 - sc_y0);
                 pass.set_pipeline(&self.backdrop_composite_pipeline);
-                pass.set_bind_group(0, &targets.pong_comp_bg, &[]);
+                pass.set_bind_group(0, &targets.pong_comp_bg, &[comp_off]);
                 pass.draw(0..3, 0..1);
             }
-            self.queue.submit(Some(enc_v.finish()));
         } else {
-            // Color-only backdrop-filter (e.g. saturate/brightness/contrast without blur):
-            // composite directly from src_tex onto target_view.
-            let comp_uni = BackdropCompositeUniformData {
-                viewport_px: [w as f32, h as f32],
-                _pad0: [0.0, 0.0],
-                rect_xywh: [
-                    bounds.x * sx,
-                    bounds.y * sy,
-                    bounds.width * sx,
-                    bounds.height * sy,
-                ],
-                radii: [
-                    radius.top_left * avg_scale,
-                    radius.top_right * avg_scale,
-                    radius.bottom_right * avg_scale,
-                    radius.bottom_left * avg_scale,
-                ],
-                color_params0: [saturate, brightness, contrast, grayscale],
-                color_params1: [invert, sepia, hue_rotate_deg.to_radians(), opacity],
-            };
-            self.queue
-                .write_buffer(&self.backdrop_composite_ubuf, 0, comp_uni.as_bytes());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_2d_backdrop_color_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_scissor_rect(sc_x0, sc_y0, sc_x1 - sc_x0, sc_y1 - sc_y0);
+            pass.set_pipeline(&self.backdrop_composite_pipeline);
+            pass.set_bind_group(0, &targets.src_comp_bg, &[comp_off]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Builds (or reuses from cache) the shared 1/4-resolution Dual-Kawase `quarter_blur_tex`
+    /// inside `encoder` with zero `queue.submit()`.
+    ///
+    /// Returns `true` on a cache hit (0 copies, 0 blur passes), or `false` when the pyramid
+    /// was regenerated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_shared_backdrop_blur_pyramid(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source_texture: &wgpu::Texture,
+        target_w: u32,
+        target_h: u32,
+        effective_blur_px: f32,
+        cache_key: Option<u64>,
+    ) -> bool {
+        let w = target_w.max(1);
+        let h = target_h.max(1);
+        if let Some(key) = cache_key {
+            let valid = self.shared_backdrop_cache_key == Some(key)
+                && self.shared_backdrop_targets.as_ref().is_some_and(|t| {
+                    t.width == w && t.height == h && t.format == self.color_format
+                });
+            if valid {
+                self.backdrop_cache_hits += 1;
+                return true;
+            }
+        }
+
+        self.backdrop_cache_misses += 1;
+        self.ensure_shared_backdrop_targets(w, h);
+
+        let (half_w, half_h, quarter_w, quarter_h, eighth_w, eighth_h) = {
+            let st = self.shared_backdrop_targets.as_ref().unwrap();
+            (
+                st.half_w,
+                st.half_h,
+                st.quarter_w,
+                st.quarter_h,
+                st.eighth_w,
+                st.eighth_h,
+            )
+        };
+
+        let use_eighth = effective_blur_px > 8.0 && eighth_w >= 2 && eighth_h >= 2;
+        let down0_off = self.alloc_kawase_uniform_offset(&KawaseBlurUniformData {
+            halfpixel: [0.5 / w as f32, 0.5 / h as f32],
+            offset: 1.0,
+            _pad: 0.0,
+        });
+        let down1_off = self.alloc_kawase_uniform_offset(&KawaseBlurUniformData {
+            halfpixel: [0.5 / half_w as f32, 0.5 / half_h as f32],
+            offset: (effective_blur_px / 10.0).clamp(0.75, 1.75),
+            _pad: 0.0,
+        });
+        let (down2_off, up_off) = if use_eighth {
+            let d2 = self.alloc_kawase_uniform_offset(&KawaseBlurUniformData {
+                halfpixel: [0.5 / quarter_w as f32, 0.5 / quarter_h as f32],
+                offset: (effective_blur_px / 12.0).clamp(0.75, 2.0),
+                _pad: 0.0,
+            });
+            let u = self.alloc_kawase_uniform_offset(&KawaseBlurUniformData {
+                halfpixel: [0.5 / eighth_w as f32, 0.5 / eighth_h as f32],
+                offset: (effective_blur_px / 10.0).clamp(0.75, 2.0),
+                _pad: 0.0,
+            });
+            (d2, u)
+        } else {
+            let u = self.alloc_kawase_uniform_offset(&KawaseBlurUniformData {
+                halfpixel: [0.5 / quarter_w as f32, 0.5 / quarter_h as f32],
+                offset: (effective_blur_px / 6.0).clamp(0.5, 1.8),
+                _pad: 0.0,
+            });
+            (0, u)
+        };
+
+        let st = self.shared_backdrop_targets.as_ref().unwrap();
+
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: source_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &st.src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Pass 1: Full-res -> 1/2-res downsample
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_2d_kawase_down_half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &st.half_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.backdrop_kawase_down_pipeline);
+            pass.set_bind_group(0, &st.src_down_bg, &[down0_off]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // Pass 2: 1/2-res -> 1/4-res downsample
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_2d_kawase_down_quarter"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &st.quarter_a_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.backdrop_kawase_down_pipeline);
+            pass.set_bind_group(0, &st.half_down_bg, &[down1_off]);
+            pass.draw(0..3, 0..1);
+        }
+
+        if use_eighth {
+            // Pass 3: 1/4-res -> 1/8-res downsample
             {
-                let mut pass = enc_copy.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("strata_2d_backdrop_color_composite"),
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("strata_2d_kawase_down_eighth"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
+                        view: &st.eighth_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -2097,13 +3093,204 @@ impl Wgpu2DRenderer {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_scissor_rect(sc_x0, sc_y0, sc_x1 - sc_x0, sc_y1 - sc_y0);
-                pass.set_pipeline(&self.backdrop_composite_pipeline);
-                pass.set_bind_group(0, &targets.src_comp_bg, &[]);
+                pass.set_pipeline(&self.backdrop_kawase_down_pipeline);
+                pass.set_bind_group(0, &st.quarter_down_bg, &[down2_off]);
                 pass.draw(0..3, 0..1);
             }
-            self.queue.submit(Some(enc_copy.finish()));
+            // Pass 4: 1/8-res -> 1/4-res upsample (Dual-Kawase tent)
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("strata_2d_kawase_up_quarter_from_eighth"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &st.quarter_blur_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.backdrop_kawase_up_pipeline);
+                pass.set_bind_group(0, &st.eighth_up_bg, &[up_off]);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
+            // Pass 3: 1/4-res -> 1/4-res Dual-Kawase tent smoothing
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_2d_kawase_up_quarter"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &st.quarter_blur_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.backdrop_kawase_up_pipeline);
+            pass.set_bind_group(0, &st.quarter_up_bg, &[up_off]);
+            pass.draw(0..3, 0..1);
         }
+
+        self.shared_backdrop_cache_key = cache_key;
+        false
+    }
+
+    /// Composites a single panel's rounded-rectangle vibrancy backdrop from the shared 1/4-res
+    /// cached blur texture (or sharp unblurred pixels for color-only panels with `blur == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_shared_backdrop_composite(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        source_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        bounds: Rect,
+        radius: strata_style::types::BorderRadius,
+        filter: &strata_style::effects::BackdropFilter,
+        clip_rect: Rect,
+    ) {
+        if filter.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return;
+        }
+        let w = target_w.max(1);
+        let h = target_h.max(1);
+        let sx = w as f32 / logical_w.max(1.0);
+        let sy = h as f32 / logical_h.max(1.0);
+        let avg_scale = ((sx + sy) * 0.5).max(0.01);
+
+        let Some(visible) = bounds.intersect(clip_rect) else {
+            return;
+        };
+        let sc_x0 = (visible.x * sx).floor().clamp(0.0, w as f32) as u32;
+        let sc_y0 = (visible.y * sy).floor().clamp(0.0, h as f32) as u32;
+        let sc_x1 = (visible.max_x() * sx).ceil().clamp(0.0, w as f32) as u32;
+        let sc_y1 = (visible.max_y() * sy).ceil().clamp(0.0, h as f32) as u32;
+        if sc_x1 <= sc_x0 || sc_y1 <= sc_y0 {
+            return;
+        }
+
+        let (
+            blur_radius_px,
+            saturate,
+            brightness,
+            contrast,
+            grayscale,
+            invert,
+            sepia,
+            hue_rotate_deg,
+            opacity,
+        ) = Self::parse_backdrop_filter_params(filter, avg_scale);
+
+        self.ensure_shared_backdrop_targets(w, h);
+        let comp_uni = BackdropCompositeUniformData {
+            viewport_px: [w as f32, h as f32],
+            _pad0: [0.0, 0.0],
+            rect_xywh: [
+                bounds.x * sx,
+                bounds.y * sy,
+                bounds.width * sx,
+                bounds.height * sy,
+            ],
+            radii: [
+                radius.top_left * avg_scale,
+                radius.top_right * avg_scale,
+                radius.bottom_right * avg_scale,
+                radius.bottom_left * avg_scale,
+            ],
+            color_params0: [saturate, brightness, contrast, grayscale],
+            color_params1: [invert, sepia, hue_rotate_deg.to_radians(), opacity],
+        };
+        let comp_off = self.alloc_composite_uniform_offset(&comp_uni);
+
+        let st = self.shared_backdrop_targets.as_ref().unwrap();
+        let bg = if blur_radius_px > 0.05 {
+            &st.shared_comp_bg
+        } else {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: source_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: sc_x0,
+                        y: sc_y0,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &st.src_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: sc_x0,
+                        y: sc_y0,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: sc_x1 - sc_x0,
+                    height: sc_y1 - sc_y0,
+                    depth_or_array_layers: 1,
+                },
+            );
+            &st.src_comp_bg
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("strata_2d_shared_backdrop_composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_scissor_rect(sc_x0, sc_y0, sc_x1 - sc_x0, sc_y1 - sc_y0);
+        pass.set_pipeline(&self.backdrop_composite_pipeline);
+        pass.set_bind_group(0, bg, &[comp_off]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Records a fullscreen texture blit into `encoder` using a pre-built bind group from
+    /// [`Self::create_blit_bind_group`] with zero `queue.submit()`.
+    pub fn record_blit_texture_to_view(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_bg: &wgpu::BindGroup,
+        target_view: &wgpu::TextureView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("strata_2d_backdrop_blit_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.backdrop_blit_pipeline);
+        pass.set_bind_group(0, src_bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Blits `src_view` directly onto `target_view` using a fullscreen triangle pass.
@@ -2112,44 +3299,13 @@ impl Wgpu2DRenderer {
         src_view: &wgpu::TextureView,
         target_view: &wgpu::TextureView,
     ) {
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("strata_2d_backdrop_blit_bg"),
-            layout: &self.backdrop_blit_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.backdrop_sampler),
-                },
-            ],
-        });
+        let bg = self.create_blit_bind_group(src_view);
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("strata_2d_backdrop_blit_encoder"),
             });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("strata_2d_backdrop_blit_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.backdrop_blit_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.record_blit_texture_to_view(&mut enc, &bg, target_view);
         self.queue.submit(Some(enc.finish()));
     }
 
@@ -2182,6 +3338,7 @@ impl Wgpu2DRenderer {
                 view_formats: &[],
             });
             let view = color.create_view(&Default::default());
+            let blit_bg = self.create_blit_bind_group(&view);
             let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("strata_2d_offscreen_readback"),
                 size: (padded * h) as u64,
@@ -2194,6 +3351,7 @@ impl Wgpu2DRenderer {
                 format: self.color_format,
                 color,
                 view,
+                blit_bg,
                 readback: rb,
                 padded_bytes_per_row: padded,
             });
@@ -2201,8 +3359,9 @@ impl Wgpu2DRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_frame_items_into_offscreen(
+    fn record_frame_items_into_offscreen(
         &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         frame: &Hardware2DFrame,
         w: u32,
         h: u32,
@@ -2212,8 +3371,44 @@ impl Wgpu2DRenderer {
         damage: Option<Rect>,
     ) {
         self.ensure_offscreen_target(w, h);
+        self.prepare_backdrop_frame_for_items(frame);
         let target_view = self.offscreen.as_ref().unwrap().view.clone();
         let target_tex = self.offscreen.as_ref().unwrap().color.clone();
+
+        let shared_mode =
+            self.backdrop_blur_mode == crate::blur::BackdropBlurMode::SharedQuarterRes;
+        let first_blurred_idx = if shared_mode {
+            frame.items.iter().position(|it| {
+                matches!(it, HardwareRenderItem::BackdropFilter { filter, .. }
+                    if filter.operations.iter().any(|op| matches!(op, strata_style::effects::FilterOp::Blur(r) if r.is_finite() && *r > 0.05)))
+            })
+        } else {
+            None
+        };
+        let effective_blur_px = if first_blurred_idx.is_some() {
+            Self::compute_shared_blur_radius_px(frame, w, h, logical_w, logical_h)
+        } else {
+            0.0
+        };
+        let cache_key = first_blurred_idx.and_then(|first_idx| {
+            if damage.is_some() {
+                None
+            } else {
+                Some(Self::hash_2d_items_prefix(
+                    frame,
+                    first_idx,
+                    w,
+                    h,
+                    self.color_format,
+                    logical_w,
+                    logical_h,
+                    clear_color,
+                    damage,
+                    effective_blur_px,
+                ))
+            }
+        });
+        let mut shared_pyramid_ready = false;
 
         let mut has_drawn = false;
         let mut idx = 0usize;
@@ -2226,7 +3421,8 @@ impl Wgpu2DRenderer {
                         idx += 1;
                     }
                     let clear = if !has_drawn { clear_color } else { None };
-                    self.render_batch_slice_to_view(
+                    self.record_batch_slice_to_view(
+                        encoder,
                         frame,
                         start..idx,
                         &target_view,
@@ -2246,7 +3442,8 @@ impl Wgpu2DRenderer {
                     clip_rect,
                 } => {
                     if !has_drawn {
-                        self.render_batch_slice_to_view(
+                        self.record_batch_slice_to_view(
+                            encoder,
                             frame,
                             0..0,
                             &target_view,
@@ -2259,18 +3456,49 @@ impl Wgpu2DRenderer {
                         );
                         has_drawn = true;
                     }
-                    self.apply_backdrop_filter_to_target(
-                        &target_tex,
-                        &target_view,
-                        w,
-                        h,
-                        logical_w,
-                        logical_h,
-                        *bounds,
-                        *radius,
-                        filter,
-                        *clip_rect,
-                    );
+                    if shared_mode {
+                        let needs_blur = filter.operations.iter().any(|op| {
+                            matches!(op, strata_style::effects::FilterOp::Blur(r) if r.is_finite() && *r > 0.05)
+                        });
+                        if needs_blur && !shared_pyramid_ready {
+                            self.record_shared_backdrop_blur_pyramid(
+                                encoder,
+                                &target_tex,
+                                w,
+                                h,
+                                effective_blur_px,
+                                cache_key,
+                            );
+                            shared_pyramid_ready = true;
+                        }
+                        self.record_shared_backdrop_composite(
+                            encoder,
+                            &target_tex,
+                            &target_view,
+                            w,
+                            h,
+                            logical_w,
+                            logical_h,
+                            *bounds,
+                            *radius,
+                            filter,
+                            *clip_rect,
+                        );
+                    } else {
+                        self.record_backdrop_filter_to_target(
+                            encoder,
+                            &target_tex,
+                            &target_view,
+                            w,
+                            h,
+                            logical_w,
+                            logical_h,
+                            *bounds,
+                            *radius,
+                            filter,
+                            *clip_rect,
+                        );
+                    }
                     idx += 1;
                 }
                 _ => {
@@ -2279,7 +3507,8 @@ impl Wgpu2DRenderer {
             }
         }
         if !has_drawn {
-            self.render_batch_slice_to_view(
+            self.record_batch_slice_to_view(
+                encoder,
                 frame,
                 0..0,
                 &target_view,
@@ -2295,7 +3524,7 @@ impl Wgpu2DRenderer {
 
     /// Compiles `list` with `collector` and renders all 2D GPU batches (`GpuBatch`, `GpuPathBatch`,
     /// `GpuSlugTextPipeline`, [`GpuStencilClipPipeline`] clip masks, and `BackdropFilter` blur/vibrancy
-    /// passes) directly into `target_view`.
+    /// passes) directly into `target_view` in a single `CommandEncoder` and single `queue.submit()`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_display_list_to_view(
         &mut self,
@@ -2315,10 +3544,16 @@ impl Wgpu2DRenderer {
             collector.viewport_height,
             dpr,
         );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("strata_2d_frame_encoder"),
+            });
         if frame.has_backdrop_filters() {
             let w = target_width.max(1);
             let h = target_height.max(1);
-            self.render_frame_items_into_offscreen(
+            self.record_frame_items_into_offscreen(
+                &mut encoder,
                 &frame,
                 w,
                 h,
@@ -2327,10 +3562,11 @@ impl Wgpu2DRenderer {
                 clear_color,
                 damage,
             );
-            let src_view = self.offscreen.as_ref().unwrap().view.clone();
-            self.blit_texture_to_view(&src_view, target_view);
+            let blit_bg = &self.offscreen.as_ref().unwrap().blit_bg;
+            self.record_blit_texture_to_view(&mut encoder, blit_bg, target_view);
         } else {
-            self.render_batch_slice_to_view(
+            self.record_batch_slice_to_view(
+                &mut encoder,
                 &frame,
                 0..frame.items.len(),
                 target_view,
@@ -2342,11 +3578,14 @@ impl Wgpu2DRenderer {
                 damage,
             );
         }
+        self.queue.submit(Some(encoder.finish()));
+        self.last_frame_submit_count = 1;
         frame.summary
     }
 
     /// Renders `list` into a reusable hardware offscreen texture and reads back RGBA/BGRA bytes
-    /// (matching [`Self::color_format`]) when `readback` is `true`.
+    /// (matching [`Self::color_format`]) when `readback` is `true`, using a single `CommandEncoder`
+    /// and a single `queue.submit()`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_display_list_offscreen(
         &mut self,
@@ -2359,27 +3598,83 @@ impl Wgpu2DRenderer {
         damage: Option<Rect>,
         readback: bool,
     ) -> Result<(crate::gpu_pipeline::GpuBatchSummary, Vec<u8>), String> {
+        let frame = collector.collect_hardware_frame(list, damage);
+        self.render_hardware_frame_offscreen(
+            &frame,
+            collector.viewport_width,
+            collector.viewport_height,
+            width,
+            height,
+            dpr,
+            clear_color,
+            damage,
+            readback,
+        )
+    }
+
+    /// Renders a pre-collected [`Hardware2DFrame`] into a reusable hardware offscreen texture and
+    /// optionally reads back RGBA/BGRA pixels in a single `CommandEncoder` and single `queue.submit()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_hardware_frame_offscreen(
+        &mut self,
+        frame: &Hardware2DFrame,
+        logical_w: f32,
+        logical_h: f32,
+        width: u32,
+        height: u32,
+        dpr: f32,
+        clear_color: [f32; 4],
+        damage: Option<Rect>,
+        readback: bool,
+    ) -> Result<(crate::gpu_pipeline::GpuBatchSummary, Vec<u8>), String> {
         let w = width.max(1);
         let h = height.max(1);
         self.ensure_offscreen_target(w, h);
+        self.prepare_frame(frame, logical_w, logical_h, dpr);
 
-        let frame = collector.collect_hardware_frame(list, damage);
-        self.prepare_frame(
-            &frame,
-            collector.viewport_width,
-            collector.viewport_height,
-            dpr,
-        );
-        self.render_frame_items_into_offscreen(
-            &frame,
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("strata_2d_offscreen_frame_encoder"),
+            });
+        self.record_frame_items_into_offscreen(
+            &mut enc,
+            frame,
             w,
             h,
-            collector.viewport_width,
-            collector.viewport_height,
+            logical_w,
+            logical_h,
             Some(clear_color),
             damage,
         );
         let summary = frame.summary;
+
+        if readback {
+            let off = self.offscreen.as_ref().unwrap();
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &off.color,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &off.readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(off.padded_bytes_per_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.last_frame_submit_count = 1;
 
         if !readback {
             self.device.poll(wgpu::Maintain::Wait);
@@ -2387,34 +3682,6 @@ impl Wgpu2DRenderer {
         }
 
         let off = self.offscreen.as_ref().unwrap();
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("strata_2d_readback_encoder"),
-            });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &off.color,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &off.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(off.padded_bytes_per_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(enc.finish()));
-
         let slice = off.readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {

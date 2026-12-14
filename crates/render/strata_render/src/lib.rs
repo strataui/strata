@@ -53,6 +53,7 @@ pub mod tiling;
 pub mod wgpu_2d;
 
 // Re-exports
+pub use blur::BackdropBlurMode;
 pub use canvas2d::{
     canvas_verbs_bounds, flatten_canvas_verbs, measure_canvas_text_metrics, parse_canvas_font,
     point_in_subpaths_even_odd, rasterize_canvas_commands, Canvas2DContext, Canvas2DPaintCallback,

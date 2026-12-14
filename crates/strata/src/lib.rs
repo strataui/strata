@@ -29,7 +29,7 @@ pub use strata_macro::*;
 pub use strata_platform as platform;
 pub use strata_platform::dialog;
 pub use strata_platform::vibrancy;
-pub use strata_platform::{HoverTooltipStyle, WindowConfig};
+pub use strata_platform::{BackdropBlurMode, HoverTooltipStyle, WindowConfig};
 pub use strata_primitives as primitives;
 pub use strata_render as render;
 pub use strata_storage as storage;
@@ -203,5 +203,5 @@ pub mod prelude {
         gtk_get_clipboard_text, gtk_is_maximized, gtk_minimize, gtk_set_clipboard_text,
         gtk_toggle_maximize, set_clipboard_text,
     };
-    pub use strata_platform::{HoverTooltipStyle, WindowAnchor, WindowConfig};
+    pub use strata_platform::{BackdropBlurMode, HoverTooltipStyle, WindowAnchor, WindowConfig};
 }

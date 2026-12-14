@@ -9,6 +9,17 @@ use crate::rasterizer::FrameBuffer;
 use crate::swapchain::SwapchainFormat;
 use strata_layout::Rect;
 
+/// Strategy for GPU `backdrop-filter` blur generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BackdropBlurMode {
+    /// Per-panel full-resolution separable Gaussian blur (CSS-exact cascading for overlapping panels).
+    #[default]
+    ExactPerPanel,
+    /// Single shared 1/4-resolution Dual-Kawase blur texture per frame, cached across frames and
+    /// invalidated only when underlying 3D/2D pixels, viewport size, or blur parameters change.
+    SharedQuarterRes,
+}
+
 /// Standard 2-pass separable Gaussian blur WGSL shader using bilinear hardware tap offsets.
 pub const WGSL_SEPARABLE_GAUSSIAN_BLUR_SHADER: &str = r#"
 struct VertexInput {

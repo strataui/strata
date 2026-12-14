@@ -3958,6 +3958,8 @@ thread_local! {
     static DRAWING_AREA_HANDLE: std::cell::RefCell<Option<gtk::DrawingArea>> = const { std::cell::RefCell::new(None) };
     static ACTIVE_PRESENT_MODE: std::cell::Cell<crate::surface::PresentMode> = const { std::cell::Cell::new(crate::surface::PresentMode::Fifo) };
     static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    static ACTIVE_BACKDROP_BLUR_MODE: std::cell::Cell<strata_render::BackdropBlurMode> =
+        const { std::cell::Cell::new(strata_render::BackdropBlurMode::ExactPerPanel) };
     static GPU_2D_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_OVERLAY_DAMAGE: std::cell::RefCell<Option<(Vec<strata_layout::Rect>, bool)>> =
         const { std::cell::RefCell::new(None) };
@@ -5077,6 +5079,7 @@ mod gtk_gpu_x11 {
             }
         };
         let active_msaa = presenter.set_msaa_samples(msaa_samples);
+        presenter.set_backdrop_blur_mode(super::ACTIVE_BACKDROP_BLUR_MODE.with(|m| m.get()));
 
         if super::gtk_perf_logging_enabled() {
             eprintln!(
@@ -8044,6 +8047,16 @@ where
     IS_CLOSING.with(|c| c.set(false));
     ACTIVE_PRESENT_MODE.with(|m| m.set(config.present_mode));
     ACTIVE_MSAA_SAMPLES.with(|m| m.set(normalize_msaa_samples(config.msaa_samples)));
+    let resolved_blur_mode = match std::env::var("STRATA_SHARED_BACKDROP_BLUR") {
+        Ok(val) if matches!(val.trim(), "1" | "true" | "TRUE" | "yes" | "YES") => {
+            strata_render::BackdropBlurMode::SharedQuarterRes
+        }
+        Ok(val) if matches!(val.trim(), "0" | "false" | "FALSE" | "no" | "NO") => {
+            strata_render::BackdropBlurMode::ExactPerPanel
+        }
+        _ => config.backdrop_blur_mode,
+    };
+    ACTIVE_BACKDROP_BLUR_MODE.with(|m| m.set(resolved_blur_mode));
     WINDOW_REGISTRY.with(|r| r.borrow_mut().clear());
     ACTIVE_WINDOW_ID.with(|a| a.set(None));
     NEXT_WINDOW_ID.with(|n| n.set(2));
@@ -8078,6 +8091,8 @@ fn clear_gtk_session_tls() {
     // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
     gtk_destroy_gpu_state();
     let _ = ACTIVE_MSAA_SAMPLES.try_with(|m| m.set(1));
+    let _ = ACTIVE_BACKDROP_BLUR_MODE
+        .try_with(|m| m.set(strata_render::BackdropBlurMode::ExactPerPanel));
     let _ = WINDOW_REGISTRY.try_with(|r| {
         if let Ok(mut map) = r.try_borrow_mut() {
             for slot in map.values() {

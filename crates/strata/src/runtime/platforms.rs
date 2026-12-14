@@ -502,6 +502,7 @@ impl NativeFramePresenter {
                 } {
                     Ok(mut wgpu) => {
                         wgpu.set_msaa_samples(config.msaa_samples);
+                        wgpu.set_backdrop_blur_mode(config.backdrop_blur_mode);
                         return Self::Gpu {
                             wgpu: Box::new(wgpu),
                             software,

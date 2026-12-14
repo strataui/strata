@@ -5246,5 +5246,356 @@ mod tests {
             "GPU vibrancy saturate(1.8)+brightness(1.1) must boost teal chroma, got {:?}",
             vib
         );
+        assert_eq!(
+            renderer.last_frame_submit_count(),
+            1,
+            "ExactPerPanel backdrop filter must execute in a single queue.submit()"
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_shared_quarter_res_backdrop_blur_multi_panel_and_cache_lifecycle() {
+        use crate::BackdropBlurMode;
+        use strata_style::effects::{BackdropFilter, FilterOp};
+        use strata_style::types::BorderRadius;
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        renderer.set_backdrop_blur_mode(BackdropBlurMode::SharedQuarterRes);
+        assert_eq!(
+            renderer.backdrop_blur_mode(),
+            BackdropBlurMode::SharedQuarterRes
+        );
+
+        let build_dl = |left_bg: Color, panel_accent: Color, w: f32, h: f32| -> DisplayList {
+            let mut dl = DisplayList::new();
+            // Underlying split 2D background
+            dl.push(DrawCommand::DrawRect {
+                bounds: Rect::new(0.0, 0.0, w * 0.5, h),
+                color: left_bg,
+            });
+            dl.push(DrawCommand::DrawRect {
+                bounds: Rect::new(w * 0.5, 0.0, w * 0.5, h),
+                color: Color::WHITE,
+            });
+            // 4 docked translucent panels with distinct border radii & vibrancy
+            let panels = [
+                (Rect::new(20.0, 20.0, 120.0, 60.0), 20.0, 14.0, 1.7, 1.08),
+                (Rect::new(145.0, 20.0, 75.0, 60.0), 12.0, 12.0, 1.3, 1.0),
+                (Rect::new(20.0, 90.0, 120.0, 60.0), 24.0, 16.0, 1.5, 1.05),
+                (Rect::new(145.0, 90.0, 75.0, 60.0), 8.0, 10.0, 1.2, 1.0),
+            ];
+            for (bounds, r, blur_px, sat, bright) in panels {
+                dl.push(DrawCommand::PushBackdropFilter {
+                    bounds,
+                    radius: BorderRadius::all(r),
+                    filter: BackdropFilter::new(vec![
+                        FilterOp::Blur(blur_px),
+                        FilterOp::Saturate(sat),
+                        FilterOp::Brightness(bright),
+                    ]),
+                });
+                dl.push(DrawCommand::PopBackdropFilter);
+                // Foreground panel chrome drawn after backdrop
+                dl.push(DrawCommand::DrawRect {
+                    bounds: Rect::new(bounds.x + 4.0, bounds.y + 4.0, 10.0, 6.0),
+                    color: panel_accent,
+                });
+            }
+            dl
+        };
+
+        let mut collector = UnifiedGpuCollector::new(240.0, 160.0);
+
+        // Frame 1: cold cache -> miss (0, 1), single submit
+        let dl1 = build_dl(Color::rgb(30, 120, 100), Color::rgb(220, 60, 60), 240.0, 160.0);
+        let (_, rgba1) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl1,
+                240,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("frame 1 shared backdrop blur");
+        assert_eq!(renderer.last_frame_submit_count(), 1);
+        assert_eq!(renderer.backdrop_blur_cache_stats(), (0, 1));
+
+        let px1 = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 240 + x) * 4;
+            [rgba1[i], rgba1[i + 1], rgba1[i + 2], rgba1[i + 3]]
+        };
+        // Outside panels (y = 5): crisp split
+        assert_eq!(px1(118, 5), [30, 120, 100, 255]);
+        assert_eq!(px1(122, 5), [255, 255, 255, 255]);
+        // Rounded corner exterior at (22, 22) outside 20px arc: untouched background
+        assert_eq!(px1(22, 22), [30, 120, 100, 255]);
+        // Inside first panel crossing x=120 split (x=118, y=50): blended across split
+        let blended = px1(118, 50);
+        assert!(
+            blended[0] > 45 && blended[0] < 245,
+            "SharedQuarterRes Dual-Kawase blur must blend across edge, got {:?}",
+            blended
+        );
+
+        // Frame 2: only panel foreground chrome changes -> cache HIT (1, 1), single submit
+        let dl2 = build_dl(Color::rgb(30, 120, 100), Color::rgb(60, 180, 240), 240.0, 160.0);
+        let _ = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl2,
+                240,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("frame 2 shared backdrop blur hit");
+        assert_eq!(renderer.last_frame_submit_count(), 1);
+        assert_eq!(renderer.backdrop_blur_cache_stats(), (1, 1));
+
+        // Frame 3: underlying 2D background changes -> cache MISS (1, 2), single submit
+        let dl3 = build_dl(Color::rgb(210, 40, 40), Color::rgb(60, 180, 240), 240.0, 160.0);
+        let (_, rgba3) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl3,
+                240,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("frame 3 shared backdrop blur bg change");
+        assert_eq!(renderer.last_frame_submit_count(), 1);
+        assert_eq!(renderer.backdrop_blur_cache_stats(), (1, 2));
+        let p3 = {
+            let i = (50 * 240 + 60) * 4;
+            [rgba3[i], rgba3[i + 1], rgba3[i + 2], rgba3[i + 3]]
+        };
+        assert!(
+            p3[0] > 180 && p3[0] > p3[1] + 80,
+            "Background change must refresh shared blur pyramid to warm red, got {:?}",
+            p3
+        );
+
+        // Frame 4: resize -> cache MISS (1, 3), single submit
+        let dl4 = build_dl(Color::rgb(210, 40, 40), Color::rgb(60, 180, 240), 256.0, 160.0);
+        let _ = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl4,
+                256,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("frame 4 shared backdrop blur resize");
+        assert_eq!(renderer.last_frame_submit_count(), 1);
+        assert_eq!(renderer.backdrop_blur_cache_stats(), (1, 3));
+
+        // Frame 5: explicit invalidation -> cache MISS (1, 4), single submit
+        renderer.invalidate_backdrop_blur_cache();
+        let _ = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl4,
+                256,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("frame 5 shared backdrop blur explicit invalidate");
+        assert_eq!(renderer.last_frame_submit_count(), 1);
+        assert_eq!(renderer.backdrop_blur_cache_stats(), (1, 4));
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_exact_per_panel_multi_panel_single_submit() {
+        use crate::BackdropBlurMode;
+        use strata_style::effects::{BackdropFilter, FilterOp};
+        use strata_style::types::BorderRadius;
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        assert_eq!(renderer.backdrop_blur_mode(), BackdropBlurMode::ExactPerPanel);
+
+        let mut collector = UnifiedGpuCollector::new(200.0, 160.0);
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 0.0, 100.0, 160.0),
+            color: Color::rgb(40, 120, 180),
+        });
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(100.0, 0.0, 100.0, 160.0),
+            color: Color::WHITE,
+        });
+        for i in 0..4 {
+            let y = 10.0 + i as f32 * 36.0;
+            dl.push(DrawCommand::PushBackdropFilter {
+                bounds: Rect::new(20.0, y, 160.0, 28.0),
+                radius: BorderRadius::all(8.0),
+                filter: BackdropFilter::new(vec![
+                    FilterOp::Blur(8.0 + i as f32 * 2.0),
+                    FilterOp::Saturate(1.4),
+                ]),
+            });
+            dl.push(DrawCommand::PopBackdropFilter);
+        }
+
+        let _ = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                200,
+                160,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("multi-panel ExactPerPanel must succeed");
+        assert_eq!(
+            renderer.last_frame_submit_count(),
+            1,
+            "Multi-panel ExactPerPanel must record into 1 CommandEncoder and 1 queue.submit()"
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_shared_quarter_res_color_only_panel_stays_sharp() {
+        use crate::BackdropBlurMode;
+        use strata_style::effects::{BackdropFilter, FilterOp};
+        use strata_style::types::BorderRadius;
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        renderer.set_backdrop_blur_mode(BackdropBlurMode::SharedQuarterRes);
+        let mut collector = UnifiedGpuCollector::new(200.0, 120.0);
+
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 0.0, 100.0, 120.0),
+            color: Color::rgb(40, 120, 100),
+        });
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(100.0, 0.0, 100.0, 120.0),
+            color: Color::WHITE,
+        });
+        // Panel 1: blurred panel so shared pyramid is generated
+        dl.push(DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(20.0, 10.0, 160.0, 40.0),
+            radius: BorderRadius::all(6.0),
+            filter: BackdropFilter::new(vec![FilterOp::Blur(12.0)]),
+        });
+        dl.push(DrawCommand::PopBackdropFilter);
+        // Panel 2: color-only (blur == 0) panel straddling the x=100 split
+        dl.push(DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(20.0, 65.0, 160.0, 45.0),
+            radius: BorderRadius::all(0.0),
+            filter: BackdropFilter::new(vec![FilterOp::Saturate(2.0)]),
+        });
+        dl.push(DrawCommand::PopBackdropFilter);
+
+        let (_, rgba) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                200,
+                120,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("color-only panel in SharedQuarterRes mode must succeed");
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 200 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // Immediately left and right of x=100 inside color-only panel (y=85) must remain sharp
+        let left = px(99, 85);
+        let right = px(101, 85);
+        assert!(
+            left[0] < 40 && left[1] > 125,
+            "Left of split inside color-only panel should stay saturated teal without blur bleed, got {:?}",
+            left
+        );
+        assert_eq!(
+            right,
+            [255, 255, 255, 255],
+            "Right of split inside color-only panel should remain crisp white"
+        );
+        assert_eq!(renderer.last_frame_submit_count(), 1);
     }
 }
