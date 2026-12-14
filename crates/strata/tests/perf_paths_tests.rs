@@ -382,6 +382,7 @@ fn real_frame_profile_summary_and_reactive_telemetry_work_end_to_end() {
     }
 }
 
+#[cfg(feature = "mcp")]
 #[test]
 fn mcp_key_press_and_mouse_wheel_invoke_user_event_hook_and_preserve_hover_fast_path() {
     use serde_json::json;

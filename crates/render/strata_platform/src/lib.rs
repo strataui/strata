@@ -35,6 +35,7 @@ pub mod gtk_window;
 pub mod ios_window;
 #[cfg(target_os = "macos")]
 pub mod macos_window;
+#[cfg(feature = "mcp")]
 pub mod mcp_cursor;
 pub mod menu;
 pub mod native_controls;
@@ -189,7 +190,12 @@ pub use gtk_window::{
     render_to_png_bytes, resolved_font_family, set_cursor_position, try_present_display_list_gpu,
     try_present_display_list_gpu_timed, warp_cursor,
 };
+#[cfg(feature = "mcp")]
 pub use mcp_cursor::McpCursorState;
+#[cfg(feature = "mcp")]
+pub type CursorOverlay<'a> = Option<(&'a McpCursorState, &'a CursorTheme)>;
+#[cfg(not(feature = "mcp"))]
+pub type CursorOverlay<'a> = Option<()>;
 #[cfg(feature = "wgpu-backend")]
 pub use wgpu_surface::{
     clear_thread_wgpu_renderer, render_scene_3d_wgpu_bgra, render_scene_3d_wgpu_bgra_msaa,
@@ -200,7 +206,7 @@ pub fn render_to_captured_buffer_pure(
     display_list: &strata_render::DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(&McpCursorState, &CursorTheme)>,
+    cursor_overlay: CursorOverlay<'_>,
 ) -> Result<CapturedSurfaceBuffer, String> {
     if width <= 0 || height <= 0 {
         return Err("Dimensions must be positive to render to PNG".to_string());
@@ -209,6 +215,7 @@ pub fn render_to_captured_buffer_pure(
     let mut fb = strata_render::FrameBuffer::new(width as usize, height as usize);
     fb.execute_display_list(display_list);
 
+    #[cfg(feature = "mcp")]
     if let Some((mcp_cursor, theme)) = cursor_overlay {
         if mcp_cursor.fade_opacity > 0.001 {
             let bitmap = theme.get(mcp_cursor.cursor_icon);
@@ -241,6 +248,8 @@ pub fn render_to_captured_buffer_pure(
             }
         }
     }
+    #[cfg(not(feature = "mcp"))]
+    let _ = cursor_overlay;
 
     Ok(CapturedSurfaceBuffer {
         width: width as u32,
@@ -259,7 +268,7 @@ pub fn render_to_png_bytes_pure(
     display_list: &strata_render::DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(&McpCursorState, &CursorTheme)>,
+    cursor_overlay: CursorOverlay<'_>,
 ) -> Result<Vec<u8>, String> {
     render_to_captured_buffer_pure(display_list, width, height, cursor_overlay)?.encode_png_bytes()
 }
@@ -269,7 +278,7 @@ pub fn render_to_captured_buffer(
     display_list: &strata_render::DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(&McpCursorState, &CursorTheme)>,
+    cursor_overlay: CursorOverlay<'_>,
 ) -> Result<CapturedSurfaceBuffer, String> {
     render_to_captured_buffer_pure(display_list, width, height, cursor_overlay)
 }
@@ -279,7 +288,7 @@ pub fn render_to_png_bytes(
     display_list: &strata_render::DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(&McpCursorState, &CursorTheme)>,
+    cursor_overlay: CursorOverlay<'_>,
 ) -> Result<Vec<u8>, String> {
     render_to_png_bytes_pure(display_list, width, height, cursor_overlay)
 }
@@ -574,7 +583,7 @@ pub fn try_present_display_list_gpu_timed(
     _height: f32,
     _overlay_dirty: bool,
     _transparent_bg: bool,
-    _cursor_overlay: Option<(&McpCursorState, &CursorTheme)>,
+    _cursor_overlay: CursorOverlay<'_>,
 ) -> GpuPresentTimings {
     GpuPresentTimings::default()
 }

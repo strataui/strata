@@ -127,11 +127,14 @@ where
             let anim_changed = runtime.poll_animations();
             let caret_changed = runtime.poll_caret_blink();
             let tooltip_changed = runtime.poll_hover_tooltip();
+            #[cfg(feature = "mcp")]
             let mcp_changed = if let Some(ref mut c) = runtime.mcp_cursor {
                 c.poll_tick()
             } else {
                 false
             };
+            #[cfg(not(feature = "mcp"))]
+            let mcp_changed = false;
             if scroll_changed || anim_changed || caret_changed || tooltip_changed || mcp_changed {
                 needs_redraw = true;
             }

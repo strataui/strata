@@ -71,10 +71,12 @@ pub fn register_universal_io_bridges() {
 }
 
 pub mod low_level;
+#[cfg(feature = "mcp")]
 pub mod mcp_bridge;
 pub mod runtime;
 pub mod view_transition;
 pub use low_level::{LowLevelRenderer, OffscreenBuffer, RawSurfaceHandle};
+#[cfg(feature = "mcp")]
 pub use mcp_bridge::{default_dev_socket_path, start_mcp_dev_listener};
 pub use runtime::{
     active_window_id, begin_window_drag, close_window, focus_window, live_window_count,

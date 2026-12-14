@@ -29,6 +29,7 @@ mod hover;
 mod image;
 mod input_hit_test;
 mod layout_tree;
+#[cfg(feature = "mcp")]
 mod mcp;
 mod profile;
 mod scroll;
@@ -257,6 +258,7 @@ pub struct AppRuntime {
     /// True when the most recent hover transition only needed a paint refresh.
     pub(crate) hover_paint_only: bool,
     /// Active MCP emulated cursor state (smooth interpolation, hotspot, fade timer).
+    #[cfg(feature = "mcp")]
     pub mcp_cursor: Option<strata_platform::McpCursorState>,
     /// System cursor theme loaded dynamically or from embedded fallback assets (Yaru on Linux).
     pub(crate) cursor_theme: std::sync::OnceLock<strata_platform::CursorTheme>,
@@ -564,6 +566,7 @@ impl AppRuntime {
             gpu_path_pipeline: strata_render::GpuPathPipeline::new(viewport_width, viewport_height),
             layout_computations: 1,
             hover_paint_only: false,
+            #[cfg(feature = "mcp")]
             mcp_cursor: None,
             cursor_theme: std::sync::OnceLock::new(),
             a11y_bridge: strata_a11y::A11yBridge::new(),

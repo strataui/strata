@@ -351,13 +351,17 @@ pub(crate) fn compute_next_wakeup(
             consider(std::time::Duration::ZERO);
         }
     }
+    #[cfg(feature = "mcp")]
+    let mcp_cursor_active = rt.mcp_cursor.is_some();
+    #[cfg(not(feature = "mcp"))]
+    let mcp_cursor_active = false;
     if rt.has_active_animations()
         || rt.active_smooth_scroll.is_some()
         || rt.pending_direct_scroll.is_some()
         || rt.scrollbar_drag.is_some()
         || rt.pending_window_drag.is_some()
         || rt.drag_selection_active
-        || rt.mcp_cursor.is_some()
+        || mcp_cursor_active
     {
         let anim_interval = if uncapped {
             std::time::Duration::ZERO
@@ -695,6 +699,7 @@ where
     };
 
     let handlers = build_gtk_window_handlers(root_fn, &config, event_handler, on_frame_opt, true);
+    #[cfg(feature = "mcp")]
     let _ = crate::mcp_bridge::start_mcp_dev_listener(None);
     strata_platform::launch_gtk_window_with_scheduler(
         &config,
@@ -985,27 +990,37 @@ where
         }
         let dl_gen = rt.display_list_generation();
         let dl_changed = dl_recompiled || dl_gen != last_presented_dl_gen_draw.get();
+        #[cfg(feature = "mcp")]
         let mcp_overlay_active = rt
             .mcp_cursor
             .as_ref()
             .is_some_and(|c| c.fade_opacity > 0.001);
+        #[cfg(not(feature = "mcp"))]
+        let mcp_overlay_active = false;
         let overlay_dirty = dl_changed || resize_fired || mcp_overlay_active;
 
-        let cursor_tuple = rt
-            .mcp_cursor
-            .as_ref()
-            .map(|c| c as *const strata_platform::McpCursorState);
-        let theme_ref = if cursor_tuple.is_some() {
-            Some(rt.cursor_theme() as *const strata_platform::CursorTheme)
-        } else {
-            None
+        #[cfg(feature = "mcp")]
+        let (cursor_tuple, theme_ref) = {
+            let cursor_tuple = rt
+                .mcp_cursor
+                .as_ref()
+                .map(|c| c as *const strata_platform::McpCursorState);
+            let theme_ref = if cursor_tuple.is_some() {
+                Some(rt.cursor_theme() as *const strata_platform::CursorTheme)
+            } else {
+                None
+            };
+            (cursor_tuple, theme_ref)
         };
         let gpu_timings = if is_primary {
+            #[cfg(feature = "mcp")]
             let cursor_pair = match (cursor_tuple, theme_ref) {
                 // SAFETY: Both pointers borrow disjoint fields of `rt` for the duration of the call.
                 (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
                 _ => None,
             };
+            #[cfg(not(feature = "mcp"))]
+            let cursor_pair: strata_platform::CursorOverlay<'_> = None;
             strata_platform::try_present_display_list_gpu_timed(
                 &rt.display_list,
                 width,
@@ -1050,6 +1065,7 @@ where
         rt.acknowledge_retained_3d_presented();
 
         // Render MCP emulated cursor overlay if active and visible
+        #[cfg(feature = "mcp")]
         if let Some(ref mcp_cursor) = rt.mcp_cursor {
             if mcp_cursor.fade_opacity > 0.001 {
                 rt.cursor_theme().render_cairo(
@@ -1108,6 +1124,7 @@ where
         // Drain pending MCP requests BEFORE starting `input_dispatch_us` timing so MCP
         // bridge/IPC overhead never pollutes frame input dispatch telemetry, while still
         // routing every synthetic MCP input event through the host application's event hook.
+        #[cfg(feature = "mcp")]
         if is_primary {
             let mut rt = runtime_event.borrow_mut();
             let mcp_outcome = crate::mcp_bridge::drain_and_execute_mcp_requests_with_hook(
@@ -1221,11 +1238,14 @@ where
                 let anim_changed = rt.poll_animations();
                 let caret_changed = rt.poll_caret_blink();
                 let tooltip_changed = rt.poll_hover_tooltip();
+                #[cfg(feature = "mcp")]
                 let mcp_changed = if let Some(ref mut c) = rt.mcp_cursor {
                     c.poll_tick()
                 } else {
                     false
                 };
+                #[cfg(not(feature = "mcp"))]
+                let mcp_changed = false;
                 if anim_changed || caret_changed || tooltip_changed {
                     rt.clear_pending_scroll_blit();
                     rt.mark_paint_dirty();
@@ -1844,10 +1864,13 @@ where
                 }
                 let dl_gen = rt.display_list_generation();
                 let dl_changed = dl_recompiled || dl_gen != last_presented_dl_gen_ev.get();
+                #[cfg(feature = "mcp")]
                 let mcp_active = rt
                     .mcp_cursor
                     .as_ref()
                     .is_some_and(|c| c.fade_opacity > 0.001);
+                #[cfg(not(feature = "mcp"))]
+                let mcp_active = false;
                 let overlay_dirty = dl_changed || rebuild_done || mcp_active;
                 let overlay_damage = if overlay_dirty {
                     rt.take_pending_overlay_damage_rects()
@@ -1859,16 +1882,21 @@ where
                     && rt.last_repaint_was_portal_only()
                     && !mcp_active;
                 let (w, h) = (rt.viewport_width, rt.viewport_height);
-                let cursor_tuple = rt
-                    .mcp_cursor
-                    .as_ref()
-                    .map(|c| c as *const strata_platform::McpCursorState);
-                let theme_ref =
-                    cursor_tuple.map(|_| rt.cursor_theme() as *const strata_platform::CursorTheme);
-                let cursor_pair = match (cursor_tuple, theme_ref) {
-                    (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
-                    _ => None,
+                #[cfg(feature = "mcp")]
+                let cursor_pair = {
+                    let cursor_tuple = rt
+                        .mcp_cursor
+                        .as_ref()
+                        .map(|c| c as *const strata_platform::McpCursorState);
+                    let theme_ref = cursor_tuple
+                        .map(|_| rt.cursor_theme() as *const strata_platform::CursorTheme);
+                    match (cursor_tuple, theme_ref) {
+                        (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
+                        _ => None,
+                    }
                 };
+                #[cfg(not(feature = "mcp"))]
+                let cursor_pair: strata_platform::CursorOverlay<'_> = None;
                 strata_platform::gtk_set_pending_scroll_blit(if overlay_dirty {
                     rt.take_pending_scroll_blit()
                 } else {

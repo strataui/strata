@@ -3555,10 +3555,7 @@ pub fn render_to_captured_buffer(
     display_list: &DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(
-        &crate::mcp_cursor::McpCursorState,
-        &crate::cursor_theme::CursorTheme,
-    )>,
+    cursor_overlay: crate::CursorOverlay<'_>,
 ) -> Result<crate::CapturedSurfaceBuffer, String> {
     if width <= 0 || height <= 0 {
         return Err("Dimensions must be positive to capture screenshot".to_string());
@@ -3582,6 +3579,7 @@ pub fn render_to_captured_buffer(
 
         render_display_list_to_cairo(&cr, display_list);
 
+        #[cfg(feature = "mcp")]
         if let Some((cursor_state, theme)) = cursor_overlay {
             if cursor_state.fade_opacity > 0.001 {
                 theme.render_cairo(
@@ -3594,6 +3592,8 @@ pub fn render_to_captured_buffer(
                 );
             }
         }
+        #[cfg(not(feature = "mcp"))]
+        let _ = cursor_overlay;
     }
     surface.flush();
     let stride = surface.stride();
@@ -3616,10 +3616,7 @@ pub fn render_to_png_bytes(
     display_list: &DisplayList,
     width: i32,
     height: i32,
-    cursor_overlay: Option<(
-        &crate::mcp_cursor::McpCursorState,
-        &crate::cursor_theme::CursorTheme,
-    )>,
+    cursor_overlay: crate::CursorOverlay<'_>,
 ) -> Result<Vec<u8>, String> {
     render_to_captured_buffer(display_list, width, height, cursor_overlay)?.encode_png_bytes()
 }
@@ -4716,13 +4713,15 @@ mod gtk_gpu_x11 {
         w: u32,
         h: u32,
         transparent_bg: bool,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
     ) -> u64 {
+        #[cfg(feature = "mcp")]
         use std::fmt::Write as _;
         let mut h_acc = FnvFmtHasher(0xcbf2_9ce4_8422_2325);
         h_acc.push_u64(w as u64);
         h_acc.push_u64(h as u64);
         h_acc.push_u64(transparent_bg as u64);
+        #[cfg(feature = "mcp")]
         if let Some((mc, _)) = cursor_overlay {
             if mc.fade_opacity > 0.001 {
                 h_acc.push_u64(1);
@@ -4733,6 +4732,8 @@ mod gtk_gpu_x11 {
                 let _ = write!(h_acc, "{:?}", mc.cursor_icon);
             }
         }
+        #[cfg(not(feature = "mcp"))]
+        let _ = cursor_overlay;
         h_acc.push_u64(list.commands().len() as u64);
         let mut acc = h_acc.0;
         for cmd in list.commands() {
@@ -4747,11 +4748,12 @@ mod gtk_gpu_x11 {
         w: u32,
         h: u32,
         transparent_bg: bool,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
         cols: usize,
         rows: usize,
         out_hashes: &mut Vec<u64>,
     ) {
+        #[cfg(feature = "mcp")]
         use std::fmt::Write as _;
         out_hashes.clear();
         out_hashes.resize(
@@ -4949,6 +4951,7 @@ mod gtk_gpu_x11 {
             }
         }
 
+        #[cfg(feature = "mcp")]
         if let Some((mc, _)) = cursor_overlay {
             if mc.fade_opacity > 0.001 {
                 let mut ch = FnvFmtHasher(0x517c_c1b7_2722_0a95);
@@ -4968,6 +4971,8 @@ mod gtk_gpu_x11 {
                 );
             }
         }
+        #[cfg(not(feature = "mcp"))]
+        let _ = cursor_overlay;
     }
 
     thread_local! {
@@ -5146,7 +5151,7 @@ mod gtk_gpu_x11 {
         hint: &strata_render::compositor::ScrollBlitHint,
         w: u32,
         h: u32,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
     ) -> bool {
         if hint.dx_px != 0 || hint.dy_px == 0 {
             return false;
@@ -5162,6 +5167,7 @@ mod gtk_gpu_x11 {
         if cx2 <= cx1 + 4.0 || cy2 <= cy1 + 4.0 {
             return false;
         }
+        #[cfg(feature = "mcp")]
         if let Some((mc, _)) = cursor_overlay {
             if mc.fade_opacity > 0.001
                 && rect_overlaps_f64(
@@ -5178,6 +5184,8 @@ mod gtk_gpu_x11 {
                 return false;
             }
         }
+        #[cfg(not(feature = "mcp"))]
+        let _ = cursor_overlay;
 
         let mut clip_stack: Vec<bool> = Vec::new();
         let mut transform_depth = 0usize;
@@ -5348,7 +5356,7 @@ mod gtk_gpu_x11 {
         list: &DisplayList,
         hint: &strata_render::compositor::ScrollBlitHint,
         extra_dirty_rects: &[(u32, u32, u32, u32)],
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
     ) -> Option<Vec<(u32, u32, u32, u32)>> {
         if hint.dx_px != 0 || hint.dy_px == 0 {
             return None;
@@ -5493,6 +5501,7 @@ mod gtk_gpu_x11 {
                 }
                 cr.set_operator(cairo::Operator::Over);
                 super::render_display_list_to_cairo_with_dirty_tiles(&cr, list, true, None);
+                #[cfg(feature = "mcp")]
                 if let Some((mcp_cursor, theme)) = cursor_overlay {
                     if mcp_cursor.fade_opacity > 0.001 {
                         theme.render_cairo(
@@ -5505,6 +5514,8 @@ mod gtk_gpu_x11 {
                         );
                     }
                 }
+                #[cfg(not(feature = "mcp"))]
+                let _ = cursor_overlay;
                 let _ = cr.restore();
             }
         }
@@ -5604,7 +5615,7 @@ mod gtk_gpu_x11 {
         w: u32,
         h: u32,
         transparent_bg: bool,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
         punch_viewport_hole: bool,
         damage_rects: Option<&[strata_layout::Rect]>,
     ) -> bool {
@@ -5653,8 +5664,11 @@ mod gtk_gpu_x11 {
         // Ultra-fast localized damage path (e.g., hover/transition or top-layer `<Portal>` updates):
         // rasterize and upload ONLY the 64x64 tiles overlapping the mutated elements without
         // scanning the entire display list or touching clean background/3D tiles.
+        #[cfg(feature = "mcp")]
         let mcp_cursor_visible =
             cursor_overlay.is_some_and(|(mc, _)| mc.fade_opacity > 0.001);
+        #[cfg(not(feature = "mcp"))]
+        let mcp_cursor_visible = false;
         if can_incremental && scroll_blit_hint.is_none() && !mcp_cursor_visible {
             if let Some(rects) = damage_rects {
                 if !rects.is_empty() {
@@ -5881,6 +5895,7 @@ mod gtk_gpu_x11 {
                         punch_viewport_hole,
                         Some((&state.dirty_tile_bits, cols, rows)),
                     );
+                    #[cfg(feature = "mcp")]
                     if let Some((mcp_cursor, theme)) = cursor_overlay {
                         if mcp_cursor.fade_opacity > 0.001 {
                             theme.render_cairo(
@@ -5893,6 +5908,8 @@ mod gtk_gpu_x11 {
                             );
                         }
                     }
+                    #[cfg(not(feature = "mcp"))]
+                    let _ = cursor_overlay;
                 }
                 surf.flush();
                 let stride = surf.stride() as usize;
@@ -5943,6 +5960,7 @@ mod gtk_gpu_x11 {
             }
             cr.set_operator(cairo::Operator::Over);
             super::render_display_list_to_cairo_impl(&cr, list, punch_viewport_hole);
+            #[cfg(feature = "mcp")]
             if let Some((mcp_cursor, theme)) = cursor_overlay {
                 if mcp_cursor.fade_opacity > 0.001 {
                     theme.render_cairo(
@@ -5955,6 +5973,8 @@ mod gtk_gpu_x11 {
                     );
                 }
             }
+            #[cfg(not(feature = "mcp"))]
+            let _ = cursor_overlay;
         }
         surf.flush();
         let stride = surf.stride() as usize;
@@ -5998,7 +6018,7 @@ mod gtk_gpu_x11 {
         height: f32,
         overlay_dirty: bool,
         transparent_bg: bool,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
     ) -> crate::GpuPresentTimings {
         let overlay_damage_hint = super::PENDING_OVERLAY_DAMAGE.with(|d| d.borrow_mut().take());
         if super::IS_CLOSING.with(|c| c.get()) {
@@ -6432,7 +6452,7 @@ mod gtk_gpu_x11 {
         list: &DisplayList,
         width: i32,
         height: i32,
-        cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+        cursor_overlay: crate::CursorOverlay<'_>,
     ) -> Option<Result<crate::CapturedSurfaceBuffer, String>> {
         if super::gtk_gpu_2d_enabled() {
             return None;
@@ -6856,7 +6876,7 @@ pub fn try_present_display_list_gpu_timed(
     height: f32,
     overlay_dirty: bool,
     transparent_bg: bool,
-    cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+    cursor_overlay: crate::CursorOverlay<'_>,
 ) -> crate::GpuPresentTimings {
     #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
     {
@@ -6893,7 +6913,7 @@ pub fn try_present_display_list_gpu(
     height: f32,
     overlay_dirty: bool,
     transparent_bg: bool,
-    cursor_overlay: Option<(&crate::McpCursorState, &crate::CursorTheme)>,
+    cursor_overlay: crate::CursorOverlay<'_>,
 ) -> bool {
     try_present_display_list_gpu_timed(
         list,

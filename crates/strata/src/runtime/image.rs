@@ -289,6 +289,7 @@ pub(crate) fn load_img_resource(src: &str) -> Option<strata_layout::ImageResourc
 impl AppRuntime {
     /// Captures the current surface pixels on the UI thread into an owned buffer so PNG encoding
     /// and base64 serialization can run on a background worker thread without stalling frame presentation.
+    #[cfg(feature = "mcp")]
     pub fn mcp_capture_screenshot_buffer(
         &mut self,
     ) -> Result<strata_platform::CapturedSurfaceBuffer, String> {
@@ -303,6 +304,7 @@ impl AppRuntime {
     }
 
     /// Captures a high-resolution PNG screenshot with the active MCP cursor composited.
+    #[cfg(feature = "mcp")]
     pub fn mcp_capture_screenshot_png(&mut self) -> Result<Vec<u8>, String> {
         self.mcp_capture_screenshot_buffer()?.encode_png_bytes()
     }

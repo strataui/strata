@@ -3693,6 +3693,8 @@ dependencies = [
 [[package]]
 name = "strata-js"
 version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66f60ee3a34769ef5ffb8abc0873a6f5cbcd43312b5b8da28f59acb8adb87161"
 dependencies = [
  "regex",
 ]

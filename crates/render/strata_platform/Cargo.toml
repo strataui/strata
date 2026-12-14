@@ -28,6 +28,7 @@ gtk-compat = ["dep:gtk", "dep:cairo-rs", "dep:pangocairo", "dep:pango"]
 xlib = ["dep:x11"]
 wgpu-backend = ["dep:wgpu", "dep:pollster", "dep:raw-window-handle", "strata-render/wgpu-backend"]
 test-internals = []
+mcp = []
 
 [dev-dependencies]
 strata-ui-platform = { path = ".", features = ["test-internals"] }
