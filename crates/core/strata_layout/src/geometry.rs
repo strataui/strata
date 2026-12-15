@@ -248,6 +248,10 @@ pub struct LayoutGeometry {
     pub scroll_bounds: Size,
     /// Current scroll offset (scroll_x, scroll_y).
     pub scroll_offset: Point,
+    /// True when children's `geometry.border_box` have already been translated in-place by
+    /// `-scroll_offset` (e.g. by `AppRuntime::apply_scroll_offsets`), so the compositor must not
+    /// push a duplicate `PushTransform(-scroll_offset)`.
+    pub scroll_offset_applied_to_children: bool,
     /// Whether element has scrollable overflow along (horizontal, vertical) axes.
     pub has_scroll: (bool, bool),
 }
@@ -384,6 +388,7 @@ impl LayoutGeometry {
             margin_box,
             scroll_bounds,
             scroll_offset,
+            scroll_offset_applied_to_children: false,
             has_scroll,
         }
     }

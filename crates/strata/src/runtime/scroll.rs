@@ -134,6 +134,7 @@ impl AppRuntime {
                             }
                         }
                         target.geometry.scroll_offset = strata_layout::Point::ZERO;
+                        target.geometry.scroll_offset_applied_to_children = false;
                     }
                 }
             }
@@ -912,6 +913,7 @@ impl AppRuntime {
                     }
                 }
                 layout.geometry.scroll_offset = strata_layout::Point::new(clamped_x, clamped_y);
+                layout.geometry.scroll_offset_applied_to_children = true;
                 applied_scroll_offsets.insert(current_path.clone(), (clamped_x, clamped_y));
             }
         }
@@ -1020,6 +1022,8 @@ impl AppRuntime {
                     }
                 }
                 target.geometry.scroll_offset = strata_layout::Point::new(new_scroll_x, new_scroll_y);
+                target.geometry.scroll_offset_applied_to_children =
+                    new_scroll_x != 0.0 || new_scroll_y != 0.0;
             }
             let (_, ch, _, _) =
                 Self::compute_container_scroll_extents(target, new_scroll_x, new_scroll_y);

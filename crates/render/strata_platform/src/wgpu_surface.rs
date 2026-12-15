@@ -150,6 +150,14 @@ struct DisplayOffscreenTarget {
     padded_bytes_per_row: u32,
 }
 
+struct CachedHybridFrame {
+    frame: Hardware2DFrame,
+    logical_w: f32,
+    logical_h: f32,
+    dpr: f32,
+    clear_color: [f32; 4],
+}
+
 /// Hardware `wgpu` window surface presenter managing 3D rendering, hardware 2D/stencil-clip
 /// [`Wgpu2DRenderer`] batches, offscreen 3D scene caching, and cached 2D HUD compositing.
 pub struct WgpuWindowPresenter {
@@ -158,6 +166,7 @@ pub struct WgpuWindowPresenter {
     ui_overlay: Option<CachedOverlayTexture>,
     scene3d_cache: Option<CachedScene3DTarget>,
     display_offscreen: Option<DisplayOffscreenTarget>,
+    cached_hybrid_frame: Option<CachedHybridFrame>,
     renderer_2d: Wgpu2DRenderer,
     renderer: Wgpu3DRenderer,
     collector: UnifiedGpuCollector,
@@ -202,6 +211,7 @@ impl WgpuWindowPresenter {
             scene3d_cache_hits: 0,
             scene3d_cache_misses: 0,
             display_offscreen: None,
+            cached_hybrid_frame: None,
         })
     }
 
@@ -321,6 +331,7 @@ impl WgpuWindowPresenter {
             scene3d_cache_hits: 0,
             scene3d_cache_misses: 0,
             display_offscreen: None,
+            cached_hybrid_frame: None,
         })
     }
 
@@ -646,6 +657,7 @@ impl WgpuWindowPresenter {
             cfg.width = w;
             cfg.height = h;
             surface.configure(self.renderer.device(), cfg);
+            self.cached_hybrid_frame = None;
         }
     }
 
@@ -1214,6 +1226,25 @@ impl WgpuWindowPresenter {
                         bounds.width * sx,
                         bounds.height * sy,
                     ];
+                    let covers_full_surface = bounds.x <= 0.5
+                        && bounds.y <= 0.5
+                        && (bounds.x + bounds.width) >= logical_w - 0.5
+                        && (bounds.y + bounds.height) >= logical_h - 0.5;
+                    if !has_drawn && !covers_full_surface {
+                        self.renderer_2d.record_batch_slice_to_view(
+                            &mut encoder,
+                            frame,
+                            0..0,
+                            active_view,
+                            w,
+                            h,
+                            logical_w,
+                            logical_h,
+                            Some(clear_color),
+                            damage,
+                        );
+                        has_drawn = true;
+                    }
                     let ts = if !has_drawn {
                         self.renderer.record_scene_and_overlay_to_view(
                             &mut encoder,
@@ -1495,7 +1526,94 @@ impl WgpuWindowPresenter {
         let t_pres0 = std::time::Instant::now();
         output.present();
         let present_dur = t_pres0.elapsed();
-        Ok((frame.summary, raster_2d_dur, wgpu_submit_dur, present_dur))
+        let summary = frame.summary;
+        if damage.is_none() {
+            self.cached_hybrid_frame = Some(CachedHybridFrame {
+                frame,
+                logical_w: lw,
+                logical_h: lh,
+                dpr,
+                clear_color,
+            });
+        }
+        Ok((summary, raster_2d_dur, wgpu_submit_dur, present_dur))
+    }
+
+    /// Returns `true` if a compiled hybrid 2D+3D [`Hardware2DFrame`] is cached and ready for
+    /// zero-CPU-2D replay via [`Self::present_cached_hybrid_frame_timed`].
+    #[inline]
+    pub fn has_cached_hybrid_frame(&self) -> bool {
+        self.cached_hybrid_frame.is_some()
+    }
+
+    /// Re-presents the last cached hybrid 2D+3D [`Hardware2DFrame`] onto the active swapchain
+    /// surface on 3D-only ticks (`RepaintCanvas3D`) when GPU 2D is enabled.
+    ///
+    /// Replays all 2D UI batches directly from resident VRAM (`Wgpu2DRenderer::prepare_frame`
+    /// hits its `frame_id` cache with zero buffer re-uploads) while rendering live updated
+    /// `RetainedScene3D` viewports and refreshing backdrop blur in a single `CommandEncoder`
+    /// and single `queue.submit()`.
+    pub fn present_cached_hybrid_frame_timed(
+        &mut self,
+    ) -> Result<(std::time::Duration, std::time::Duration), String> {
+        let cached = self
+            .cached_hybrid_frame
+            .take()
+            .ok_or_else(|| "no cached hybrid frame available".to_string())?;
+        let Some(ref surface) = self.surface else {
+            self.cached_hybrid_frame = Some(cached);
+            return Err("no active wgpu swapchain surface".to_string());
+        };
+        let Some(ref cfg) = self.surface_config else {
+            self.cached_hybrid_frame = Some(cached);
+            return Err("surface not configured".to_string());
+        };
+        let target_w = cfg.width;
+        let target_h = cfg.height;
+        let surface_supports_copy_src = cfg.usage.contains(wgpu::TextureUsages::COPY_SRC);
+
+        let t_sub0 = std::time::Instant::now();
+        let output = match surface.get_current_texture() {
+            Ok(frame_tex) => frame_tex,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                surface.configure(self.renderer.device(), cfg);
+                match surface.get_current_texture() {
+                    Ok(tex) => tex,
+                    Err(e) => {
+                        self.cached_hybrid_frame = Some(cached);
+                        return Err(format!("acquire surface texture failed: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                self.cached_hybrid_frame = Some(cached);
+                return Err(format!("acquire surface texture failed: {e}"));
+            }
+        };
+        let view = output.texture.create_view(&Default::default());
+        let src_tex = if surface_supports_copy_src {
+            Some(&output.texture)
+        } else {
+            None
+        };
+        self.render_hybrid_frame_to_view(
+            &cached.frame,
+            src_tex,
+            &view,
+            target_w,
+            target_h,
+            cached.logical_w,
+            cached.logical_h,
+            cached.dpr,
+            cached.clear_color,
+            None,
+        );
+        let wgpu_submit_dur = t_sub0.elapsed();
+        let t_pres0 = std::time::Instant::now();
+        output.present();
+        let present_dur = t_pres0.elapsed();
+        self.cached_hybrid_frame = Some(cached);
+        Ok((wgpu_submit_dur, present_dur))
     }
 
     /// Presents the cached `ui_overlay` texture directly onto the swapchain surface, returning

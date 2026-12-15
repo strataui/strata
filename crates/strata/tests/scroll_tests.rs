@@ -1560,3 +1560,73 @@ fn test_scroll_tick_patches_display_list_in_place_and_emits_scroll_blit_hint() {
         "Scroll-patched display list must match a fresh full compile_display_list() exactly"
     );
 }
+
+#[test]
+fn test_scrolled_container_does_not_double_translate_or_leave_blank_overscroll_space() {
+    use strata_render::DrawCommand;
+    // Container is 200px tall with 10 rows x 40px = 400px content -> max_scroll_y = 200px.
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div id="scroller" class="flex flex-col w-[300px] h-[200px] overflow-y-auto">
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div class="h-[40px] w-full shrink-0 bg-[#112233]" />
+                <div id="last-row" class="h-[40px] w-full shrink-0 bg-[#ff00ff]" />
+            </div>
+        },
+        300.0,
+        200.0,
+        1.0,
+    );
+
+    // Scroll far past the end — must clamp cleanly to max_scroll_y = 200.0
+    assert!(rt.dispatch_scroll(100.0, 100.0, 0.0, 9999.0));
+    assert_eq!(rt.active_scrollbars.len(), 1);
+    assert!(
+        (rt.active_scrollbars[0].scroll_y - 200.0).abs() < 1.0,
+        "scroll_y must clamp to 200.0, got {}",
+        rt.active_scrollbars[0].scroll_y
+    );
+
+    rt.compile_display_list();
+
+    // Must NOT emit a duplicate PushTransform(-200) on top of already-translated children!
+    let has_scroll_push_transform = rt.display_list.commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            DrawCommand::PushTransform { matrix } if matrix.m[13].abs() > 0.5
+        )
+    });
+    assert!(
+        !has_scroll_push_transform,
+        "Compositor must not emit PushTransform(-scroll_y) when scroll.rs already translated children in-place"
+    );
+
+    // The last row (#ff00ff) must be painted flush with the container bottom [160..200] (no blank space below!).
+    let last_row_rect = rt.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCommand::DrawRect { bounds, color }
+            if color.r == 255 && color.g == 0 && color.b == 255 =>
+        {
+            Some(*bounds)
+        }
+        DrawCommand::DrawRoundedRect { bounds, color, .. }
+            if color.r == 255 && color.g == 0 && color.b == 255 =>
+        {
+            Some(*bounds)
+        }
+        _ => None,
+    });
+    let bounds = last_row_rect.expect("Last row (#ff00ff) must be painted when scrolled to bottom");
+    assert!(
+        (bounds.y - 160.0).abs() < 1.0 && ((bounds.y + bounds.height) - 200.0).abs() < 1.0,
+        "Last row must sit flush at y=[160..200] with zero blank space below, got {:?}",
+        bounds
+    );
+}
+

@@ -193,22 +193,28 @@ impl CubicBezier {
     /// Approximates a cubic Bézier curve with an adaptive sequence of quadratic Béziers for direct GPU evaluation.
     pub fn to_quadratics(&self, tolerance: f32) -> Vec<QuadraticBezier> {
         let mut result = Vec::new();
-        self.subdivide_to_quadratics(tolerance, &mut result);
+        self.subdivide_to_quadratics(tolerance.max(1e-4), 0, &mut result);
         result
     }
 
-    fn subdivide_to_quadratics(&self, tolerance: f32, output: &mut Vec<QuadraticBezier>) {
+    fn subdivide_to_quadratics(
+        &self,
+        tolerance: f32,
+        depth: u8,
+        output: &mut Vec<QuadraticBezier>,
+    ) {
         // Compute midpoint quadratic control point approximation: C = (3 P1 - P0 + 3 P2 - P3) / 4
         let cx = (3.0 * self.p1.x - self.p0.x + 3.0 * self.p2.x - self.p3.x) / 4.0;
         let cy = (3.0 * self.p1.y - self.p0.y + 3.0 * self.p2.y - self.p3.y) / 4.0;
         let quad = QuadraticBezier::new(self.p0, Point2D::new(cx, cy), self.p3);
 
-        // Test error at t = 0.5
-        let cubic_mid = self.evaluate(0.5);
-        let quad_mid = quad.evaluate(0.5);
-        let err = cubic_mid.distance(quad_mid);
+        // Exact analytical maximum error of the midpoint quadratic approximation occurs at
+        // t = 1/2 ± 1/(2*sqrt(3)), where ||C(t) - Q(t)|| = ||P3 - 3*P2 + 3*P1 - P0|| / (12 * sqrt(3)).
+        let dx = self.p3.x - 3.0 * self.p2.x + 3.0 * self.p1.x - self.p0.x;
+        let dy = self.p3.y - 3.0 * self.p2.y + 3.0 * self.p1.y - self.p0.y;
+        let err = (dx * dx + dy * dy).sqrt() / 20.784_61; // 12 * sqrt(3)
 
-        if err <= tolerance {
+        if err <= tolerance || depth >= 6 {
             output.push(quad);
         } else {
             // Split cubic in half using De Casteljau
@@ -222,8 +228,8 @@ impl CubicBezier {
             let left = CubicBezier::new(self.p0, p01, p012, p0123);
             let right = CubicBezier::new(p0123, p123, p23, self.p3);
 
-            left.subdivide_to_quadratics(tolerance, output);
-            right.subdivide_to_quadratics(tolerance, output);
+            left.subdivide_to_quadratics(tolerance, depth + 1, output);
+            right.subdivide_to_quadratics(tolerance, depth + 1, output);
         }
     }
 }

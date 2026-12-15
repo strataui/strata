@@ -4985,6 +4985,7 @@ pub struct Wgpu3DRenderer {
     supersample_resolve_pipeline: wgpu::RenderPipeline,
     supersample_params_buffer: wgpu::Buffer,
     msaa_color_target: Option<(u32, u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    msaa_resolve_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
     depth_target: Option<(u32, u32, u32, wgpu::TextureView)>,
     /// Backing texture of `depth_target` (copy/resolve source for the readable opaque-depth snapshot).
     depth_texture: Option<wgpu::Texture>,
@@ -7146,6 +7147,7 @@ impl Wgpu3DRenderer {
             supersample_resolve_pipeline,
             supersample_params_buffer,
             msaa_color_target: None,
+            msaa_resolve_target: None,
             depth_target: None,
             depth_texture: None,
             scene_depth_copy: None,
@@ -7279,6 +7281,7 @@ impl Wgpu3DRenderer {
         self.depth_texture = None;
         self.depth_resolve_bg = None;
         self.msaa_color_target = None;
+        self.msaa_resolve_target = None;
         self.rebuild_main_pass_pipelines();
         self.sample_count
     }
@@ -8755,6 +8758,40 @@ impl Wgpu3DRenderer {
         let view = tex.create_view(&Default::default());
         self.msaa_color_target = Some((w, h, sc, tex, view.clone()));
         view
+    }
+
+    /// (Re)allocates the 1x intermediate MSAA resolve target + blit bind group used when
+    /// `sample_count > 1` and preserving prior 2D UI pixels outside the 3D viewport rect.
+    fn ensure_msaa_resolve_target(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::TextureView, wgpu::BindGroup) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if let Some((cw, ch, _, view, bg)) = &self.msaa_resolve_target {
+            if *cw == w && *ch == h {
+                return (view.clone(), bg.clone());
+            }
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("strata_3d_msaa_resolve_1x"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let bg = self.create_overlay_bind_group(&view);
+        self.msaa_resolve_target = Some((w, h, tex, view.clone(), bg.clone()));
+        (view, bg)
     }
 
     /// (Re)allocates the readable single-sample `Depth32Float` snapshot target used by GPU extensions.
@@ -10521,6 +10558,15 @@ impl Wgpu3DRenderer {
         } else {
             None
         };
+        // Never resolve a fullscreen MSAA attachment directly over a 1x `target_view` that
+        // already contains 2D UI pixels: resolve into a 1x intermediate texture and blit
+        // scissored strictly to `viewport` onto `target_view` with `LoadOp::Load`.
+        let preserve_via_msaa_blit = self.sample_count > 1 && !clear_color_target;
+        let msaa_resolve_pair = if preserve_via_msaa_blit {
+            Some(self.ensure_msaa_resolve_target(tw_safe, th_safe))
+        } else {
+            None
+        };
 
         // Low-level GPU extensions (compute + shadow/opaque/water/transparent draws) attached to the scene.
         let gpu_extensions: Vec<crate::gpu_ext::SharedGpuExtension> = scene
@@ -10547,9 +10593,9 @@ impl Wgpu3DRenderer {
             self.ext_last_instant = Some(now);
         }
 
-        let clear_op = if !clear_color_target {
+        let clear_op = if !clear_color_target && !preserve_via_msaa_blit {
             wgpu::LoadOp::Load
-        } else if multi_viewport_mode {
+        } else if multi_viewport_mode && !preserve_via_msaa_blit {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
             match cam.background {
@@ -10839,8 +10885,12 @@ impl Wgpu3DRenderer {
                     })
             });
             let active_color_view = msaa_color_view.as_ref().unwrap_or(target_view);
+            let resolve_dest_view = msaa_resolve_pair
+                .as_ref()
+                .map(|(v, _)| v)
+                .unwrap_or(target_view);
             let main_resolve_target = if self.sample_count > 1 && !ext_active {
-                Some(target_view)
+                Some(resolve_dest_view)
             } else {
                 None
             };
@@ -11082,7 +11132,7 @@ impl Wgpu3DRenderer {
                         })
                 });
                 let water_resolve_target = if self.sample_count > 1 {
-                    Some(target_view)
+                    Some(resolve_dest_view)
                 } else {
                     None
                 };
@@ -11235,6 +11285,47 @@ impl Wgpu3DRenderer {
                 pass.set_bind_group(0, ov_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
+        }
+        if let Some((_, ref resolve_bg)) = msaa_resolve_pair {
+            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_3d_msaa_hybrid_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some([vx, vy, vw, vh]) = viewport {
+                let x = vx.max(0.0).min((tw_safe.saturating_sub(1)) as f32);
+                let y = vy.max(0.0).min((th_safe.saturating_sub(1)) as f32);
+                let max_w = (tw_safe as f32 - x).max(1.0);
+                let max_h = (th_safe as f32 - y).max(1.0);
+                let w = vw.max(1.0).min(max_w);
+                let h = vh.max(1.0).min(max_h);
+                let xi = (x.floor() as u32).min(tw_safe.saturating_sub(1));
+                let yi = (y.floor() as u32).min(th_safe.saturating_sub(1));
+                let wi = (w.round() as u32)
+                    .max(1)
+                    .min(tw_safe.saturating_sub(xi).max(1));
+                let hi = (h.round() as u32)
+                    .max(1)
+                    .min(th_safe.saturating_sub(yi).max(1));
+                bpass.set_scissor_rect(xi, yi, wi, hi);
+            }
+            let blit_pipeline = if matches!(cam.background, Background3D::Transparent) {
+                &self.overlay_pipeline
+            } else {
+                &self.scene_blit_pipeline
+            };
+            bpass.set_pipeline(blit_pipeline);
+            bpass.set_bind_group(0, resolve_bg, &[]);
+            bpass.draw(0..3, 0..1);
         }
         let tp_sub = std::time::Instant::now();
         if let (Some(slot_idx), Some(ref mut profiler)) =

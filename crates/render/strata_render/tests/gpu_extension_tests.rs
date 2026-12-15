@@ -803,3 +803,197 @@ fn multi_device_extension_receives_distinct_keys_and_prunes_dropped_renderers() 
         "primary device cache must survive untouched without thrashing"
     );
 }
+
+#[test]
+fn msaa4_hybrid_preserving_color_never_clobbers_2d_outside_viewport_single_and_ext_pass() {
+    use strata_layout::Rect;
+    use strata_render::scene3d::Background3D;
+    use strata_render::{DisplayList, DrawCommand, UnifiedGpuCollector, Wgpu2DRenderer};
+    use strata_style::Color;
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let Some(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+    else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    if !Wgpu3DRenderer::adapter_supports_msaa_4x(&adapter, format) {
+        return;
+    }
+    let Ok((device_raw, queue_raw)) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+    else {
+        return;
+    };
+    let device = Arc::new(device_raw);
+    let queue = Arc::new(queue_raw);
+    let mut renderer_3d = Wgpu3DRenderer::from_device(Arc::clone(&device), Arc::clone(&queue), format);
+    renderer_3d.set_supports_msaa_4x(true);
+    assert_eq!(renderer_3d.set_sample_count(4), 4);
+    let mut renderer_2d = Wgpu2DRenderer::from_device(Arc::clone(&device), Arc::clone(&queue), format);
+
+    let (w, h) = (200u32, 120u32);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hybrid_msaa4_test_target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+
+    let padded_bpr = (w * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hybrid_msaa4_test_readback"),
+        size: (padded_bpr * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // Build a 2D DisplayList painting a bright magenta UI frame across the full 200x120 target.
+    let mut dl = DisplayList::new();
+    dl.push(DrawCommand::DrawRect {
+        bounds: Rect::new(0.0, 0.0, w as f32, h as f32),
+        color: Color::rgb(220, 40, 180),
+    });
+    let mut collector = UnifiedGpuCollector::new(w as f32, h as f32);
+    let hw_frame = collector.collect_hardware_frame(&dl, None);
+    assert_ne!(hw_frame.frame_id, 0);
+
+    // Helper: run hybrid 2D + 4x MSAA 3D sub-viewport [50, 20, 100, 80] and read back RGBA.
+    let mut run_hybrid = |scene: &Scene3D| -> (Vec<u8>, u64) {
+        renderer_2d.prepare_frame(&hw_frame, w as f32, h as f32, 1.0);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hybrid_msaa4_test_enc"),
+        });
+        renderer_2d.record_batch_slice_to_view(
+            &mut encoder,
+            &hw_frame,
+            0..hw_frame.items.len(),
+            &target_view,
+            w,
+            h,
+            w as f32,
+            h as f32,
+            Some([0.0, 0.0, 0.0, 1.0]),
+            None,
+        );
+        let ts = renderer_3d.record_scene_preserving_color_to_view(
+            &mut encoder,
+            scene,
+            &target_view,
+            w,
+            h,
+            Some([50.0, 20.0, 100.0, 80.0]),
+            false,
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        renderer_3d.finish_timestamp_slot(ts);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_row = &mapped[y * padded_bpr as usize..y * padded_bpr as usize + (w * 4) as usize];
+            out[y * (w * 4) as usize..(y + 1) * (w * 4) as usize].copy_from_slice(src_row);
+        }
+        drop(mapped);
+        readback.unmap();
+        (out, renderer_2d.vram_reuse_hits())
+    };
+
+    let check_pixels = |rgba: &[u8], label: &str| {
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w as usize + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // Inside 3D viewport [50..150, 20..100]: must show teal 3D background (~20, 180, 170)
+        let inside = px(100, 60);
+        assert!(
+            inside[0] < 40 && inside[1] > 150 && inside[2] > 140,
+            "{label}: center of 3D viewport must show teal 3D scene, got {inside:?}"
+        );
+        // Outside 3D viewport on all 4 sides: must preserve 2D magenta (220, 40, 180)!
+        for &(x, y, side) in &[
+            (10, 60, "left"),
+            (190, 60, "right"),
+            (100, 5, "top"),
+            (100, 115, "bottom"),
+        ] {
+            let p = px(x, y);
+            assert!(
+                p[0] > 200 && p[1] < 60 && p[2] > 160,
+                "{label}: 2D UI pixel on {side} border ({x},{y}) was clobbered by 4x MSAA resolve, got {p:?}"
+            );
+        }
+    };
+
+    // Case A: Standard single-pass 4x MSAA scene (no extensions)
+    let scene_single = Scene3D::new()
+        .with_background(Background3D::Solid(Color::rgba(20, 180, 170, 255)))
+        .with_msaa_samples(4);
+    let (rgba_single, hits_a) = run_hybrid(&scene_single);
+    check_pixels(&rgba_single, "MSAA4 single-pass");
+    assert_eq!(hits_a, 0);
+
+    // Case B: ext_active multi-pass 4x MSAA scene (opaque -> MSAA depth resolve -> water/transparent)
+    struct NoopExt;
+    impl GpuSceneExtension for NoopExt {}
+    let retained = RetainedScene3D::new(RetainedCameraUniforms {
+        background: Background3D::Solid(Color::rgba(20, 180, 170, 255)),
+        ..Default::default()
+    });
+    retained.attach_gpu_extension(Arc::new(Mutex::new(NoopExt)));
+    let scene_ext = Scene3D::new()
+        .with_retained_handle(retained)
+        .with_msaa_samples(4);
+
+    let (rgba_ext, hits_b) = run_hybrid(&scene_ext);
+    check_pixels(&rgba_ext, "MSAA4 ext_active multi-pass");
+    // Replaying the same Hardware2DFrame on the second pass must hit Wgpu2DRenderer's VRAM reuse cache!
+    assert_eq!(
+        hits_b,
+        1,
+        "Replaying cached Hardware2DFrame must skip 2D VRAM re-uploads"
+    );
+}
+

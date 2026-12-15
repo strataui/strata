@@ -6408,16 +6408,38 @@ mod gtk_gpu_x11 {
         if super::IS_CLOSING.with(|c| c.get()) {
             return crate::GpuPresentTimings::default();
         }
+        let gpu_2d = super::gtk_gpu_2d_enabled();
         GPU_SURFACE_STATE.with(|slot| {
             let mut cell = slot.borrow_mut();
             let Some(ref mut state) = *cell else {
                 return crate::GpuPresentTimings::default();
             };
-            if !state.lifecycle.mapped
-                || state.lifecycle.pending_unmap_after_cairo_draw
-                || !state.overlay_uploaded
-                || state.last_viewports.is_empty()
-            {
+            if !state.lifecycle.mapped || state.lifecycle.pending_unmap_after_cairo_draw {
+                return crate::GpuPresentTimings::default();
+            }
+            if gpu_2d {
+                // Under GPU 2D, Cairo `ui_overlay` is never uploaded; replay the cached hybrid
+                // `Hardware2DFrame` (resident 2D VRAM batches + live `RetainedScene3D` viewports)
+                // or return default so the caller re-presents the full DisplayList.
+                return match state.presenter.present_cached_hybrid_frame_timed() {
+                    Ok((wgpu_3d_submit, swapchain_present)) => {
+                        super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                        if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                            matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                        }) {
+                            super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                        }
+                        crate::GpuPresentTimings {
+                            presented: true,
+                            raster_2d: std::time::Duration::ZERO,
+                            wgpu_3d_submit,
+                            swapchain_present,
+                        }
+                    }
+                    Err(_) => crate::GpuPresentTimings::default(),
+                };
+            }
+            if !state.overlay_uploaded || state.last_viewports.is_empty() {
                 return crate::GpuPresentTimings::default();
             }
             let vp_refs: Vec<([f32; 4], &Scene3D)> = state

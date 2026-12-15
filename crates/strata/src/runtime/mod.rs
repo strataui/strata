@@ -157,6 +157,8 @@ pub struct AppRuntime {
     pub(crate) canvas_2d_paint_slots: Vec<strata_render::compositor::Canvas2DPaintSlot>,
     /// True when callback-driven `Canvas2D` canvases need lightweight in-place repainting.
     pub(crate) canvas_2d_dirty: bool,
+    pub(crate) deferred_rebuild: bool,
+    pub(crate) deferred_redraw: bool,
     /// Stable node identity hashes of currently mounted `<input autofocus />` / `<textarea autofocus />` elements.
     pub(crate) mounted_autofocus_keys: std::collections::HashSet<u64>,
     /// Re-entrancy guard while draining programmatic focus commands.
@@ -515,6 +517,8 @@ impl AppRuntime {
             last_repaint_portal_only: false,
             canvas_2d_paint_slots: Vec::new(),
             canvas_2d_dirty: false,
+            deferred_rebuild: false,
+            deferred_redraw: false,
             mounted_autofocus_keys: std::collections::HashSet::new(),
             flushing_focus_commands: false,
             last_pointer_down_dismissed_transient_backdrop: std::cell::Cell::new(false),
@@ -3191,6 +3195,33 @@ impl AppRuntime {
     /// [`Self::mark_canvas2d_dirty`], [`strata_dom::mark_canvas2d_dirty`], or `FrameOutcome`.
     pub fn poll_canvas2d_dirty(&self) -> bool {
         self.canvas_2d_dirty || strata_dom::has_canvas2d_dirty()
+    }
+
+    /// Marks a DOM/signal rebuild as deferred to the next VSync `AnimationTick` (or discrete event).
+    #[inline]
+    pub(crate) fn mark_deferred_rebuild(&mut self) {
+        self.deferred_rebuild = true;
+    }
+
+    /// Marks a paint-only redraw as deferred to the next VSync `AnimationTick` (or discrete event).
+    #[inline]
+    pub(crate) fn mark_deferred_redraw(&mut self) {
+        self.deferred_redraw = true;
+    }
+
+    /// Returns `true` when a high-frequency pointer/wheel event deferred a rebuild or redraw.
+    #[inline]
+    pub(crate) fn has_pending_deferred_commit(&self) -> bool {
+        self.deferred_rebuild || self.deferred_redraw
+    }
+
+    /// Drains and returns `(deferred_rebuild, deferred_redraw)` flags.
+    #[inline]
+    pub(crate) fn take_deferred_commit(&mut self) -> (bool, bool) {
+        let out = (self.deferred_rebuild, self.deferred_redraw);
+        self.deferred_rebuild = false;
+        self.deferred_redraw = false;
+        out
     }
 
     /// Re-invokes all recorded callback-driven `Canvas2D` paint closures and patches their

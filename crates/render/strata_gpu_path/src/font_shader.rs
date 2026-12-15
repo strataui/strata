@@ -69,40 +69,26 @@ fn vs_main(model: VertexInput, instance: InstanceInput) -> VertexOutput {
     return out;
 }
 
-// Solves quadratic equation A*t^2 + B*t + C = 0 returning number of valid roots in [0, 1]
+// Solves quadratic equation a*t^2 - 2*b*t + c = 0 returning (t1_downward, t2_upward)
+// or (-1.0, -1.0) when discriminant < 0.
 fn solve_quadratic_roots(a: f32, b: f32, c: f32) -> vec2<f32> {
     if (abs(a) < 1e-6) {
         if (abs(b) < 1e-6) {
             return vec2<f32>(-1.0, -1.0);
         }
-        let t = -c / b;
-        if (t >= 0.0 && t <= 1.0) {
-            return vec2<f32>(t, -1.0);
-        }
-        return vec2<f32>(-1.0, -1.0);
+        let t = c / (2.0 * b);
+        return vec2<f32>(t, t);
     }
-
-    let discr = b * b - 4.0 * a * c;
+    let discr = b * b - a * c;
     if (discr < 0.0) {
         return vec2<f32>(-1.0, -1.0);
     }
-
-    let sqrt_d = sqrt(discr);
-    let t1 = (-b - sqrt_d) / (2.0 * a);
-    let t2 = (-b + sqrt_d) / (2.0 * a);
-
-    var r1 = -1.0;
-    var r2 = -1.0;
-    if (t1 >= 0.0 && t1 <= 1.0) {
-        r1 = t1;
-    }
-    if (t2 >= 0.0 && t2 <= 1.0) {
-        r2 = t2;
-    }
-    return vec2<f32>(r1, r2);
+    let d = sqrt(discr);
+    // t1 always has dy/dt = -2*d <= 0 (downward); t2 always has dy/dt = +2*d >= 0 (upward).
+    return vec2<f32>((b - d) / a, (b + d) / a);
 }
 
-// Distance from point P to quadratic segment
+// Distance from point P to line segment
 fn dist_to_segment(p: vec2<f32>, p0: vec2<f32>, p2: vec2<f32>) -> f32 {
     let v = p2 - p0;
     let w = p - p0;
@@ -140,47 +126,51 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let p1 = curve.p1;
         let p2 = curve.p2;
 
-        // Quadratic coefficients for y(t) = P.y
-        // y(t) = (1-t)^2 y0 + 2t(1-t) y1 + t^2 y2
-        //      = (y0 - 2y1 + y2) t^2 + 2(y1 - y0) t + (y0 - P.y)
-        let a = p0.y - 2.0 * p1.y + p2.y;
-        let b = 2.0 * (p1.y - p0.y);
-        let c = p0.y - p.y;
+        // Shift curve relative to sample point p for exact half-open horizontal ray (+X) crossing.
+        let q0 = p0 - p;
+        let q1 = p1 - p;
+        let q2 = p2 - p;
 
-        let roots = solve_quadratic_roots(a, b, c);
+        // Exact 3-bit Slug root eligibility classification (half-open: y <= 0 vs y > 0)
+        // Guarantees shared contour vertices are never double-counted or missed.
+        let s0 = select(0u, 1u, q0.y > 0.0);
+        let s1 = select(0u, 2u, q1.y > 0.0);
+        let s2 = select(0u, 4u, q2.y > 0.0);
+        let code = s0 | s1 | s2;
 
-        // Process root 1
-        if (roots.x >= 0.0) {
-            let t = roots.x;
-            let u = 1.0 - t;
-            let x = u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x;
-            if (x > p.x) {
-                let dy = 2.0 * a * t + b;
-                if (dy > 0.0) {
-                    winding = winding + 1;
-                } else if (dy < 0.0) {
-                    winding = winding - 1;
+        if (code != 0u && code != 7u) {
+            // y(t) = a * t^2 - 2 * b * t + c
+            let a = q0.y - 2.0 * q1.y + q2.y;
+            let b = q0.y - q1.y;
+            let c = q0.y;
+
+            let use_t1 = (code == 1u || code == 2u || code == 3u || code == 5u);
+            let use_t2 = (code == 2u || code == 4u || code == 5u || code == 6u);
+
+            let roots = solve_quadratic_roots(a, b, c);
+            if (roots.x >= -0.5 || roots.y >= -0.5) {
+                if (use_t1 && !(abs(a) < 1e-6 && use_t2)) {
+                    let t1 = roots.x;
+                    let u1 = 1.0 - t1;
+                    let x1 = u1 * u1 * q0.x + 2.0 * u1 * t1 * q1.x + t1 * t1 * q2.x;
+                    if (x1 > 0.0) {
+                        winding = winding - 1;
+                    }
+                }
+                if (use_t2 && !(abs(a) < 1e-6 && use_t1)) {
+                    let t2 = roots.y;
+                    let u2 = 1.0 - t2;
+                    let x2 = u2 * u2 * q0.x + 2.0 * u2 * t2 * q1.x + t2 * t2 * q2.x;
+                    if (x2 > 0.0) {
+                        winding = winding + 1;
+                    }
                 }
             }
         }
 
-        // Process root 2
-        if (roots.y >= 0.0) {
-            let t = roots.y;
-            let u = 1.0 - t;
-            let x = u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x;
-            if (x > p.x) {
-                let dy = 2.0 * a * t + b;
-                if (dy > 0.0) {
-                    winding = winding + 1;
-                } else if (dy < 0.0) {
-                    winding = winding - 1;
-                }
-            }
-        }
-
-        // Compute approximate minimum distance to curve for anti-aliasing
-        let d = dist_to_segment(p, p0, p2);
+        // 2-segment quadratic midpoint distance for smooth anti-aliasing on curved strokes
+        let mid = 0.25 * p0 + 0.5 * p1 + 0.25 * p2;
+        let d = min(dist_to_segment(p, p0, mid), dist_to_segment(p, mid, p2));
         min_dist = min(min_dist, d);
     }
 
@@ -294,6 +284,19 @@ impl SlugGlyphBuffer {
         color: [f32; 4],
         clip_rect: Rect2D,
     ) -> bool {
+        self.push_glyph_with_bounds(glyph, screen_bounds, glyph.bounds, color, clip_rect)
+    }
+
+    /// Appends an analytical glyph to the draw batch with an explicit design-space `glyph_bounds`
+    /// mapping (e.g., expanded by a 1px AA margin matching `screen_bounds`).
+    pub fn push_glyph_with_bounds(
+        &mut self,
+        glyph: &AnalyticGlyph,
+        screen_bounds: Rect2D,
+        glyph_bounds: Rect2D,
+        color: [f32; 4],
+        clip_rect: Rect2D,
+    ) -> bool {
         if self.instances.len() >= MAX_GLYPH_INSTANCES
             || self.curves.len() + glyph.curves.len() > MAX_GLYPH_CURVES
         {
@@ -323,10 +326,10 @@ impl SlugGlyphBuffer {
                 clip_rect.height(),
             ],
             glyph_bounds: [
-                glyph.bounds.min_x,
-                glyph.bounds.min_y,
-                glyph.bounds.max_x,
-                glyph.bounds.max_y,
+                glyph_bounds.min_x,
+                glyph_bounds.min_y,
+                glyph_bounds.max_x,
+                glyph_bounds.max_y,
             ],
         };
 

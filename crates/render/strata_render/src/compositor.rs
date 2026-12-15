@@ -1321,7 +1321,11 @@ impl Compositor {
         } else {
             None
         };
-        let scroll_offset = (node.geometry.scroll_offset.x, node.geometry.scroll_offset.y);
+        let scroll_offset = if node.geometry.scroll_offset_applied_to_children {
+            (0.0, 0.0)
+        } else {
+            (node.geometry.scroll_offset.x, node.geometry.scroll_offset.y)
+        };
         let is_fixed_cb = node.style.establishes_fixed_containing_block();
         let is_abs_cb = node.style.position != Position::Static || is_fixed_cb;
 
@@ -1837,17 +1841,22 @@ impl Compositor {
         };
         let own_is_fixed_cb = node.style.establishes_fixed_containing_block();
         let own_is_abs_cb = node.style.position != Position::Static || own_is_fixed_cb || is_root;
-        let has_scroll_offset =
-            node.geometry.scroll_offset.x != 0.0 || node.geometry.scroll_offset.y != 0.0;
+        let has_scroll_offset = !node.geometry.scroll_offset_applied_to_children
+            && (node.geometry.scroll_offset.x != 0.0 || node.geometry.scroll_offset.y != 0.0);
         let own_clip_opt = if should_clip {
             Some((own_clip_bounds, border_radius))
         } else {
             None
         };
         if own_clip_opt.is_some() || has_scroll_offset || own_is_abs_cb || own_is_fixed_cb {
+            let step_scroll = if has_scroll_offset {
+                (node.geometry.scroll_offset.x, node.geometry.scroll_offset.y)
+            } else {
+                (0.0, 0.0)
+            };
             hoisted_base_steps.push(ClipScrollStep {
                 clip: own_clip_opt,
-                scroll_offset: (node.geometry.scroll_offset.x, node.geometry.scroll_offset.y),
+                scroll_offset: step_scroll,
                 is_abs_cb: own_is_abs_cb,
                 is_fixed_cb: own_is_fixed_cb,
             });
@@ -1876,6 +1885,21 @@ impl Compositor {
         let mut floats: Vec<&LayoutNode> = Vec::new();
         let mut in_flow_inlines: Vec<&LayoutNode> = Vec::new();
 
+        // In-flow static children are painted inside `PushTransform(-scroll_offset)` while their
+        // `geometry.border_box` stays in unscrolled content space, so translate the cull rect
+        // into content space before culling direct children and recursing into them.
+        let scrolled_child_cull = if has_scroll_offset {
+            child_cull.map(|mut c| {
+                if c.width >= 0.0 && c.height >= 0.0 {
+                    c.x += node.geometry.scroll_offset.x;
+                    c.y += node.geometry.scroll_offset.y;
+                }
+                c
+            })
+        } else {
+            child_cull
+        };
+
         if !static_cull_empty {
             let has_line_boxes = !node.line_boxes.is_empty();
             let parent_display = node.style.display;
@@ -1899,7 +1923,7 @@ impl Compositor {
                 {
                     continue;
                 }
-                if let Some(c) = child_cull {
+                if let Some(c) = scrolled_child_cull {
                     if child.geometry.border_box.y > c.y + c.height {
                         continue;
                     }
@@ -1993,7 +2017,7 @@ impl Compositor {
             Self::paint_node_content_inner(
                 child,
                 list,
-                child_cull,
+                scrolled_child_cull,
                 true,
                 scrollbars,
                 depth + 1,
@@ -2006,7 +2030,7 @@ impl Compositor {
             Self::paint_node_content_inner(
                 child,
                 list,
-                child_cull,
+                scrolled_child_cull,
                 true,
                 scrollbars,
                 depth + 1,
@@ -2019,7 +2043,7 @@ impl Compositor {
             Self::paint_node_content_inner(
                 child,
                 list,
-                child_cull,
+                scrolled_child_cull,
                 true,
                 scrollbars,
                 depth + 1,
@@ -2687,6 +2711,8 @@ impl Compositor {
         let should_clip =
             clips_overflow || (has_any_radius && (node.image.is_some() || node.scene_3d.is_some()));
 
+        let has_scroll_offset = !node.geometry.scroll_offset_applied_to_children
+            && (node.geometry.scroll_offset.x != 0.0 || node.geometry.scroll_offset.y != 0.0);
         let child_cull = if clips_overflow
             && bounds.width > 0.0
             && bounds.height > 0.0
@@ -2701,6 +2727,15 @@ impl Compositor {
             }
         } else {
             cull
+        };
+        let child_cull = if has_scroll_offset {
+            child_cull.map(|mut c| {
+                c.x += node.geometry.scroll_offset.x;
+                c.y += node.geometry.scroll_offset.y;
+                c
+            })
+        } else {
+            child_cull
         };
 
         let is_visible = match cull {
@@ -2749,8 +2784,6 @@ impl Compositor {
             Self::paint_node_foreground_content(node, list, cull, slots.as_deref_mut());
         }
 
-        let has_scroll_offset =
-            node.geometry.scroll_offset.x != 0.0 || node.geometry.scroll_offset.y != 0.0;
         if has_scroll_offset {
             let mat = strata_primitives::geom::Matrix4x4::translation(
                 -node.geometry.scroll_offset.x,
@@ -2992,4 +3025,84 @@ struct HoistedParticipant<'a> {
     node: &'a LayoutNode,
     kind: HoistedKind,
     steps: Vec<ClipScrollStep>,
+}
+
+#[cfg(test)]
+mod scroll_cull_tests {
+    use super::*;
+    use strata_layout::LayoutNode;
+    use strata_style::types::{Color, ComputedStyle, Overflow};
+
+    fn make_rect_node(y: f32, height: f32, color: Color) -> LayoutNode {
+        let mut style = ComputedStyle::default();
+        style.background_color = Some(color);
+        let mut node = LayoutNode::new(style);
+        node.geometry.border_box = Rect::new(0.0, y, 100.0, height);
+        node.geometry.padding_box = node.geometry.border_box;
+        node.geometry.content_box = node.geometry.border_box;
+        node
+    }
+
+    #[test]
+    fn test_scrolled_container_translates_cull_rect_into_unscrolled_content_space() {
+        let top_color = Color::rgb(255, 0, 0);
+        let visible_scrolled_color = Color::rgb(0, 255, 0);
+        let far_below_color = Color::rgb(0, 0, 255);
+
+        for is_stacking_context in [false, true] {
+            let mut scroller_style = ComputedStyle::default();
+            scroller_style.overflow_y = Overflow::Auto;
+            if is_stacking_context {
+                scroller_style.isolation = Isolation::Isolate;
+            }
+            let mut scroller = LayoutNode::new(scroller_style);
+            scroller.geometry.border_box = Rect::new(0.0, 0.0, 100.0, 200.0);
+            scroller.geometry.padding_box = scroller.geometry.border_box;
+            scroller.geometry.content_box = scroller.geometry.border_box;
+            scroller.geometry.scroll_offset.y = 150.0;
+            // Children remain in unscrolled content space:
+            // - top (y=0..40) is scrolled above the visible window [150..350]
+            // - mid (y=250..290) is scrolled into view at viewport y=100..140
+            // - far (y=500..540) is below the visible window [150..350]
+            scroller.children = vec![
+                make_rect_node(0.0, 40.0, top_color),
+                make_rect_node(250.0, 40.0, visible_scrolled_color),
+                make_rect_node(500.0, 40.0, far_below_color),
+            ];
+
+            let mut root = LayoutNode::new(ComputedStyle::default());
+            root.geometry.border_box = Rect::new(0.0, 0.0, 100.0, 200.0);
+            root.geometry.padding_box = root.geometry.border_box;
+            root.geometry.content_box = root.geometry.border_box;
+            root.children = vec![scroller];
+
+            let list = Compositor::build_display_list_with_viewport(
+                &root,
+                Some(Rect::new(0.0, 0.0, 100.0, 200.0)),
+            );
+            let painted_colors: Vec<Color> = list
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCommand::DrawRect { color, .. }
+                    | DrawCommand::DrawRoundedRect { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect();
+
+            assert!(
+                painted_colors.contains(&visible_scrolled_color),
+                "is_stacking_context={is_stacking_context}: scrolled-into-view child (y=250..290 with scroll_y=150) must be painted, got {:?}",
+                painted_colors
+            );
+            assert!(
+                !painted_colors.contains(&top_color),
+                "is_stacking_context={is_stacking_context}: child scrolled above viewport (y=0..40 with scroll_y=150) must be culled"
+            );
+            assert!(
+                !painted_colors.contains(&far_below_color),
+                "is_stacking_context={is_stacking_context}: child far below viewport (y=500..540 with scroll_y=150) must be culled"
+            );
+        }
+    }
 }

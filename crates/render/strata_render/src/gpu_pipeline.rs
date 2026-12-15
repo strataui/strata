@@ -95,16 +95,47 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let bw = in.border_width.x;
-    if (bw > 0.0 && in.border_color.a > 0.0) {
-        let inner_dist = dist + bw;
-        let inner_cov = clamp(0.5 - inner_dist, 0.0, 1.0);
-        
-        let border_alpha = in.border_color.a * coverage * (1.0 - inner_cov);
+    let bt = max(in.border_width.x, 0.0);
+    let br = max(in.border_width.y, 0.0);
+    let bb = max(in.border_width.z, 0.0);
+    let bl = max(in.border_width.w, 0.0);
+    let has_border = max(max(bt, br), max(bb, bl)) > 0.0;
+
+    if (has_border && in.border_color.a > 0.0) {
+        let inner_min = in.bounds.xy + vec2<f32>(bl, bt);
+        let inner_max = in.bounds.xy + in.bounds.zw - vec2<f32>(br, bb);
+        let inner_size = inner_max - inner_min;
+
+        var inner_cov: f32 = 0.0;
+        if (inner_size.x > 0.0 && inner_size.y > 0.0) {
+            let inner_half = inner_size * 0.5;
+            let inner_center = inner_min + inner_half;
+            let ip = in.pixel_pos - inner_center;
+
+            // Select inner corner radius matching the quadrant's outer radius and adjacent border widths
+            var ir: f32 = max(in.border_radius.x - max(bl, bt), 0.0);
+            if (ip.x >= 0.0 && ip.y < 0.0) {
+                ir = max(in.border_radius.y - max(br, bt), 0.0);
+            } else if (ip.x >= 0.0 && ip.y >= 0.0) {
+                ir = max(in.border_radius.z - max(br, bb), 0.0);
+            } else if (ip.x < 0.0 && ip.y >= 0.0) {
+                ir = max(in.border_radius.w - max(bl, bb), 0.0);
+            }
+            ir = min(ir, min(inner_half.x, inner_half.y));
+
+            let inner_dist = sd_rounded_rect(ip, inner_half, ir);
+            inner_cov = min(clamp(0.5 - inner_dist, 0.0, 1.0), coverage);
+        }
+
+        let border_cov = max(coverage - inner_cov, 0.0);
+        let border_alpha = in.border_color.a * border_cov;
         let fill_alpha = in.color.a * inner_cov;
-        
+
         let out_rgb = in.border_color.rgb * border_alpha + in.color.rgb * fill_alpha;
         let out_a = border_alpha + fill_alpha;
+        if (out_a <= 0.001) {
+            discard;
+        }
         return vec4<f32>(out_rgb, out_a);
     }
 
@@ -1265,6 +1296,138 @@ impl GpuBatch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SlugFaceKey {
+    SansRegular,
+    SansBold,
+    MonoRegular,
+    MonoBold,
+    SerifRegular,
+    SerifBold,
+}
+
+impl SlugFaceKey {
+    #[inline]
+    fn from_style(
+        family: strata_primitives::AtomId,
+        weight: strata_style::FontWeight,
+        is_monospace: bool,
+    ) -> Self {
+        let is_bold = matches!(
+            weight,
+            strata_style::FontWeight::SemiBold
+                | strata_style::FontWeight::Bold
+                | strata_style::FontWeight::ExtraBold
+                | strata_style::FontWeight::Black
+        );
+        if is_monospace || family == strata_primitives::AtomId::FONT_MONO {
+            if is_bold {
+                Self::MonoBold
+            } else {
+                Self::MonoRegular
+            }
+        } else if family == strata_primitives::AtomId::FONT_SERIF {
+            if is_bold {
+                Self::SerifBold
+            } else {
+                Self::SerifRegular
+            }
+        } else if is_bold {
+            Self::SansBold
+        } else {
+            Self::SansRegular
+        }
+    }
+
+    #[inline]
+    fn query_params(self) -> (strata_primitives::AtomId, strata_style::FontWeight) {
+        match self {
+            Self::SansRegular => (
+                strata_primitives::AtomId::FONT_SANS,
+                strata_style::FontWeight::Normal,
+            ),
+            Self::SansBold => (
+                strata_primitives::AtomId::FONT_SANS,
+                strata_style::FontWeight::Bold,
+            ),
+            Self::MonoRegular => (
+                strata_primitives::AtomId::FONT_MONO,
+                strata_style::FontWeight::Normal,
+            ),
+            Self::MonoBold => (
+                strata_primitives::AtomId::FONT_MONO,
+                strata_style::FontWeight::Bold,
+            ),
+            Self::SerifRegular => (
+                strata_primitives::AtomId::FONT_SERIF,
+                strata_style::FontWeight::Normal,
+            ),
+            Self::SerifBold => (
+                strata_primitives::AtomId::FONT_SERIF,
+                strata_style::FontWeight::Bold,
+            ),
+        }
+    }
+}
+
+type GlobalSlugGlyphMap = std::collections::HashMap<
+    (SlugFaceKey, char),
+    Option<std::sync::Arc<strata_gpu_path::AnalyticGlyph>>,
+>;
+
+static GLOBAL_SLUG_TTF_CACHE: std::sync::OnceLock<std::sync::RwLock<GlobalSlugGlyphMap>> =
+    std::sync::OnceLock::new();
+
+fn resolve_ttf_analytic_glyph(
+    face: SlugFaceKey,
+    ch: char,
+) -> Option<std::sync::Arc<strata_gpu_path::AnalyticGlyph>> {
+    let cache =
+        GLOBAL_SLUG_TTF_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(read) = cache.read() {
+        if let Some(entry) = read.get(&(face, ch)) {
+            return entry.clone();
+        }
+    }
+
+    let (family, weight) = face.query_params();
+    let extracted = strata_layout::typography::opentype::lookup_font_for_style(
+        family,
+        weight,
+        strata_style::FontStyle::Normal,
+    )
+    .and_then(|font| font.extract_glyph_outline(ch))
+    .map(|outline| {
+        let curves = outline
+            .curves
+            .into_iter()
+            .map(|(p0, p1, p2)| {
+                strata_gpu_path::QuadraticBezier::new(
+                    strata_gpu_path::Point2D::new(p0[0], p0[1]),
+                    strata_gpu_path::Point2D::new(p1[0], p1[1]),
+                    strata_gpu_path::Point2D::new(p2[0], p2[1]),
+                )
+            })
+            .collect();
+        std::sync::Arc::new(strata_gpu_path::AnalyticGlyph {
+            char_code: ch,
+            advance_width: outline.advance_width,
+            bounds: strata_gpu_path::Rect2D::new(
+                outline.bounds[0],
+                outline.bounds[1],
+                outline.bounds[2],
+                outline.bounds[3],
+            ),
+            curves,
+        })
+    });
+
+    if let Ok(mut write) = cache.write() {
+        write.insert((face, ch), extracted.clone());
+    }
+    extracted
+}
+
 /// Slug-tier analytical GPU text compilation pipeline.
 ///
 /// Compiles DisplayList text commands (`DrawText`, `DrawTextFragments`) into analytical
@@ -1309,6 +1472,17 @@ impl GpuSlugTextPipeline {
         self.buffer.is_fence_synchronized(fence)
     }
 
+    #[inline]
+    fn char_advance_px(&self, face: SlugFaceKey, ch: char, font_size: f32, x_squeeze: f32) -> f32 {
+        if let Some(glyph) = resolve_ttf_analytic_glyph(face, ch) {
+            return glyph.advance_width * font_size * x_squeeze;
+        }
+        self.glyph_cache
+            .get(ch)
+            .map(|glyph| glyph.advance_width * font_size * x_squeeze)
+            .unwrap_or(font_size * 0.5 * x_squeeze)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_text_run(
         &mut self,
@@ -1319,6 +1493,7 @@ impl GpuSlugTextPipeline {
         x_squeeze: f32,
         color: Color,
         clip_rect: Rect,
+        face: SlugFaceKey,
     ) -> usize {
         self.push_text_run_with_bounds(
             text,
@@ -1332,6 +1507,7 @@ impl GpuSlugTextPipeline {
             x_squeeze,
             color,
             clip_rect,
+            face,
         )
         .0
     }
@@ -1350,6 +1526,7 @@ impl GpuSlugTextPipeline {
         x_squeeze: f32,
         color: Color,
         clip_rect: Rect,
+        face: SlugFaceKey,
     ) -> (usize, Rect) {
         let (r, g, b, a) = color.to_f32();
         let color_f32 = [r, g, b, a];
@@ -1360,7 +1537,6 @@ impl GpuSlugTextPipeline {
             clip_rect.y + clip_rect.height,
         );
         let step_y = crate::compositor::effective_draw_text_line_height(font_size, line_height);
-        let glyph_cache = &self.glyph_cache;
         let (lines, start_y_off) = crate::compositor::layout_draw_text_lines(
             text,
             bounds_width,
@@ -1368,43 +1544,81 @@ impl GpuSlugTextPipeline {
             font_size,
             line_height,
             text_align,
-            |ch| {
-                glyph_cache
-                    .get(ch)
-                    .map(|glyph| glyph.advance_width * font_size * x_squeeze)
-                    .unwrap_or(font_size * 0.5 * x_squeeze)
-            },
+            |ch| self.char_advance_px(face, ch, font_size, x_squeeze),
         );
         let mut pushed = 0usize;
         let mut max_end_x = start_x;
         let mut min_start_x = start_x;
         let base_y = start_y + start_y_off;
+        let sx = (font_size * x_squeeze).max(1.0);
+        let sy = font_size.max(1.0);
+        let pad_px = 1.0f32;
+        let pad_x = pad_px / sx;
+        let pad_y = pad_px / sy;
 
         for (line_idx, (line_ox, line_str)) in lines.iter().enumerate() {
             let mut cursor_x = start_x + line_ox;
             min_start_x = min_start_x.min(cursor_x);
             let cursor_y = base_y + line_idx as f32 * step_y;
             for ch in line_str.chars() {
-                if let Some(glyph) = self.glyph_cache.get(ch) {
-                    let glyph_w = glyph.advance_width * font_size * x_squeeze;
-                    let glyph_h = font_size;
+                let ttf_glyph = resolve_ttf_analytic_glyph(face, ch);
+                let glyph_opt: Option<&strata_gpu_path::AnalyticGlyph> = match ttf_glyph.as_deref()
+                {
+                    Some(g) => Some(g),
+                    None => self.glyph_cache.get(ch),
+                };
+
+                if let Some(glyph) = glyph_opt {
+                    let advance_px = glyph.advance_width * font_size * x_squeeze;
+                    let (screen_min_x, screen_min_y, screen_w, screen_h, padded_glyph_bounds) =
+                        if !glyph.curves.is_empty() {
+                            let smin_x = cursor_x + glyph.bounds.min_x * sx - pad_px;
+                            let smin_y = cursor_y + glyph.bounds.min_y * sy - pad_px;
+                            let smax_x = cursor_x + glyph.bounds.max_x * sx + pad_px;
+                            let smax_y = cursor_y + glyph.bounds.max_y * sy + pad_px;
+                            (
+                                smin_x,
+                                smin_y,
+                                (smax_x - smin_x).max(1.0),
+                                (smax_y - smin_y).max(1.0),
+                                strata_gpu_path::Rect2D::new(
+                                    glyph.bounds.min_x - pad_x,
+                                    glyph.bounds.min_y - pad_y,
+                                    glyph.bounds.max_x + pad_x,
+                                    glyph.bounds.max_y + pad_y,
+                                ),
+                            )
+                        } else {
+                            (
+                                cursor_x,
+                                cursor_y,
+                                advance_px.max(1.0),
+                                font_size.max(1.0),
+                                glyph.bounds,
+                            )
+                        };
                     let screen_bounds = strata_gpu_path::Rect2D::new(
-                        cursor_x,
-                        cursor_y,
-                        cursor_x + glyph_w,
-                        cursor_y + glyph_h,
+                        screen_min_x,
+                        screen_min_y,
+                        screen_min_x + screen_w,
+                        screen_min_y + screen_h,
                     );
                     if clip_rect
-                        .intersect(Rect::new(cursor_x, cursor_y, glyph_w, glyph_h))
+                        .intersect(Rect::new(screen_min_x, screen_min_y, screen_w, screen_h))
                         .is_some()
-                        && self
-                            .buffer
-                            .push_glyph(glyph, screen_bounds, color_f32, clip_r)
+                        && self.buffer.push_glyph_with_bounds(
+                            glyph,
+                            screen_bounds,
+                            padded_glyph_bounds,
+                            color_f32,
+                            clip_r,
+                        )
                     {
                         self.total_glyphs += 1;
+                        self.total_curves += glyph.curves.len();
                         pushed += 1;
                     }
-                    cursor_x += glyph_w;
+                    cursor_x += advance_px;
                 } else {
                     cursor_x += font_size * 0.5 * x_squeeze;
                 }
@@ -1435,15 +1649,11 @@ impl GpuSlugTextPipeline {
         max_width: Option<f32>,
         canvas_clip: Rect,
     ) -> (usize, Rect) {
+        let face = SlugFaceKey::SansRegular;
         let scale = font_size;
         let raw_w: f32 = text
             .chars()
-            .map(|ch| {
-                self.glyph_cache
-                    .get(ch)
-                    .map(|g| g.advance_width * scale)
-                    .unwrap_or(scale * 0.5)
-            })
+            .map(|ch| self.char_advance_px(face, ch, scale, 1.0))
             .sum();
         let x_squeeze = match max_width {
             Some(mw) if mw > 0.0 && raw_w > mw => mw / raw_w,
@@ -1477,6 +1687,7 @@ impl GpuSlugTextPipeline {
             x_squeeze,
             color,
             canvas_clip,
+            face,
         );
         (pushed, run_rect)
     }
@@ -1502,9 +1713,12 @@ impl GpuSlugTextPipeline {
                     text,
                     font_size,
                     line_height,
+                    font_weight,
                     color,
-                    ..
+                    is_monospace,
+                    font_family,
                 } => {
+                    let face = SlugFaceKey::from_style(*font_family, *font_weight, *is_monospace);
                     self.push_text_run_with_bounds(
                         text,
                         origin.0,
@@ -1517,10 +1731,16 @@ impl GpuSlugTextPipeline {
                         1.0,
                         *color,
                         default_clip,
+                        face,
                     );
                 }
                 DrawCommand::DrawTextFragments { fragments } => {
                     for frag in fragments {
+                        let face = SlugFaceKey::from_style(
+                            frag.style.font_family,
+                            frag.style.font_weight,
+                            frag.style.font_family == strata_primitives::AtomId::FONT_MONO,
+                        );
                         self.push_text_run(
                             &frag.text,
                             frag.bounds.x,
@@ -1529,6 +1749,7 @@ impl GpuSlugTextPipeline {
                             1.0,
                             frag.style.color,
                             default_clip,
+                            face,
                         );
                     }
                 }
@@ -1718,7 +1939,81 @@ fn quad_world_bounds(q: &strata_gpu_path::QuadraticBezier, pad: f32) -> Rect {
     )
 }
 
-#[inline]
+type SvgSubpaths = Vec<(Vec<strata_gpu_path::QuadraticBezier>, bool)>;
+
+struct CachedSvgGeometry {
+    /// Origin-normalized (0, 0) quadratic subpaths at scale `(sx, sy)`.
+    subpaths: SvgSubpaths,
+    /// Origin-normalized (0, 0) flattened fill polygons (`steps_per_curve = 6`).
+    fill_polys: Vec<Vec<(f32, f32)>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct SvgGeometryCacheKey {
+    path_data: String,
+    sx_bits: u32,
+    sy_bits: u32,
+}
+
+static GLOBAL_SVG_GEOMETRY_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<SvgGeometryCacheKey, std::sync::Arc<CachedSvgGeometry>>>,
+> = std::sync::OnceLock::new();
+
+fn cached_svg_geometry(path_data: &str, sx: f32, sy: f32) -> std::sync::Arc<CachedSvgGeometry> {
+    let key = SvgGeometryCacheKey {
+        path_data: path_data.to_string(),
+        sx_bits: sx.to_bits(),
+        sy_bits: sy.to_bits(),
+    };
+    let cache = GLOBAL_SVG_GEOMETRY_CACHE
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(read) = cache.read() {
+        if let Some(entry) = read.get(&key) {
+            return std::sync::Arc::clone(entry);
+        }
+    }
+
+    let parsed = strata_gpu_path::PathBuilder::from_svg(path_data);
+    let subpaths = subpaths_from_path_verbs(&parsed.verbs, 0.0, 0.0, sx, sy, 0.25);
+    let fill_polys = flatten_quad_subpaths(&subpaths, 6);
+    let geom = std::sync::Arc::new(CachedSvgGeometry {
+        subpaths,
+        fill_polys,
+    });
+
+    if let Ok(mut write) = cache.write() {
+        if write.len() >= 4096 {
+            write.clear();
+        }
+        write.insert(key, std::sync::Arc::clone(&geom));
+    }
+    geom
+}
+
+fn translate_subpaths(src: &SvgSubpaths, dx: f32, dy: f32) -> SvgSubpaths {
+    src.iter()
+        .map(|(quads, closed)| {
+            let shifted = quads
+                .iter()
+                .map(|q| {
+                    strata_gpu_path::QuadraticBezier::new(
+                        strata_gpu_path::Point2D::new(q.p0.x + dx, q.p0.y + dy),
+                        strata_gpu_path::Point2D::new(q.p1.x + dx, q.p1.y + dy),
+                        strata_gpu_path::Point2D::new(q.p2.x + dx, q.p2.y + dy),
+                    )
+                })
+                .collect();
+            (shifted, *closed)
+        })
+        .collect()
+}
+
+fn translate_polys(src: &[Vec<(f32, f32)>], dx: f32, dy: f32) -> Vec<Vec<(f32, f32)>> {
+    src.iter()
+        .map(|poly| poly.iter().map(|&(x, y)| (x + dx, y + dy)).collect())
+        .collect()
+}
+
 fn subpaths_from_path_verbs(
     verbs: &[strata_gpu_path::PathVerb],
     ox: f32,
@@ -2513,15 +2808,8 @@ impl GpuPathBatch {
                         1.0
                     };
                     let avg_scale = ((scale_x + scale_y) * 0.5).max(0.001);
-                    let parsed = strata_gpu_path::PathBuilder::from_svg(path_data);
-                    let subpaths = subpaths_from_path_verbs(
-                        &parsed.verbs,
-                        bounds.x,
-                        bounds.y,
-                        scale_x,
-                        scale_y,
-                        0.25,
-                    );
+                    let geom = cached_svg_geometry(path_data, scale_x, scale_y);
+                    let subpaths = translate_subpaths(&geom.subpaths, bounds.x, bounds.y);
 
                     let even_odd = if *fill_rule == strata_layout::FillRule::EvenOdd {
                         strata_gpu_path::FLAG_EVEN_ODD
@@ -3434,7 +3722,11 @@ impl GpuBatchCollector {
             total_glyphs: 0,
             total_curves: 0,
         };
+        static NEXT_HARDWARE_FRAME_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let frame_id = NEXT_HARDWARE_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut frame = Hardware2DFrame {
+            frame_id,
             quads: GpuBatch::with_capacity(list.len()),
             paths: GpuPathBatch::new(),
             text,
@@ -3519,6 +3811,10 @@ pub enum HardwareRenderItem {
 /// Complete compiled hardware 2D/3D frame ready for live `wgpu` swapchain or offscreen execution.
 #[derive(Debug, Clone, Default)]
 pub struct Hardware2DFrame {
+    /// Monotonic identifier assigned by [`UnifiedGpuCollector::collect_hardware_frame`] (`0` for
+    /// manually constructed frames). Used by [`crate::wgpu_2d::Wgpu2DRenderer::prepare_frame`] to
+    /// skip redundant VRAM uploads when replaying a cached frame on 3D-only ticks.
+    pub frame_id: u64,
     pub quads: GpuBatch,
     pub paths: GpuPathBatch,
     pub text: GpuSlugTextPipeline,
@@ -3983,9 +4279,12 @@ impl<'a> HardwareFrameBuilder<'a> {
                     text,
                     font_size,
                     line_height,
+                    font_weight,
                     color,
-                    ..
+                    is_monospace,
+                    font_family,
                 } => {
+                    let face = SlugFaceKey::from_style(*font_family, *font_weight, *is_monospace);
                     let col = apply_color_opacity(*color, self.cur_alpha);
                     let start = self.frame.text.buffer.instances.len();
                     let (_, run_rect) = self.frame.text.push_text_run_with_bounds(
@@ -4000,6 +4299,7 @@ impl<'a> HardwareFrameBuilder<'a> {
                         1.0,
                         col,
                         current_clip,
+                        face,
                     );
                     let end = self.frame.text.buffer.instances.len();
                     self.emit_text_with_clip(
@@ -4013,6 +4313,11 @@ impl<'a> HardwareFrameBuilder<'a> {
                 }
                 DrawCommand::DrawTextFragments { fragments } => {
                     for frag in fragments {
+                        let face = SlugFaceKey::from_style(
+                            frag.style.font_family,
+                            frag.style.font_weight,
+                            frag.style.font_family == strata_primitives::AtomId::FONT_MONO,
+                        );
                         let col = apply_color_opacity(frag.style.color, self.cur_alpha);
                         let start = self.frame.text.buffer.instances.len();
                         self.frame.text.push_text_run(
@@ -4023,6 +4328,7 @@ impl<'a> HardwareFrameBuilder<'a> {
                             1.0,
                             col,
                             current_clip,
+                            face,
                         );
                         let end = self.frame.text.buffer.instances.len();
                         self.emit_text_with_clip(
@@ -4102,18 +4408,17 @@ impl<'a> HardwareFrameBuilder<'a> {
                         1.0
                     };
                     let avg_scale = ((sx + sy) * 0.5).max(0.001);
-                    let parsed = strata_gpu_path::PathBuilder::from_svg(path_data);
-                    let subpaths =
-                        subpaths_from_path_verbs(&parsed.verbs, bounds.x, bounds.y, sx, sy, 0.25);
+                    let geom = cached_svg_geometry(path_data, sx, sy);
                     let effective_fill = (*fill_color)
                         .or_else(|| fill_gradient.as_ref().and_then(|g| g.fallback_color()));
                     if let Some(fc) = effective_fill {
-                        let polys = flatten_quad_subpaths(&subpaths, 6);
+                        let polys = translate_polys(&geom.fill_polys, bounds.x, bounds.y);
                         self.emit_stencil_fill(polys, fc, current_clip, &root_polys);
                     }
                     let effective_stroke = (*stroke_color)
                         .or_else(|| stroke_gradient.as_ref().and_then(|g| g.fallback_color()));
                     if let Some(sc) = effective_stroke {
+                        let subpaths = translate_subpaths(&geom.subpaths, bounds.x, bounds.y);
                         let sw = *stroke_width * avg_scale;
                         let cap = layout_cap_to_gpu(*stroke_linecap);
                         let join = layout_join_to_gpu(*stroke_linejoin);
@@ -5597,5 +5902,211 @@ mod tests {
             "Right of split inside color-only panel should remain crisp white"
         );
         assert_eq!(renderer.last_frame_submit_count(), 1);
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_slug_truetype_glyphs_render_crisp_non_tofu_shapes() {
+        use crate::wgpu_2d::Wgpu2DRenderer;
+
+        // Skip if no system TrueType font is installed in this environment
+        let has_ttf = strata_layout::typography::opentype::lookup_font_for_style(
+            strata_primitives::AtomId::FONT_SANS,
+            strata_style::FontWeight::Normal,
+            strata_style::FontStyle::Normal,
+        )
+        .map(|f| f.has_truetype_outlines())
+        .unwrap_or(false);
+        if !has_ttf {
+            return;
+        }
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut collector = UnifiedGpuCollector::new(240.0, 96.0);
+
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawText {
+            origin: (24.0, 16.0),
+            bounds_width: None,
+            bounds_height: None,
+            text_align: strata_style::TextAlign::Left,
+            text: "o e".to_string(),
+            font_size: 64.0,
+            line_height: 1.2,
+            font_weight: strata_style::FontWeight::Normal,
+            color: Color::WHITE,
+            is_monospace: false,
+            font_family: strata_primitives::AtomId::FONT_SANS,
+        });
+
+        let mut tp = GpuSlugTextPipeline::new();
+        tp.compile_display_list(&dl, 240.0, 96.0, None);
+        let (_, rgba) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                240,
+                96,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("Slug TrueType offscreen render must succeed");
+
+        let px = |x: usize, y: usize| -> u8 { rgba[(y * 240 + x) * 4] };
+
+        // 1. Inspect the rendered 'o' glyph bounding box from the compiled Slug instance
+        let o_inst = tp.buffer.instances[0];
+        let o_cx = (o_inst.bounds[0] + o_inst.bounds[2] * 0.5) as usize;
+        let o_cy = (o_inst.bounds[1] + o_inst.bounds[3] * 0.5) as usize;
+        // 'o' must have a hollow center (black background)
+        assert!(
+            px(o_cx, o_cy) < 20,
+            "Center of 'o' at ({o_cx},{o_cy}) must be hollow background, got {}",
+            px(o_cx, o_cy)
+        );
+        // And bright ink along the top and bottom arcs of 'o'
+        let o_top_lit = (o_inst.bounds[1] as usize..o_cy).any(|y| px(o_cx, y) > 200);
+        let o_bot_lit = (o_cy..(o_inst.bounds[1] + o_inst.bounds[3]) as usize)
+            .any(|y| px(o_cx, y) > 200);
+        assert!(o_top_lit && o_bot_lit, "'o' must have bright top & bottom strokes");
+
+        // 2. Inspect the rendered 'e' glyph (index 2, after space)
+        let e_inst = tp.buffer.instances[2];
+        let e_cx = (e_inst.bounds[0] + e_inst.bounds[2] * 0.5) as usize;
+        let e_cy = (e_inst.bounds[1] + e_inst.bounds[3] * 0.5) as usize;
+        // 'e' has a horizontal crossbar near its vertical center
+        let e_mid_lit = ((e_cy.saturating_sub(4))..=(e_cy + 4)).any(|y| px(e_cx, y) > 200);
+        assert!(
+            e_mid_lit,
+            "'e' must have a lit horizontal crossbar near center ({e_cx},{e_cy})"
+        );
+
+        // 3. Zero horizontal scanline streaks in left margin (x = 4) and right margin (x = 230)
+        for y in 0..96 {
+            assert_eq!(
+                px(4, y),
+                0,
+                "Unexpected horizontal scanline streak at left margin (4, {y})"
+            );
+            assert_eq!(
+                px(230, y),
+                0,
+                "Unexpected horizontal scanline streak at right margin (230, {y})"
+            );
+        }
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn test_wgpu_2d_per_side_border_widths_only_draw_requested_sides() {
+        use crate::wgpu_2d::Wgpu2DRenderer;
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+
+        let mut renderer = Wgpu2DRenderer::from_device(
+            std::sync::Arc::new(device),
+            std::sync::Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut collector = UnifiedGpuCollector::new(200.0, 120.0);
+
+        let mut dl = DisplayList::new();
+        // Box 1: border-bottom only (2px red) at (10, 10, 60, 40)
+        dl.push(DrawCommand::DrawBorder {
+            bounds: Rect::new(10.0, 10.0, 60.0, 40.0),
+            widths: EdgeInsets::new(0.0, 0.0, 2.0, 0.0),
+            color: Color::rgb(255, 0, 0),
+            border_radius: BorderRadius::ZERO,
+            style: strata_style::types::BorderStyle::Solid,
+        });
+        // Box 2: border-left only (3px green) at (90, 10, 60, 40)
+        dl.push(DrawCommand::DrawBorder {
+            bounds: Rect::new(90.0, 10.0, 60.0, 40.0),
+            widths: EdgeInsets::new(0.0, 0.0, 0.0, 3.0),
+            color: Color::rgb(0, 255, 0),
+            border_radius: BorderRadius::ZERO,
+            style: strata_style::types::BorderStyle::Solid,
+        });
+        // Box 3: border-top (2px) + border-right (4px) blue at (10, 65, 60, 40)
+        dl.push(DrawCommand::DrawBorder {
+            bounds: Rect::new(10.0, 65.0, 60.0, 40.0),
+            widths: EdgeInsets::new(2.0, 4.0, 0.0, 0.0),
+            color: Color::rgb(0, 0, 255),
+            border_radius: BorderRadius::ZERO,
+            style: strata_style::types::BorderStyle::Solid,
+        });
+
+        let (_, rgba) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                200,
+                120,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("Per-side border offscreen render must succeed");
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 200 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Box 1: bottom edge (y=49) is red; top (y=10), left (x=10), right (x=69), center are black
+        assert_eq!(px(40, 49), [255, 0, 0, 255], "Box 1 bottom border must be red");
+        assert_eq!(px(40, 10), [0, 0, 0, 255], "Box 1 top edge must have no border");
+        assert_eq!(px(10, 30), [0, 0, 0, 255], "Box 1 left edge must have no border");
+        assert_eq!(px(69, 30), [0, 0, 0, 255], "Box 1 right edge must have no border");
+        assert_eq!(px(40, 30), [0, 0, 0, 255], "Box 1 interior must remain transparent/black");
+
+        // Box 2: left edge (x=91) is green; top (y=10), right (x=149), bottom (y=49) are black
+        assert_eq!(px(91, 30), [0, 255, 0, 255], "Box 2 left border must be green");
+        assert_eq!(px(120, 10), [0, 0, 0, 255], "Box 2 top edge must have no border");
+        assert_eq!(px(149, 30), [0, 0, 0, 255], "Box 2 right edge must have no border");
+        assert_eq!(px(120, 49), [0, 0, 0, 255], "Box 2 bottom edge must have no border");
+
+        // Box 3: top (y=65) & right (x=68) are blue; left (x=10) & bottom (y=104) are black
+        assert_eq!(px(40, 65), [0, 0, 255, 255], "Box 3 top border must be blue");
+        assert_eq!(px(68, 85), [0, 0, 255, 255], "Box 3 right border must be blue");
+        assert_eq!(px(10, 85), [0, 0, 0, 255], "Box 3 left edge must have no border");
+        assert_eq!(px(40, 104), [0, 0, 0, 255], "Box 3 bottom edge must have no border");
     }
 }

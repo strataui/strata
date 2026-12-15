@@ -680,6 +680,8 @@ pub struct Wgpu2DRenderer {
     stencil_target: Option<StencilDepthTarget>,
     offscreen: Option<Offscreen2DTarget>,
     last_stencil_ranges: Vec<Vec<(Range<u64>, u32)>>,
+    last_prepared_frame_sig: Option<(u64, u32, u32, u32)>,
+    vram_reuse_hits: u64,
 }
 
 #[inline]
@@ -1487,6 +1489,8 @@ impl Wgpu2DRenderer {
             stencil_target: None,
             offscreen: None,
             last_stencil_ranges: Vec::new(),
+            last_prepared_frame_sig: None,
+            vram_reuse_hits: 0,
         }
     }
 
@@ -1675,6 +1679,13 @@ impl Wgpu2DRenderer {
         }
     }
 
+    /// Returns how many times [`Self::prepare_frame`] reused already-resident 2D VRAM buffers
+    /// (e.g., on 3D-only ticks replaying a cached [`Hardware2DFrame`]).
+    #[inline]
+    pub fn vram_reuse_hits(&self) -> u64 {
+        self.vram_reuse_hits
+    }
+
     /// Uploads frame uniform, quad, path, Slug glyph, and triangulated stencil clip buffers.
     pub fn prepare_frame(
         &mut self,
@@ -1683,9 +1694,19 @@ impl Wgpu2DRenderer {
         logical_h: f32,
         dpr: f32,
     ) {
+        let lw = logical_w.max(1.0);
+        let lh = logical_h.max(1.0);
+        let dpr_safe = dpr.max(0.1);
+        let sig = (frame.frame_id, lw.to_bits(), lh.to_bits(), dpr_safe.to_bits());
+        if frame.frame_id != 0 && self.last_prepared_frame_sig == Some(sig) {
+            self.vram_reuse_hits = self.vram_reuse_hits.saturating_add(1);
+            return;
+        }
+        self.last_prepared_frame_sig = if frame.frame_id != 0 { Some(sig) } else { None };
+
         let uni = Gpu2DUniformData {
-            viewport_size: [logical_w.max(1.0), logical_h.max(1.0)],
-            dpr: dpr.max(0.1),
+            viewport_size: [lw, lh],
+            dpr: dpr_safe,
             _pad: 0.0,
         };
         self.queue

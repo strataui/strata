@@ -243,3 +243,56 @@ fn test_subpixel_font_metrics_parity_with_chromium() {
     assert_eq!(strut.line_height, def_lh);
     assert_eq!(strut.metrics.line_height(), def_lh);
 }
+
+#[test]
+fn test_opentype_truetype_outline_extraction() {
+    let regular_bytes = match std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let font = OpenTypeFont::parse(&regular_bytes).expect("parse font");
+    assert!(font.has_truetype_outlines());
+
+    // Every visible ASCII alphanumeric must extract non-empty TrueType quadratic contours
+    for ch in ('a'..='z').chain('A'..='Z').chain('0'..='9') {
+        let outline = font
+            .extract_glyph_outline(ch)
+            .unwrap_or_else(|| panic!("expected TrueType outline for '{ch}'"));
+        assert!(
+            !outline.curves.is_empty(),
+            "glyph '{ch}' must have non-empty TrueType curves"
+        );
+        assert!(outline.advance_width > 0.0);
+        assert!(outline.bounds[2] > outline.bounds[0]);
+        assert!(outline.bounds[3] > outline.bounds[1]);
+    }
+
+    // Space has valid advance width and zero curves
+    let space = font.extract_glyph_outline(' ').expect("space outline");
+    assert!(space.curves.is_empty());
+    assert!(space.advance_width > 0.1);
+
+    // Period sits near baseline (min_y > 0.5 em, height < 0.3 em) — not full em height
+    let dot = font.extract_glyph_outline('.').expect("period outline");
+    assert!(
+        dot.bounds[1] > 0.5 && (dot.bounds[3] - dot.bounds[1]) < 0.35,
+        "period bounds should sit near baseline, got {:?}",
+        dot.bounds
+    );
+
+    // Distinct shapes ('o' vs 'e', 'W' wider than '1')
+    let o_out = font.extract_glyph_outline('o').expect("o outline");
+    let e_out = font.extract_glyph_outline('e').expect("e outline");
+    assert_ne!(o_out.curves.len(), e_out.curves.len());
+    let w_out = font.extract_glyph_outline('W').expect("W outline");
+    let one_out = font.extract_glyph_outline('1').expect("1 outline");
+    assert!(w_out.advance_width > one_out.advance_width);
+
+    // Composite accented glyph ('é') must resolve both base + accent components
+    let e_acute = font.extract_glyph_outline('é').expect("é composite outline");
+    assert!(
+        e_acute.curves.len() > e_out.curves.len(),
+        "composite glyph 'é' must include both 'e' and acute accent contours"
+    );
+}
+

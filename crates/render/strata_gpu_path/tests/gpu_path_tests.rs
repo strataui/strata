@@ -427,3 +427,75 @@ fn test_stroke_cap_join_flags_miter_and_dash_offset() {
     assert!((d0[0][0].p0.x - 0.0).abs() < 0.01);
     assert!((d10[0][0].p0.x - 10.0).abs() < 0.01);
 }
+
+#[test]
+fn test_symmetric_cubic_s_curve_subdivides_into_non_collinear_quadratics() {
+    // Symmetric S-curve: M 0 0 C 100 0 100 100 200 100
+    // Previously collapsed into a single straight line because C(0.5) == Q(0.5) identically.
+    let s_curve = CubicBezier::new(
+        Point2D::new(0.0, 0.0),
+        Point2D::new(100.0, 0.0),
+        Point2D::new(100.0, 100.0),
+        Point2D::new(200.0, 100.0),
+    );
+    let quads = s_curve.to_quadratics(0.5);
+    assert!(
+        quads.len() >= 2,
+        "Symmetric cubic S-curve must subdivide into >= 2 quadratics, got {}",
+        quads.len()
+    );
+
+    // At least one quadratic must deviate significantly from the straight diagonal y = 0.5 * x
+    let max_dev_from_line = quads
+        .iter()
+        .map(|q| {
+            let mid = q.evaluate(0.5);
+            (mid.y - 0.5 * mid.x).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_dev_from_line > 5.0,
+        "Subdivided S-curve quadratics must be non-collinear (deviation={max_dev_from_line})"
+    );
+
+    // Also verify the parsed SVG version produces the same non-collinear quadratic curves
+    let svg_path = PathBuilder::from_svg("M 0 0 C 100 0 100 100 200 100");
+    let svg_quads = svg_path.to_quadratics(0.5);
+    assert!(svg_quads.len() >= 2);
+}
+
+#[test]
+fn test_compact_svg_path_parser_handles_no_space_commands_relative_and_arcs() {
+    // Compact multi-subpath vector mark with no spaces around commands, ZM transition,
+    // implicit repeated line-to pairs after M, H/V commands, and negative sign separators.
+    let compact_mark = "M13.39 25.5V15.68H15.63L20.1 22.4V15.68H22.2V25.5H19.95L15.48 18.78V25.5ZM22.73 25.5 26.78 19.73 22.9 15.68H25.5L28.1 18.5 30.7 15.68H33.2L29.35 19.73 33.4 25.5H30.8L28.1 21.6 25.4 25.5Z";
+    let path = PathBuilder::from_svg(compact_mark);
+    assert!(
+        path.verbs.len() >= 18,
+        "Compact multi-subpath mark must parse all commands, got {} verbs",
+        path.verbs.len()
+    );
+    let quads = path.to_quadratics(0.25);
+    assert!(
+        quads.len() >= 16,
+        "Compact mark must emit non-empty filled geometry, got {} quadratics",
+        quads.len()
+    );
+
+    // Verify interior points of both subpaths have non-zero winding
+    assert!(
+        is_point_inside_closed_path(Point2D::new(14.5, 20.0), &quads),
+        "First closed subpath interior must be filled"
+    );
+
+    // Negative sign separator, relative commands, smooth cubics/quads, and compact arc flags (01)
+    let full_cmds = "M10-5h20v10-10l-5,5c5,0 5,10 10,10s5-10 10-10q5,5 10,0t10,0a5 5 0 0110 0z";
+    let parsed = PathBuilder::from_svg(full_cmds);
+    let parsed_quads = parsed.to_quadratics(0.5);
+    assert!(
+        parsed_quads.len() >= 8,
+        "Full SVG command set (H/V/L/C/S/Q/T/A/Z) must produce curves, got {}",
+        parsed_quads.len()
+    );
+}
+

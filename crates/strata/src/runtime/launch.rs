@@ -330,26 +330,27 @@ pub(crate) fn compute_next_wakeup(
     if let Some(d) = frame_hook_due_in {
         consider(d);
     }
-    if rt.poll_retained_3d_dirty() || rt.poll_canvas2d_dirty() {
-        let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
-        if !armed_on_vsync {
-            consider(std::time::Duration::ZERO);
-        }
+    let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
+    if !armed_on_vsync
+        && (rt.poll_retained_3d_dirty()
+            || rt.poll_canvas2d_dirty()
+            || rt.has_pending_deferred_commit())
+    {
+        consider(std::time::Duration::ZERO);
     }
     if let Some(d) = rt.next_hover_tooltip_due_in() {
         consider(d);
     }
-    if strata_dom::reactive::has_dirty_signals() || strata_dom::has_pending_focus_commands() {
+    if (strata_dom::reactive::has_dirty_signals() || strata_dom::has_pending_focus_commands())
+        && !(rt.has_pending_deferred_commit() && armed_on_vsync)
+    {
         consider(std::time::Duration::ZERO);
     }
-    if rt.has_pending_scroll_frame() {
+    if rt.has_pending_scroll_frame() && !armed_on_vsync {
         // When an on_frame callback is already armed within one refresh period, ride that exact
         // VSync tick instead of waking off-phase; when idle (or on a slow timer), wake on the next
         // GLib idle pass so burst HID scroll packets coalesce and paint Frame 1 immediately.
-        let armed_on_vsync = frame_hook_due_in.is_some_and(|d| d <= refresh_interval);
-        if !armed_on_vsync {
-            consider(std::time::Duration::ZERO);
-        }
+        consider(std::time::Duration::ZERO);
     }
     #[cfg(feature = "mcp")]
     let mcp_cursor_active = rt.mcp_cursor.is_some();
@@ -1217,11 +1218,16 @@ where
                     primary_refresh_interval(),
                 );
                 if wheel_handled {
-                    let retained_only = !signals_before
-                        && !strata_dom::reactive::has_dirty_signals()
-                        && rt.target_is_retained_canvas3d(px, py);
-                    if retained_only {
-                        rt.mark_viewport_3d_dirty();
+                    let no_signals = !signals_before && !strata_dom::reactive::has_dirty_signals();
+                    let retained_3d = no_signals && rt.target_is_retained_canvas3d(px, py);
+                    let retained_2d = no_signals && strata_dom::has_canvas2d_dirty();
+                    if retained_3d || retained_2d {
+                        if retained_3d {
+                            rt.mark_viewport_3d_dirty();
+                        }
+                        if retained_2d {
+                            rt.mark_canvas2d_dirty();
+                        }
                     } else {
                         needs_rebuild = true;
                     }
@@ -1499,12 +1505,19 @@ where
                     let signals_before = strata_dom::reactive::has_dirty_signals();
                     let is_retained_canvas = rt.target_is_retained_canvas3d(*x, *y);
                     let action = rt.dispatch_pointer_move_action(*x, *y);
-                    let retained_only = action == PointerMoveAction::DomListenerInvoked
-                        && !signals_before
-                        && !strata_dom::reactive::has_dirty_signals()
-                        && is_retained_canvas;
-                    if retained_only {
-                        rt.mark_viewport_3d_dirty();
+                    let no_signals =
+                        !signals_before && !strata_dom::reactive::has_dirty_signals();
+                    let is_dom_invoked = action == PointerMoveAction::DomListenerInvoked;
+                    let retained_3d = is_dom_invoked && no_signals && is_retained_canvas;
+                    let retained_2d =
+                        is_dom_invoked && no_signals && strata_dom::has_canvas2d_dirty();
+                    if retained_3d || retained_2d {
+                        if retained_3d {
+                            rt.mark_viewport_3d_dirty();
+                        }
+                        if retained_2d {
+                            rt.mark_canvas2d_dirty();
+                        }
                     } else if action.needs_rebuild() {
                         needs_rebuild = true;
                     } else if action.needs_redraw() {
@@ -1651,16 +1664,37 @@ where
             eprintln!("[perf] rebuild_trigger: {:?}", event);
         }
 
-        let defer_3d_to_frame_hook = frame_hook_tick.borrow().is_some()
-            && matches!(
-                event,
-                strata_platform::PlatformEvent::MouseMove { .. }
-                    | strata_platform::PlatformEvent::Scroll { .. }
-            );
-        let retained_3d_dirty = !needs_rebuild
-            && !needs_redraw
-            && !defer_3d_to_frame_hook
-            && runtime_event.borrow().poll_retained_3d_dirty();
+        // React / browser-style automatic batching for high-frequency pointer/wheel input:
+        // Raw MouseMove and Scroll bursts (500–1000 Hz) update state/dirty flags immediately
+        // but defer DOM reconciliation, Canvas2D/3D repaints, and GTK queue_draw() to the next
+        // VSync AnimationTick (or discrete event) so high-polling-rate mice never starve the
+        // frame clock with synchronous off-VSync presents.
+        let is_high_freq_pointer_event = matches!(
+            event,
+            strata_platform::PlatformEvent::MouseMove { .. }
+                | strata_platform::PlatformEvent::Scroll { .. }
+        );
+        if is_high_freq_pointer_event {
+            let mut rt = runtime_event.borrow_mut();
+            if needs_rebuild {
+                rt.mark_deferred_rebuild();
+            }
+            if needs_redraw {
+                rt.mark_deferred_redraw();
+            }
+            rt.record_input_dispatch_time(input_start.elapsed());
+            return (false, false);
+        }
+
+        {
+            let (deferred_rebuild, deferred_redraw) =
+                runtime_event.borrow_mut().take_deferred_commit();
+            needs_rebuild |= deferred_rebuild;
+            needs_redraw |= deferred_redraw;
+        }
+
+        let retained_3d_dirty =
+            !needs_rebuild && !needs_redraw && runtime_event.borrow().poll_retained_3d_dirty();
         let canvas_2d_dirty =
             !needs_rebuild && !needs_redraw && runtime_event.borrow().poll_canvas2d_dirty();
 
@@ -1962,7 +1996,40 @@ where
             return redraw;
         }
         if redraw && is_primary && !runtime_dirty.borrow().is_paint_dirty() {
-            let gpu_timings = strata_platform::gtk_present_active_gpu_surface_now_timed();
+            let mut gpu_timings = strata_platform::gtk_present_active_gpu_surface_now_timed();
+            if !gpu_timings.presented
+                && strata_platform::gtk_gpu_2d_enabled()
+                && strata_platform::gtk_gpu_surface_is_active()
+            {
+                let rt = runtime_dirty.borrow();
+                let (w, h) = (rt.viewport_width, rt.viewport_height);
+                #[cfg(feature = "mcp")]
+                let cursor_pair = {
+                    let cursor_tuple = rt
+                        .mcp_cursor
+                        .as_ref()
+                        .map(|c| c as *const strata_platform::McpCursorState);
+                    let theme_ref = cursor_tuple
+                        .map(|_| rt.cursor_theme() as *const strata_platform::CursorTheme);
+                    match (cursor_tuple, theme_ref) {
+                        (Some(c), Some(t)) => Some(unsafe { (&*c, &*t) }),
+                        _ => None,
+                    }
+                };
+                #[cfg(not(feature = "mcp"))]
+                let cursor_pair: strata_platform::CursorOverlay<'_> = None;
+                gpu_timings = strata_platform::try_present_display_list_gpu_timed(
+                    &rt.display_list,
+                    w,
+                    h,
+                    false,
+                    transparent_bg,
+                    cursor_pair,
+                );
+                if gpu_timings.presented {
+                    last_presented_dl_gen_ev.set(rt.display_list_generation());
+                }
+            }
             if gpu_timings.presented {
                 let mut rt = runtime_dirty.borrow_mut();
                 rt.record_raster_time(gpu_timings.raster_2d);
@@ -2178,6 +2245,215 @@ mod tests {
             compute_next_wakeup(&rt, Some(armed_in), false),
             Some(armed_in),
             "Active VSync-paced on_frame tick must be ridden without off-phase Duration::ZERO collision"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn high_freq_mouse_move_burst_coalesces_canvas2d_dirty_to_single_animation_tick() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        reset_component_hooks();
+        let _ = take_dirty_signals();
+        let _ = strata_dom::take_canvas2d_dirty();
+
+        let render_count = Rc::new(Cell::new(0usize));
+        let paint_count = Rc::new(Cell::new(0usize));
+        let move_count = Rc::new(Cell::new(0usize));
+
+        let render_count_view = render_count.clone();
+        let paint_count_view = paint_count.clone();
+        let move_count_view = move_count.clone();
+
+        let config = super::WindowConfig {
+            width: 400,
+            height: 300,
+            ..Default::default()
+        };
+
+        let mut handlers = super::build_gtk_window_handlers(
+            move || {
+                render_count_view.set(render_count_view.get() + 1);
+                let paint_cb = paint_count_view.clone();
+                let move_cb = move_count_view.clone();
+                let paint_handle = strata_render::canvas2d::Canvas2DPaintCallback::new(Rc::new(
+                    move |ctx: &mut strata_render::Canvas2DContext, w, h| {
+                        paint_cb.set(paint_cb.get() + 1);
+                        ctx.fill_rect(0.0, 0.0, w, h);
+                    },
+                ));
+                let canvas_payload: std::sync::Arc<dyn std::any::Any + Send + Sync> = paint_handle;
+                let canvas_node = strata_dom::NodeBlueprint::element(
+                    strata_dom::Tag::Canvas,
+                    vec!["w-[400px] h-[300px]".to_string()],
+                    vec![
+                        strata_dom::Attribute::scene_payload_arc(canvas_payload),
+                        strata_dom::Attribute::EventListener {
+                            event: strata_dom::EventType::MouseMove,
+                            handler: Rc::new(move |_| {
+                                move_cb.set(move_cb.get() + 1);
+                                strata_dom::mark_canvas2d_dirty();
+                            }),
+                        },
+                    ],
+                    Vec::new(),
+                );
+                let root = strata_dom::NodeBlueprint::element(
+                    strata_dom::Tag::Div,
+                    vec!["w-[400px] h-[300px]".to_string()],
+                    Vec::new(),
+                    vec![canvas_node],
+                );
+                strata_dom::View::new(root)
+            },
+            &config,
+            |_ev, _rt| false,
+            None,
+            false,
+        );
+
+        assert_eq!(render_count.get(), 1, "Initial mount must render once");
+        let initial_paints = paint_count.get();
+
+        // Burst 250 high-polling-rate MouseMove events between two AnimationTicks.
+        let mut sync_redraws = 0usize;
+        for i in 0..250 {
+            let ev = strata_platform::PlatformEvent::MouseMove {
+                x: 20.0 + (i % 300) as f32,
+                y: 20.0 + (i % 200) as f32,
+            };
+            if (handlers.on_event)(&ev) {
+                sync_redraws += 1;
+            }
+        }
+
+        assert_eq!(move_count.get(), 250, "All 250 MouseMove handlers must execute");
+        assert_eq!(
+            sync_redraws, 0,
+            "MouseMove burst must produce 0 synchronous off-VSync repaints"
+        );
+        assert_eq!(
+            render_count.get(),
+            1,
+            "Canvas2D MouseMove burst must not trigger DOM rebuilds"
+        );
+        assert_eq!(
+            paint_count.get(),
+            initial_paints,
+            "Canvas2D paint callback must not run off-VSync during MouseMove burst"
+        );
+        assert_eq!(
+            (handlers.next_wakeup)(),
+            Some(Duration::ZERO),
+            "Idle window must schedule next AnimationTick to drain coalesced Canvas2D dirty state"
+        );
+
+        // Next AnimationTick must drain the burst in exactly 1 coalesced RepaintCanvas2D.
+        let tick_redraw = (handlers.on_event)(&strata_platform::PlatformEvent::AnimationTick);
+        assert!(tick_redraw, "AnimationTick must present the coalesced Canvas2D frame");
+        assert_eq!(
+            render_count.get(),
+            1,
+            "Coalesced Canvas2D AnimationTick must still avoid full DOM rebuild"
+        );
+        assert_eq!(
+            paint_count.get(),
+            initial_paints + 1,
+            "AnimationTick must invoke Canvas2D paint callback exactly once for the 250-event burst"
+        );
+        assert_eq!(
+            (handlers.next_wakeup)(),
+            None,
+            "Window must return to idle after draining coalesced Canvas2D tick"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn high_freq_mouse_move_signal_write_batches_rebuild_to_single_animation_tick() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        reset_component_hooks();
+        let _ = take_dirty_signals();
+        let _ = strata_dom::take_canvas2d_dirty();
+
+        let render_count = Rc::new(Cell::new(0usize));
+        let last_seen = Rc::new(Cell::new(0i32));
+        let counter = Signal::new(0i32);
+
+        let render_count_view = render_count.clone();
+        let last_seen_view = last_seen.clone();
+
+        let config = super::WindowConfig {
+            width: 300,
+            height: 200,
+            ..Default::default()
+        };
+
+        let mut handlers = super::build_gtk_window_handlers(
+            move || {
+                let v = counter.get();
+                render_count_view.set(render_count_view.get() + 1);
+                last_seen_view.set(v);
+                let counter_cb = counter.clone();
+                rsx! {
+                    <div
+                        class="w-[300px] h-[200px]"
+                        onmousemove={move |_| {
+                            counter_cb.set(counter_cb.get() + 1);
+                        }}
+                    >
+                        <span>{format!("moves={v}")}</span>
+                    </div>
+                }
+            },
+            &config,
+            |_ev, _rt| false,
+            None,
+            false,
+        );
+
+        assert_eq!(render_count.get(), 1);
+        assert_eq!(last_seen.get(), 0);
+
+        // Burst 250 MouseMove events that each mutate a Signal.
+        let mut sync_redraws = 0usize;
+        for i in 0..250 {
+            let ev = strata_platform::PlatformEvent::MouseMove {
+                x: 10.0 + (i % 200) as f32,
+                y: 10.0 + (i % 100) as f32,
+            };
+            if (handlers.on_event)(&ev) {
+                sync_redraws += 1;
+            }
+        }
+
+        assert_eq!(sync_redraws, 0, "Signal writes inside MouseMove must not redraw off-VSync");
+        assert_eq!(
+            render_count.get(),
+            1,
+            "Signal writes inside MouseMove must defer DOM rebuild until AnimationTick"
+        );
+        assert_eq!(
+            (handlers.next_wakeup)(),
+            Some(Duration::ZERO),
+            "Deferred MouseMove rebuild must arm an AnimationTick"
+        );
+
+        // Next AnimationTick commits all 250 signal updates in a single coalesced rebuild.
+        let tick_redraw = (handlers.on_event)(&strata_platform::PlatformEvent::AnimationTick);
+        assert!(tick_redraw, "AnimationTick must commit the batched rebuild");
+        assert_eq!(
+            render_count.get(),
+            2,
+            "250 MouseMove signal writes must batch into exactly 1 DOM rebuild on AnimationTick"
+        );
+        assert_eq!(
+            last_seen.get(),
+            250,
+            "Batched rebuild must observe the latest signal state (250)"
         );
     }
 }
