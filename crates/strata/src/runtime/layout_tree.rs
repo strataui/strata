@@ -1731,6 +1731,22 @@ impl AppRuntime {
             }
         }
 
+        let mut important_rules: Vec<(
+            u32,
+            strata_style::Specificity,
+            usize,
+            &[strata_style::Declaration],
+        )> = Vec::new();
+        for &entry in matched_base_rules
+            .iter()
+            .chain(matched_interactive_rules.iter())
+        {
+            if entry.3.iter().any(|d| d.important) {
+                important_rules.push(entry);
+            }
+        }
+        important_rules.sort_by_key(|&(l, s, o, _)| (l, s, o));
+
         for &(_, _, _, decls) in &matched_base_rules {
             for decl in decls {
                 if decl.property.starts_with("--") && !decl.important {
@@ -1740,6 +1756,18 @@ impl AppRuntime {
         }
         for decl in &inline_decls {
             if decl.property.starts_with("--") && !decl.important {
+                strata_style::CascadeSolver::apply_declaration(&mut style, decl);
+            }
+        }
+        for &(_, _, _, decls) in &important_rules {
+            for decl in decls {
+                if decl.important && decl.property.starts_with("--") {
+                    strata_style::CascadeSolver::apply_declaration(&mut style, decl);
+                }
+            }
+        }
+        for decl in &inline_decls {
+            if decl.important && decl.property.starts_with("--") {
                 strata_style::CascadeSolver::apply_declaration(&mut style, decl);
             }
         }
@@ -1791,6 +1819,18 @@ impl AppRuntime {
                 }
             }
         }
+        for &(_, _, _, decls) in &important_rules {
+            for decl in decls {
+                if decl.important && decl.property.starts_with("--") {
+                    strata_style::CascadeSolver::apply_declaration(&mut style, decl);
+                }
+            }
+        }
+        for decl in &inline_decls {
+            if decl.important && decl.property.starts_with("--") {
+                strata_style::CascadeSolver::apply_declaration(&mut style, decl);
+            }
+        }
         for &(_, _, _, decls) in &matched_interactive_rules {
             for decl in decls {
                 if !decl.property.starts_with("--") && !decl.important {
@@ -1801,40 +1841,11 @@ impl AppRuntime {
 
         Self::apply_interactive_tailwind_classes(&mut style, classes, &pseudo_state);
 
-        if !matched_base_rules.is_empty() || !matched_interactive_rules.is_empty() {
-            let mut important_rules: Vec<(
-                u32,
-                strata_style::Specificity,
-                usize,
-                &[strata_style::Declaration],
-            )> = Vec::new();
-            for &entry in matched_base_rules
-                .iter()
-                .chain(matched_interactive_rules.iter())
-            {
-                if entry.3.iter().any(|d| d.important) {
-                    important_rules.push(entry);
+        for &(_, _, _, decls) in &important_rules {
+            for decl in decls {
+                if decl.important && !decl.property.starts_with("--") {
+                    strata_style::CascadeSolver::apply_declaration(&mut style, decl);
                 }
-            }
-            important_rules.sort_by_key(|&(l, s, o, _)| (l, s, o));
-            for &(_, _, _, decls) in &important_rules {
-                for decl in decls {
-                    if decl.important && decl.property.starts_with("--") {
-                        strata_style::CascadeSolver::apply_declaration(&mut style, decl);
-                    }
-                }
-            }
-            for &(_, _, _, decls) in &important_rules {
-                for decl in decls {
-                    if decl.important && !decl.property.starts_with("--") {
-                        strata_style::CascadeSolver::apply_declaration(&mut style, decl);
-                    }
-                }
-            }
-        }
-        for decl in &inline_decls {
-            if decl.important && decl.property.starts_with("--") {
-                strata_style::CascadeSolver::apply_declaration(&mut style, decl);
             }
         }
         for decl in &inline_decls {

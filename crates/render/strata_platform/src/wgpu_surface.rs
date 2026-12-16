@@ -22,11 +22,11 @@ fn surface_perf_logging_enabled() -> bool {
 }
 
 /// Maps platform [`PresentMode`] to the best supported [`wgpu::PresentMode`].
-pub fn select_wgpu_present_mode(
+pub fn select_wgpu_present_mode_from_modes(
     desired: PresentMode,
-    caps: &wgpu::SurfaceCapabilities,
+    modes: &[wgpu::PresentMode],
 ) -> wgpu::PresentMode {
-    let has = |m: wgpu::PresentMode| caps.present_modes.contains(&m);
+    let has = |m: wgpu::PresentMode| modes.contains(&m);
     match desired {
         PresentMode::Immediate => {
             if has(wgpu::PresentMode::Immediate) {
@@ -57,6 +57,14 @@ pub fn select_wgpu_present_mode(
         }
         PresentMode::Fifo => wgpu::PresentMode::Fifo,
     }
+}
+
+/// Maps platform [`PresentMode`] to the best supported [`wgpu::PresentMode`].
+pub fn select_wgpu_present_mode(
+    desired: PresentMode,
+    caps: &wgpu::SurfaceCapabilities,
+) -> wgpu::PresentMode {
+    select_wgpu_present_mode_from_modes(desired, &caps.present_modes)
 }
 
 /// Selects the [`wgpu::CompositeAlphaMode`] for a swapchain surface.
@@ -172,6 +180,7 @@ pub struct WgpuWindowPresenter {
     collector: UnifiedGpuCollector,
     last_batch_summary: GpuBatchSummary,
     present_mode: PresentMode,
+    supported_present_modes: Vec<wgpu::PresentMode>,
     scene3d_cache_hits: u64,
     scene3d_cache_misses: u64,
     surface_config: Option<wgpu::SurfaceConfiguration>,
@@ -206,6 +215,7 @@ impl WgpuWindowPresenter {
             collector: UnifiedGpuCollector::new(1280.0, 800.0),
             last_batch_summary: GpuBatchSummary::default(),
             present_mode,
+            supported_present_modes: Vec::new(),
             ui_overlay: None,
             scene3d_cache: None,
             scene3d_cache_hits: 0,
@@ -286,7 +296,9 @@ impl WgpuWindowPresenter {
                 )
             })
             .unwrap_or_else(|| caps.formats[0]);
-        let selected_mode = select_wgpu_present_mode(present_mode, &caps);
+        let supported_present_modes = caps.present_modes.clone();
+        let selected_mode =
+            select_wgpu_present_mode_from_modes(present_mode, &supported_present_modes);
         let alpha_mode = select_wgpu_alpha_mode(transparent, &caps);
 
         let usage = if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -326,6 +338,7 @@ impl WgpuWindowPresenter {
             collector: UnifiedGpuCollector::new(width.max(1) as f32, height.max(1) as f32),
             last_batch_summary: GpuBatchSummary::default(),
             present_mode,
+            supported_present_modes,
             ui_overlay: None,
             scene3d_cache: None,
             scene3d_cache_hits: 0,
@@ -333,6 +346,27 @@ impl WgpuWindowPresenter {
             display_offscreen: None,
             cached_hybrid_frame: None,
         })
+    }
+
+    /// Dynamically reconfigures the swapchain presentation mode if it differs from the
+    /// active mode, returning `true` when `surface.configure` ran.
+    pub fn set_present_mode(&mut self, mode: PresentMode) -> bool {
+        self.present_mode = mode;
+        let (Some(surface), Some(cfg)) = (self.surface.as_ref(), self.surface_config.as_mut()) else {
+            return false;
+        };
+        let new_mode = select_wgpu_present_mode_from_modes(mode, &self.supported_present_modes);
+        if cfg.present_mode == new_mode {
+            return false;
+        }
+        cfg.present_mode = new_mode;
+        cfg.desired_maximum_frame_latency = match new_mode {
+            wgpu::PresentMode::Mailbox => 3,
+            wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync => 1,
+            _ => 2,
+        };
+        surface.configure(self.renderer.device(), cfg);
+        true
     }
 
     /// Configures 3D MSAA sample count (`1` or `4`), returning the active effective sample count.

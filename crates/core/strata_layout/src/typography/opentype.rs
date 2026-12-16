@@ -462,6 +462,25 @@ impl OpenTypeFont {
         self.glyph_advance_em(gid) * font_size
     }
 
+    /// Physical right-most glyph outline bound (`xMax`) in ems from the `glyf` header, if present.
+    ///
+    /// Returns `None` for empty glyphs (e.g. spaces) or non-TrueType fonts.
+    #[inline]
+    pub fn glyph_x_max_em(&self, gid: u16) -> Option<f32> {
+        let (start, end) = self.glyf_byte_range(gid)?;
+        if end.saturating_sub(start) < 10 {
+            return None;
+        }
+        let x_max = read_i16_be(&self.data, start + 6)?;
+        Some(x_max as f32 / self.units_per_em.max(1) as f32)
+    }
+
+    /// Physical right-most glyph outline bound (`xMax`) in CSS pixels for a given font size.
+    #[inline]
+    pub fn glyph_x_max(&self, gid: u16, font_size: f32) -> Option<f32> {
+        self.glyph_x_max_em(gid).map(|em| em * font_size)
+    }
+
     /// Computes advance width in CSS pixels for a character.
     #[inline]
     pub fn char_advance(&self, c: char, font_size: f32) -> f32 {

@@ -286,6 +286,7 @@ pub unsafe extern "C" fn strata_runtime_tick(
         let scroll_dirty = rt.poll_smooth_scroll();
         let caret_dirty = rt.poll_caret_blink();
         let tooltip_dirty = rt.poll_hover_tooltip();
+        let dom_timers_dirty = rt.poll_dom_timers();
         let timers_dirty = strata::js::web::tick_timers() > 0;
 
         let dirty = ffi_dirty
@@ -295,6 +296,7 @@ pub unsafe extern "C" fn strata_runtime_tick(
             || scroll_dirty
             || caret_dirty
             || tooltip_dirty
+            || dom_timers_dirty
             || timers_dirty
             || rt.is_paint_dirty();
         if dirty {

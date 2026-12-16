@@ -190,8 +190,9 @@ pub struct AppRuntime {
     /// Hierarchical index path of the currently focused element node.
     pub current_focus_path: Option<Vec<usize>>,
     /// Tracks the last printable character consumed by a DOM `KeyDown` listener on a non-`<input>`
-    /// focus target so an immediately following OS `ReceivedCharacter` duplicate is suppressed.
-    pub(crate) last_dom_keydown_consumed_char: Option<(char, std::time::Instant)>,
+    /// focus target along with its physical key event ID so a trailing OS `ReceivedCharacter`
+    /// duplicate for the same physical key event is suppressed.
+    pub(crate) last_dom_keydown_consumed_char: Option<(char, u64)>,
     /// Whether pointer primary button is currently held down.
     pub is_mouse_down: bool,
     /// Whether dark mode is active for theme-dependent utility styling.
@@ -704,30 +705,59 @@ impl AppRuntime {
     pub fn freeze_clock(&mut self) -> std::time::Instant {
         let now = self.now();
         self.manual_clock = Some(now);
+        strata_dom::timers::set_timer_clock(self.manual_clock);
         now
     }
 
     /// Freezes the runtime clock at `runtime_start_epoch` (`now_ms() == 0.0`).
     pub fn freeze_clock_at_epoch(&mut self) -> std::time::Instant {
         self.manual_clock = Some(self.runtime_start_epoch);
+        strata_dom::timers::set_timer_clock(self.manual_clock);
         self.runtime_start_epoch
     }
 
     /// Sets the deterministic virtual clock to an explicit monotonic `Instant`.
     pub fn set_clock(&mut self, instant: std::time::Instant) {
         self.manual_clock = Some(instant);
+        strata_dom::timers::set_timer_clock(self.manual_clock);
     }
 
     /// Advances the virtual clock by `dt`, implicitly freezing from live time if currently unfrozen.
     pub fn advance_clock(&mut self, dt: std::time::Duration) -> std::time::Instant {
         let next = self.now() + dt;
         self.manual_clock = Some(next);
+        strata_dom::timers::set_timer_clock(self.manual_clock);
         next
     }
 
     /// Restores live wall-clock timing (`Instant::now()`).
     pub fn use_live_clock(&mut self) {
         self.manual_clock = None;
+        strata_dom::timers::set_timer_clock(None);
+    }
+
+    /// Returns the remaining duration until the next scheduled DOM timer is due.
+    #[inline]
+    pub fn next_dom_timer_due_in(&self) -> Option<std::time::Duration> {
+        strata_dom::timers::next_dom_timer_due_in(self.now())
+    }
+
+    /// Polls scheduled DOM timers against `self.now()`, returning `true` if any fired or dirtied signals.
+    pub fn poll_dom_timers(&mut self) -> bool {
+        let now = self.now();
+        self.poll_dom_timers_at(now)
+    }
+
+    /// Polls scheduled DOM timers against an explicit timestamp `now`.
+    pub fn poll_dom_timers_at(&mut self, now: std::time::Instant) -> bool {
+        strata_dom::timers::set_timer_clock(self.manual_clock);
+        let fired = strata_dom::timers::poll_dom_timers_at(now);
+        if fired > 0 {
+            self.paint_dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Applies runtime-relevant preferences from a [`WindowConfig`] (such as native hover
@@ -1839,6 +1869,47 @@ impl AppRuntime {
         } else {
             false
         }
+    }
+
+    /// Returns `true` when keyboard focus currently resides in a text input, `<textarea>`,
+    /// `contenteditable` element, or code editor widget (`role="textbox"` / `data-strata-code-editor="true"`).
+    pub fn is_text_input_focused(&self) -> bool {
+        if self.active_focus.is_some() {
+            return true;
+        }
+        let Some(ref path) = self.current_focus_path else {
+            return false;
+        };
+        let Some(bp) = Self::find_blueprint_at_path(&self.root_blueprint, path) else {
+            return false;
+        };
+        if let NodeBlueprint::Element {
+            tag, attributes, ..
+        } = bp
+        {
+            if matches!(tag, Tag::Input | Tag::Textarea) {
+                return true;
+            }
+            for attr in attributes {
+                if let strata_dom::Attribute::Property { key, value } = attr {
+                    if (key == "role" && value.eq_ignore_ascii_case("textbox"))
+                        || (key == "data-strata-code-editor"
+                            && !matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "false" | "0" | "no" | "off"
+                            ))
+                        || (key.eq_ignore_ascii_case("contenteditable")
+                            && !matches!(
+                                value.to_ascii_lowercase().as_str(),
+                                "false" | "0" | "no" | "off"
+                            ))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Clears and rebuilds the spatial acceleration index.
@@ -3456,6 +3527,7 @@ impl AppRuntime {
     /// Processes an incoming platform event, updating viewport/scale or dispatching synthetic events.
     /// Returns true if a dirty layout or presentation redraw was triggered.
     pub fn step_event(&mut self, event: &PlatformEvent) -> bool {
+        strata_dom::timers::set_timer_clock(self.manual_clock);
         let input_start = std::time::Instant::now();
         #[cfg(feature = "devtools")]
         if let Some(ref mut dt) = self.devtools {
@@ -3543,7 +3615,12 @@ impl AppRuntime {
                 let anim_changed = self.poll_animations();
                 let caret_changed = self.poll_caret_blink();
                 let tooltip_changed = self.poll_hover_tooltip();
-                scroll_changed || anim_changed || caret_changed || tooltip_changed
+                let dom_timers_changed = self.poll_dom_timers();
+                scroll_changed
+                    || anim_changed
+                    || caret_changed
+                    || tooltip_changed
+                    || dom_timers_changed
             }
             PlatformEvent::MouseMove { x, y } => {
                 self.last_mouse_pos = (*x, *y);

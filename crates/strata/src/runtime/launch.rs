@@ -341,6 +341,9 @@ pub(crate) fn compute_next_wakeup(
     if let Some(d) = rt.next_hover_tooltip_due_in() {
         consider(d);
     }
+    if let Some(d) = rt.next_dom_timer_due_in() {
+        consider(d);
+    }
     if (strata_dom::reactive::has_dirty_signals() || strata_dom::has_pending_focus_commands())
         && !(rt.has_pending_deferred_commit() && armed_on_vsync)
     {
@@ -1244,6 +1247,7 @@ where
                 let anim_changed = rt.poll_animations();
                 let caret_changed = rt.poll_caret_blink();
                 let tooltip_changed = rt.poll_hover_tooltip();
+                let dom_timers_fired = rt.poll_dom_timers();
                 #[cfg(feature = "mcp")]
                 let mcp_changed = if let Some(ref mut c) = rt.mcp_cursor {
                     c.poll_tick()
@@ -1262,7 +1266,10 @@ where
                 {
                     needs_redraw = true;
                 }
-                if strata_js::web::tick_timers() > 0 {
+                if strata_js::web::tick_timers() > 0
+                    || dom_timers_fired
+                    || strata_dom::reactive::has_dirty_signals()
+                {
                     needs_rebuild = true;
                     needs_redraw = true;
                 }
@@ -1858,6 +1865,9 @@ where
     };
 
     let perf_launch = perf_logging_enabled();
+    let base_present_mode = config.present_mode;
+    let text_input_present_mode = config.text_input_present_mode;
+    let last_text_input_focused = std::rc::Rc::new(std::cell::Cell::new(false));
     let configured_vsync_blocking = matches!(
         config.present_mode,
         strata_platform::PresentMode::Fifo | strata_platform::PresentMode::FifoRelaxed
@@ -1872,6 +1882,17 @@ where
             None
         };
         let (redraw, paint_dirty) = on_event_inner(event);
+        if let Some(low_latency_mode) = text_input_present_mode {
+            let focused = runtime_dirty.borrow().is_text_input_focused();
+            if focused != last_text_input_focused.get() {
+                last_text_input_focused.set(focused);
+                strata_platform::gtk_set_present_mode(if focused {
+                    low_latency_mode
+                } else {
+                    base_present_mode
+                });
+            }
+        }
         let t_after_inner = t_ev_start.map(|_| std::time::Instant::now());
         let dl_gen_advanced = {
             let rt = runtime_dirty.borrow();

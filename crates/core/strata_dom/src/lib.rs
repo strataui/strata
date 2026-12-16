@@ -49,6 +49,7 @@ pub mod portal;
 pub mod reactive;
 pub mod spring;
 pub mod text_input;
+pub mod timers;
 
 pub use classes::{
     standard_class_index, ClassBitmask, ClassIter, ClassList, IntoClassList, STANDARD_CLASSES,
@@ -66,7 +67,7 @@ pub use ir::{
 };
 pub use portal::{
     create_anchored_portal, create_context_menu_portal, create_dropdown_portal, create_portal,
-    AnchorPlacement, Portal, PortalBuilder,
+    create_tooltip_portal, AnchorPlacement, Portal, PortalBuilder,
 };
 pub use reactive::{
     batch, clear_hmr_signals, clear_persistent_signals, create_context, create_signal,
@@ -83,6 +84,10 @@ pub use reactive::{
 pub use spring::{SpringConfig, SpringSignal};
 pub use strata_primitives::EntityId;
 pub use text_input::{InputKey, InputKeyResult, InputModifiers, TextInputState};
+pub use timers::{
+    cancel_timeout, clear_dom_timers, next_dom_timer_due_in, pending_dom_timer_count,
+    poll_dom_timers_at, schedule_timeout, set_timer_clock, TimerId,
+};
 
 /// Ergonomic conversion into `Option<String>` for `#[component]` builder setters.
 ///

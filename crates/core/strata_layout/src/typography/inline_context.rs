@@ -587,6 +587,106 @@ impl InlineFormattingContext {
         }
     }
 
+    /// Computes the continuous width of a candidate line (`line_tokens` followed by `candidate`),
+    /// measuring contiguous same-item, same-style text runs as single strings so per-token
+    /// rounding (`ceil()` / ink bounds) never causes a line to wrap narrower than intrinsic
+    /// `max-content` sizing.
+    fn measure_continuous_line_width(
+        line_tokens: &[InlineToken],
+        candidate: &[InlineToken],
+    ) -> f32 {
+        let mut total = 0.0f32;
+        let all_len = line_tokens.len() + candidate.len();
+        let token_at = |i: usize| -> &InlineToken {
+            if i < line_tokens.len() {
+                &line_tokens[i]
+            } else {
+                &candidate[i - line_tokens.len()]
+            }
+        };
+
+        let mut i = 0;
+        while i < all_len {
+            let tok = token_at(i);
+            if tok.atomic.is_some() {
+                total += tok.width;
+                i += 1;
+                continue;
+            }
+            let target_item = tok.item_index;
+            let target_style = &tok.style;
+            let run_start = i;
+            let mut sum_width = tok.width;
+            i += 1;
+            while i < all_len {
+                let next = token_at(i);
+                if next.atomic.is_some()
+                    || next.item_index != target_item
+                    || next.style != *target_style
+                {
+                    break;
+                }
+                sum_width += next.width;
+                i += 1;
+            }
+            if i - run_start == 1 {
+                total += sum_width;
+                continue;
+            }
+            let mut merged = String::new();
+            for j in run_start..i {
+                merged.push_str(&token_at(j).text);
+            }
+            let measured = if crate::text::get_family_styled_text_measurer().is_some() {
+                crate::text::measure_text_bounds_styled_with_family(
+                    &merged,
+                    target_style.font_size,
+                    1.0,
+                    None,
+                    target_style.is_monospace,
+                    target_style.font_family,
+                    target_style.font_weight,
+                    target_style.font_style,
+                )
+                .0
+            } else if crate::text::get_family_text_measurer().is_some() {
+                crate::text::measure_text_bounds_with_family(
+                    &merged,
+                    target_style.font_size,
+                    1.0,
+                    None,
+                    target_style.is_monospace,
+                    target_style.font_family,
+                )
+                .0
+            } else if let Some(styled_measurer) = crate::text::get_styled_text_measurer() {
+                styled_measurer(
+                    &merged,
+                    target_style.font_size,
+                    1.0,
+                    None,
+                    target_style.is_monospace,
+                    target_style.font_weight,
+                    target_style.font_style,
+                )
+                .0
+            } else if crate::text::get_text_measurer().is_some() {
+                crate::text::measure_text_bounds_ext(
+                    &merged,
+                    target_style.font_size,
+                    1.0,
+                    None,
+                    target_style.is_monospace,
+                )
+                .0
+            } else {
+                sum_width
+            };
+            total += if measured > 0.0 { measured } else { sum_width };
+        }
+        total
+    }
+
     /// Lays out a heterogeneous stream of inline phrasing items (text runs, atomic boxes, hard breaks).
     pub fn layout_inline_stream(
         &self,
@@ -895,14 +995,22 @@ impl InlineFormattingContext {
                 let cluster_width: f32 =
                     tokens[token_idx..cluster_end].iter().map(|t| t.width).sum();
 
+                let mut candidate_line_width = line_width + cluster_width;
                 if allows_soft_wrap
                     && !line_tokens.is_empty()
-                    && (line_width + cluster_width > opp.available_width + 0.5)
+                    && (candidate_line_width > opp.available_width + 0.5)
                     && line_tokens
                         .last()
                         .is_none_or(|prev| can_break_between(prev, tok))
                 {
-                    break;
+                    let continuous_w = Self::measure_continuous_line_width(
+                        &line_tokens,
+                        &tokens[token_idx..cluster_end],
+                    );
+                    if continuous_w > opp.available_width + 0.5 {
+                        break;
+                    }
+                    candidate_line_width = continuous_w;
                 }
 
                 // If line is empty and unbreakable cluster exceeds available_width:
@@ -920,8 +1028,8 @@ impl InlineFormattingContext {
                     }
                 }
 
+                line_width = candidate_line_width;
                 for tok in &tokens[token_idx..cluster_end] {
-                    line_width += tok.width;
                     line_tokens.push(tok.clone());
                 }
                 token_idx = cluster_end;

@@ -599,3 +599,34 @@ where
         .root;
     View::new(NodeBlueprint::Fragment(vec![backdrop, anchored_menu]))
 }
+
+/// Convenience helper for rendering a non-blocking, viewport-clamped Top-Layer tooltip anchored to
+/// `anchor_id` with automatic axis flipping and zero layout shift.
+pub fn create_tooltip_portal(
+    anchor_id: impl Into<String>,
+    placement: impl Into<AnchorPlacement>,
+    offset: f32,
+    tooltip_id: impl Into<String>,
+    content: impl IntoNodeBlueprint,
+) -> View {
+    let tooltip_id = tooltip_id.into();
+    let mut portal = Portal::builder()
+        .id(tooltip_id)
+        .anchor(anchor_id.into())
+        .placement(placement)
+        .offset(offset)
+        .flip(true)
+        .shift(true)
+        .padding(8.0)
+        .class("pointer-events-none")
+        .children(vec![content.into_node_blueprint()])
+        .build();
+    if let NodeBlueprint::Element {
+        ref mut attributes, ..
+    } = portal.root
+    {
+        attributes.push(Attribute::property("role", "tooltip"));
+        attributes.push(Attribute::property("data-portal-tooltip", "true"));
+    }
+    portal
+}

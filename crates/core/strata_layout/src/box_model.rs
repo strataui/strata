@@ -1528,13 +1528,16 @@ fn measure_block_leaf_inline_or_text(
         (res.total_width, res.total_height)
     } else if let Some(ref text) = node.text {
         let is_mono = crate::text::is_monospace_family(node.style.font_family);
-        crate::text::measure_text_bounds_with_white_space(
+        crate::text::measure_text_bounds_with_white_space_styled(
             text,
             node.style.font_size,
             node.style.line_height,
             Some(text_avail_w),
             is_mono,
             node.style.white_space,
+            node.style.font_family,
+            node.style.font_weight,
+            node.style.font_style,
         )
     } else {
         (0.0, 0.0)

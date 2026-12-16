@@ -171,7 +171,8 @@ pub use gtk_window::{
     cairo_rounded_rect, cairo_rounded_rect_radii, gtk_active_msaa_samples,
     gtk_active_present_mode_is_vsync, gtk_active_window_id, gtk_begin_window_drag,
     gtk_begin_window_drag_by_id, gtk_close, gtk_close_window, gtk_current_modifiers,
-    gtk_destroy_gpu_state, gtk_focus_window, gtk_focus_window_by_id, gtk_get_clipboard_text,
+    gtk_current_physical_key_event_id, gtk_destroy_gpu_state, gtk_focus_window,
+    gtk_focus_window_by_id, gtk_get_clipboard_text,
     gtk_gpu_2d_enabled, gtk_gpu_surface_is_active, gtk_is_closing, gtk_is_fullscreen,
     gtk_is_maximized, gtk_is_window_fullscreen, gtk_is_window_maximized, gtk_last_gpu_telemetry,
     gtk_last_tile_cache_stats, gtk_live_window_count, gtk_minimize, gtk_minimize_window,
@@ -180,7 +181,7 @@ pub use gtk_window::{
     gtk_primary_refresh_interval, gtk_reset_ime, gtk_set_clipboard_text, gtk_set_cursor,
     gtk_set_gpu_2d_enabled, gtk_set_ime_cursor_location, gtk_set_ime_surrounding_text,
     gtk_set_pending_cairo_damage, gtk_set_pending_overlay_damage, gtk_set_pending_scroll_blit,
-    gtk_set_title, gtk_set_window_title, gtk_spawn_secondary_window,
+    gtk_set_present_mode, gtk_set_title, gtk_set_window_title, gtk_spawn_secondary_window,
     gtk_take_scroll_is_continuous, gtk_take_scroll_pointer_pos, gtk_toggle_fullscreen,
     gtk_toggle_maximize, gtk_toggle_maximize_window, gtk_toggle_window_fullscreen, gtk_warp_cursor,
     init_pango_text_measurement, launch_gtk_window, launch_gtk_window_with_config,
@@ -397,6 +398,27 @@ pub fn gtk_notify_all_windows_dirty() {
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_is_maximized() -> bool {
     native_controls::is_active_window_maximized()
+}
+
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_current_physical_key_event_id() -> u64 {
+    0
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_set_present_mode(_mode: crate::surface::PresentMode) {}
+
+/// Returns the active non-zero physical key event sequence ID while inside a physical platform
+/// key press dispatch, or `0` outside physical key event dispatch.
+#[inline]
+pub fn current_physical_key_event_id() -> u64 {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        gtk_current_physical_key_event_id()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+    {
+        0
+    }
 }
 
 /// Returns live keyboard modifier state across Linux (GTK / X11 / Wayland), Windows, and macOS.

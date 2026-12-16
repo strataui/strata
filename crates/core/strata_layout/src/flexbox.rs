@@ -528,13 +528,16 @@ pub fn solve_flexbox_with_definite_cross_guarded(
 
         if let Some(ref text_str) = child.text {
             if inner_width > 0.0 && child_w > inner_width {
-                let (_, wrapped_h) = crate::text::measure_text_bounds_with_white_space(
+                let (_, wrapped_h) = crate::text::measure_text_bounds_with_white_space_styled(
                     text_str,
                     child.style.font_size,
                     child.style.line_height,
                     Some(inner_width),
                     crate::text::is_monospace_family(child.style.font_family),
                     child.style.white_space,
+                    child.style.font_family,
+                    child.style.font_weight,
+                    child.style.font_style,
                 );
                 child_w = inner_width;
                 child_h = wrapped_h;
@@ -1129,18 +1132,22 @@ pub fn solve_flexbox_with_definite_cross_guarded(
                                 - child.style.border_width.left
                                 - child.style.border_width.right)
                                 .max(0.0);
-                            let (_, text_h) = crate::text::measure_text_bounds_with_white_space(
-                                text_str,
-                                child.style.font_size,
-                                child.style.line_height,
-                                if content_w > 0.0 {
-                                    Some(content_w)
-                                } else {
-                                    None
-                                },
-                                crate::text::is_monospace_family(child.style.font_family),
-                                child.style.white_space,
-                            );
+                            let (_, text_h) =
+                                crate::text::measure_text_bounds_with_white_space_styled(
+                                    text_str,
+                                    child.style.font_size,
+                                    child.style.line_height,
+                                    if content_w > 0.0 {
+                                        Some(content_w)
+                                    } else {
+                                        None
+                                    },
+                                    crate::text::is_monospace_family(child.style.font_family),
+                                    child.style.white_space,
+                                    child.style.font_family,
+                                    child.style.font_weight,
+                                    child.style.font_style,
+                                );
                             res_h = text_h
                                 + child.style.padding.top
                                 + child.style.padding.bottom

@@ -472,7 +472,7 @@ impl AppRuntime {
             return false;
         }
         if value.starts_with('[') {
-            if value.starts_with("[length:") {
+            if value.starts_with("[length:") || value.contains("var(") {
                 return false;
             }
             return value.contains('#')
@@ -480,8 +480,10 @@ impl AppRuntime {
                 || value.contains("hsl")
                 || value.contains("oklch")
                 || value.contains("color(")
-                || value.contains("color:")
-                || value.contains("var(");
+                || value.contains("color:");
+        }
+        if value.starts_with("(--") {
+            return false;
         }
         true
     }
@@ -495,7 +497,7 @@ impl AppRuntime {
             }
         }
         if value.starts_with('[') {
-            if value.starts_with("[length:") {
+            if value.starts_with("[length:") || value.contains("var(") {
                 return false;
             }
             return value.contains('#')
@@ -503,8 +505,10 @@ impl AppRuntime {
                 || value.contains("hsl")
                 || value.contains("oklch")
                 || value.contains("color(")
-                || value.contains("color:")
-                || value.contains("var(");
+                || value.contains("color:");
+        }
+        if value.starts_with("(--") {
+            return false;
         }
         if matches!(value, "transparent" | "current" | "black" | "white") {
             return true;

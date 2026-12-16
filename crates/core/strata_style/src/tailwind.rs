@@ -101,8 +101,32 @@ impl TailwindEngine {
 
     /// Applies a single, non-modified Tailwind class to `ComputedStyle`.
     pub fn apply_class(style: &mut ComputedStyle, class: &str) {
-        let resolved_class_cow = expand_arbitrary_vars_in_class(class, style);
-        let class = resolved_class_cow.as_ref();
+        let (resolved_class_cow, expanded_var) = expand_arbitrary_vars_in_class_tracked(class, style);
+        Self::apply_class_inner(style, resolved_class_cow.as_ref(), !expanded_var);
+    }
+
+    fn apply_class_inner(style: &mut ComputedStyle, class: &str, allow_underscore_space: bool) {
+        // 0. Arbitrary CSS Property / Custom Property Token: `[prop:value]` or `[--var:value]`
+        if let Some(inner) = extract_bracket_content(class) {
+            if let Some((prop, raw_val)) = split_first_colon_outside_parens(inner) {
+                let prop = prop.trim();
+                let val_trimmed = raw_val.trim();
+                if !prop.is_empty() && !prop.contains(char::is_whitespace) {
+                    let value = if allow_underscore_space {
+                        replace_tailwind_underscores(val_trimmed)
+                    } else {
+                        val_trimmed.to_string()
+                    };
+                    let decl = crate::parser::Declaration {
+                        property: prop.to_string(),
+                        value,
+                        important: false,
+                    };
+                    crate::cascade::CascadeSolver::apply_declaration(style, &decl);
+                    return;
+                }
+            }
+        }
 
         // 1. Display & Layout Mode
         match class {
@@ -410,7 +434,11 @@ impl TailwindEngine {
                 return;
             }
             if let Some(raw) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let decoded = raw.replace('_', " ");
+                let decoded = if allow_underscore_space {
+                    raw.replace('_', " ")
+                } else {
+                    raw.to_string()
+                };
                 let tracks = crate::parser::parse_grid_tracks(&decoded);
                 if !tracks.is_empty() {
                     style.grid_template_columns = tracks;
@@ -424,7 +452,11 @@ impl TailwindEngine {
                 return;
             }
             if let Some(raw) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let decoded = raw.replace('_', " ");
+                let decoded = if allow_underscore_space {
+                    raw.replace('_', " ")
+                } else {
+                    raw.to_string()
+                };
                 let tracks = crate::parser::parse_grid_tracks(&decoded);
                 if !tracks.is_empty() {
                     style.grid_template_rows = tracks;
@@ -703,7 +735,23 @@ impl TailwindEngine {
                 return;
             }
             if let Some(inner) = extract_bracket_content(rest) {
-                let normalized = replace_tailwind_underscores(inner.trim());
+                let trimmed = inner.trim();
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("transparent")
+                {
+                    style.background_color = Some(Color::TRANSPARENT);
+                    style.background_gradient = None;
+                    return;
+                }
+                if trimmed.eq_ignore_ascii_case("currentColor") {
+                    style.background_color = Some(style.color);
+                    style.background_gradient = None;
+                    return;
+                }
+                let normalized = if allow_underscore_space {
+                    std::borrow::Cow::Owned(replace_tailwind_underscores(trimmed))
+                } else {
+                    std::borrow::Cow::Borrowed(trimmed)
+                };
                 if normalized.contains("gradient(") {
                     if let Some(grad) = crate::parser::parse_gradient(&normalized) {
                         style.background_gradient = Some(grad);
@@ -712,8 +760,14 @@ impl TailwindEngine {
                 }
             }
             let (color_part, opacity) = split_opacity(rest);
-            if let Some(c) = lookup_color_or_arbitrary(color_part, opacity) {
+            if let Some(c) = lookup_color_or_arbitrary_opt(
+                color_part,
+                opacity,
+                allow_underscore_space,
+                Some(style.color),
+            ) {
                 style.background_color = Some(c);
+                style.background_gradient = None;
                 return;
             }
         }
@@ -725,30 +779,64 @@ impl TailwindEngine {
             if rest == "current" {
                 return;
             }
-            if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if let Some(inner) = extract_bracket_content(rest) {
                 let inner_trimmed = inner.trim();
                 let explicit_color = inner_trimmed.strip_prefix("color:");
                 let length_candidate = inner_trimmed
                     .strip_prefix("length:")
-                    .unwrap_or(inner_trimmed);
+                    .unwrap_or(inner_trimmed)
+                    .trim();
                 if explicit_color.is_none() {
                     if let Some(px_str) = length_candidate.strip_suffix("px") {
                         if let Ok(px) = px_str.trim().parse::<f32>() {
-                            style.font_size = px;
-                            style.line_height = 1.35;
-                            return;
+                            if px.is_finite() {
+                                style.font_size = px;
+                                style.line_height = 1.35;
+                                return;
+                            }
                         }
                     } else if let Some(rem_str) = length_candidate.strip_suffix("rem") {
                         if let Ok(rem) = rem_str.trim().parse::<f32>() {
-                            style.font_size = rem * 16.0;
-                            style.line_height = 1.35;
-                            return;
+                            if rem.is_finite() {
+                                style.font_size = rem * style.root_font_size;
+                                style.line_height = 1.35;
+                                return;
+                            }
+                        }
+                    } else if let Some(em_str) = length_candidate.strip_suffix("em") {
+                        if let Ok(em) = em_str.trim().parse::<f32>() {
+                            if em.is_finite() {
+                                style.font_size = em * style.font_size;
+                                style.line_height = 1.35;
+                                return;
+                            }
+                        }
+                    } else if let Some(pct_str) = length_candidate.strip_suffix('%') {
+                        if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                            if pct.is_finite() {
+                                style.font_size = style.font_size * (pct / 100.0);
+                                style.line_height = 1.35;
+                                return;
+                            }
+                        }
+                    } else if let Some(pt_str) = length_candidate.strip_suffix("pt") {
+                        if let Ok(pt) = pt_str.trim().parse::<f32>() {
+                            if pt.is_finite() {
+                                style.font_size = pt * (96.0 / 72.0);
+                                style.line_height = 1.35;
+                                return;
+                            }
                         }
                     }
                 }
             }
             let (color_part, opacity) = split_opacity(rest);
-            if let Some(c) = lookup_color_or_arbitrary(color_part, opacity) {
+            if let Some(c) = lookup_color_or_arbitrary_opt(
+                color_part,
+                opacity,
+                allow_underscore_space,
+                Some(style.color),
+            ) {
                 style.color = c;
                 return;
             }
@@ -783,11 +871,11 @@ impl TailwindEngine {
                     ) {
                         if rest.starts_with("t-[") {
                             style.border_width.top = px;
-                        } else if rest.starts_with("r-[") {
+                        } else if rest.starts_with("r-[") || rest.starts_with("e-[") {
                             style.border_width.right = px;
                         } else if rest.starts_with("b-[") {
                             style.border_width.bottom = px;
-                        } else if rest.starts_with("l-[") {
+                        } else if rest.starts_with("l-[") || rest.starts_with("s-[") {
                             style.border_width.left = px;
                         } else if rest.starts_with("x-[") {
                             style.border_width.left = px;
@@ -803,7 +891,12 @@ impl TailwindEngine {
                 }
             }
             let (color_part, opacity) = split_opacity(color_rest);
-            if let Some(c) = lookup_color_or_arbitrary(color_part, opacity) {
+            if let Some(c) = lookup_color_or_arbitrary_opt(
+                color_part,
+                opacity,
+                allow_underscore_space,
+                Some(style.color),
+            ) {
                 style.border_color = Some(c);
                 return;
             }
@@ -1369,17 +1462,28 @@ impl TailwindEngine {
             }
         }
 
-        // 9. Opacity & Shadows
+        // 9. Opacity, Shadows, Rings, & Outlines
         if let Some(rest) = class.strip_prefix("opacity-") {
-            let num_str = extract_bracket_content(rest).unwrap_or(rest);
+            let bracketed = extract_bracket_content(rest);
+            let num_str = bracketed.unwrap_or(rest).trim();
+            if let Some(pct_str) = num_str.strip_suffix('%') {
+                if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                    if pct.is_finite() {
+                        style.opacity = (pct / 100.0).clamp(0.0, 1.0);
+                        return;
+                    }
+                }
+            }
             if let Ok(val) = num_str.parse::<f32>() {
-                let op = if extract_bracket_content(rest).is_some() && val <= 1.0 {
-                    val
-                } else {
-                    val / 100.0
-                };
-                style.opacity = op.clamp(0.0, 1.0);
-                return;
+                if val.is_finite() {
+                    let op = if bracketed.is_some() && val <= 1.0 {
+                        val
+                    } else {
+                        val / 100.0
+                    };
+                    style.opacity = op.clamp(0.0, 1.0);
+                    return;
+                }
             }
         }
         match class {
@@ -1392,6 +1496,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 13),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow" => {
@@ -1403,6 +1508,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 26),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-md" => {
@@ -1414,6 +1520,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 26),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-lg" => {
@@ -1425,6 +1532,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 26),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-xl" => {
@@ -1436,6 +1544,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 26),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-2xl" => {
@@ -1447,6 +1556,7 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 64),
                     inset: false,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-inner" => {
@@ -1458,27 +1568,41 @@ impl TailwindEngine {
                     color: Color::new(0, 0, 0, 15),
                     inset: true,
                 }];
+                append_current_ring_shadows(style);
                 return;
             }
             "shadow-none" => {
                 style.box_shadow.clear();
+                append_current_ring_shadows(style);
                 return;
             }
             _ => {}
         }
         if let Some(rest) = class.strip_prefix("shadow-") {
             if let Some(inner) = extract_bracket_content(rest) {
-                let normalized = replace_tailwind_underscores(inner.trim());
+                let normalized = if allow_underscore_space {
+                    std::borrow::Cow::Owned(replace_tailwind_underscores(inner.trim()))
+                } else {
+                    std::borrow::Cow::Borrowed(inner.trim())
+                };
                 if normalized.eq_ignore_ascii_case("none") {
                     style.box_shadow.clear();
+                    append_current_ring_shadows(style);
                     return;
                 }
                 let parsed = crate::parser::parse_box_shadow(&normalized);
                 if !parsed.is_empty() {
                     style.box_shadow = parsed;
+                    append_current_ring_shadows(style);
                     return;
                 }
             }
+        }
+        if apply_ring_utility(style, class, allow_underscore_space) {
+            return;
+        }
+        if apply_outline_utility(style, class, allow_underscore_space) {
+            return;
         }
 
         // 10. Positioning & Insets
@@ -2066,7 +2190,11 @@ impl TailwindEngine {
         }
         if let Some(rest) = class.strip_prefix("animate-") {
             if let Some(inner) = extract_bracket_content(rest) {
-                let normalized = inner.replace('_', " ");
+                let normalized = if allow_underscore_space {
+                    std::borrow::Cow::Owned(inner.replace('_', " "))
+                } else {
+                    std::borrow::Cow::Borrowed(inner)
+                };
                 let parsed = crate::parser::parse_animations(&normalized);
                 if !parsed.is_empty() {
                     style.animations = parsed;
@@ -2377,11 +2505,15 @@ impl TailwindEngine {
         }
 
         // 7. Visual Effects: Blend modes, Isolation, Filters, and Backdrop Filters
-        if resolve_visual_effects(class, style) {}
+        if resolve_visual_effects(class, style, allow_underscore_space) {}
     }
 }
 
-fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
+fn resolve_visual_effects(
+    class: &str,
+    style: &mut ComputedStyle,
+    allow_underscore_space: bool,
+) -> bool {
     // 1. Isolation
     if class == "isolate" {
         style.isolation = Isolation::Isolate;
@@ -2450,7 +2582,7 @@ fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
     }
     if let Some(rest) = class.strip_prefix("blur-[") {
         if let Some(inner) = rest.strip_suffix(']') {
-            if let Some(px) = resolve_pixel_length(inner) {
+            if let Some(px) = resolve_arbitrary_px(inner) {
                 add_filter_op(&mut style.filter, crate::effects::FilterOp::Blur(px));
                 return true;
             }
@@ -2473,7 +2605,7 @@ fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
             "200" => Some(2.0),
             other => {
                 if let Some(inner) = extract_bracket_content(other) {
-                    inner.parse::<f32>().ok().filter(|f| f.is_finite())
+                    parse_fraction_or_percent(inner)
                 } else {
                     None
                 }
@@ -2497,7 +2629,7 @@ fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
             "200" => Some(2.0),
             other => {
                 if let Some(inner) = extract_bracket_content(other) {
-                    inner.parse::<f32>().ok().filter(|f| f.is_finite())
+                    parse_fraction_or_percent(inner)
                 } else {
                     None
                 }
@@ -2608,7 +2740,7 @@ fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
     }
     if let Some(rest) = class.strip_prefix("backdrop-blur-[") {
         if let Some(inner) = rest.strip_suffix(']') {
-            if let Some(px) = resolve_pixel_length(inner) {
+            if let Some(px) = resolve_arbitrary_px(inner) {
                 add_filter_op(
                     &mut style.backdrop_filter,
                     crate::effects::FilterOp::Blur(px),
@@ -2621,7 +2753,11 @@ fn resolve_visual_effects(class: &str, style: &mut ComputedStyle) -> bool {
     // 11. Arbitrary clip-path
     if let Some(rest) = class.strip_prefix("clip-path-[") {
         if let Some(inner) = rest.strip_suffix(']') {
-            let normalized = inner.replace('_', " ");
+            let normalized = if allow_underscore_space {
+                std::borrow::Cow::Owned(inner.replace('_', " "))
+            } else {
+                std::borrow::Cow::Borrowed(inner)
+            };
             style.clip_path = crate::parser::parse_clip_path(&normalized);
             return true;
         }
@@ -2638,20 +2774,6 @@ fn add_filter_op(
         filter.operations.push(op);
     } else {
         *target = Some(crate::effects::BackdropFilter::new(vec![op]));
-    }
-}
-
-fn resolve_pixel_length(val: &str) -> Option<f32> {
-    if let Some(px) = val.strip_suffix("px") {
-        px.trim().parse::<f32>().ok().filter(|f| f.is_finite())
-    } else if let Some(rem) = val.strip_suffix("rem") {
-        rem.trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .map(|r| r * 16.0)
-    } else {
-        val.trim().parse::<f32>().ok().filter(|f| f.is_finite())
     }
 }
 
@@ -2772,44 +2894,440 @@ fn replace_tailwind_underscores(input: &str) -> String {
     out
 }
 
-/// Expands `var(--*)` inside `[...]` arbitrary value brackets of a Tailwind class token
-/// against `style.custom_properties` before utility dispatch.
-fn expand_arbitrary_vars_in_class<'a>(
-    class: &'a str,
-    style: &ComputedStyle,
-) -> std::borrow::Cow<'a, str> {
-    if !class.contains("var(") {
-        return std::borrow::Cow::Borrowed(class);
-    }
-    let Some(open_bracket) = class.find('[') else {
-        return std::borrow::Cow::Borrowed(class);
-    };
-    let mut depth = 0usize;
-    let mut close_bracket = None;
-    for (rel_i, ch) in class[open_bracket..].char_indices() {
+fn split_first_colon_outside_parens(input: &str) -> Option<(&str, &str)> {
+    let mut paren_depth = 0usize;
+    for (idx, ch) in input.char_indices() {
         match ch {
-            '[' => depth += 1,
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    close_bracket = Some(open_bracket + rel_i);
-                    break;
-                }
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ':' if paren_depth == 0 => {
+                return Some((&input[..idx], &input[idx + 1..]));
             }
             _ => {}
         }
     }
-    let Some(close_idx) = close_bracket else {
-        return std::borrow::Cow::Borrowed(class);
+    None
+}
+
+fn parse_fraction_or_percent(val: &str) -> Option<f32> {
+    let clean = val.trim();
+    if let Some(pct) = clean.strip_suffix('%') {
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|p| p / 100.0);
+    }
+    clean.parse::<f32>().ok().filter(|f| f.is_finite())
+}
+
+const DEFAULT_RING_COLOR: Color = Color::new(59, 130, 246, 128);
+
+fn current_ring_shadows(style: &ComputedStyle) -> Vec<BoxShadow> {
+    let width = match style.ring_width {
+        Some(w) => w,
+        None if style.ring_color.is_some() => 1.0,
+        None => return Vec::new(),
     };
-    let inner = &class[open_bracket + 1..close_idx];
-    let inner_unescaped = replace_tailwind_underscores(inner);
-    let resolved_inner = crate::cascade::resolve_var(&inner_unescaped, style);
-    let mut rebuilt = String::with_capacity(class.len() + resolved_inner.len());
-    rebuilt.push_str(&class[..=open_bracket]);
-    rebuilt.push_str(resolved_inner.trim());
-    rebuilt.push_str(&class[close_idx..]);
-    std::borrow::Cow::Owned(rebuilt)
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let color = style.ring_color.unwrap_or(DEFAULT_RING_COLOR);
+    let mut out = Vec::with_capacity(2);
+    if style.ring_offset_width > 0.0 {
+        out.push(BoxShadow {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur_radius: 0.0,
+            spread_radius: style.ring_offset_width,
+            color: style.ring_offset_color.unwrap_or(Color::WHITE),
+            inset: style.ring_inset,
+        });
+    }
+    out.push(BoxShadow {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur_radius: 0.0,
+        spread_radius: style.ring_offset_width + width,
+        color,
+        inset: style.ring_inset,
+    });
+    out
+}
+
+fn remove_matching_ring_shadows(style: &mut ComputedStyle, prev: &[BoxShadow]) {
+    for target in prev {
+        if let Some(pos) = style.box_shadow.iter().position(|s| s == target) {
+            style.box_shadow.remove(pos);
+        }
+    }
+}
+
+fn append_current_ring_shadows(style: &mut ComputedStyle) {
+    let shadows = current_ring_shadows(style);
+    if !shadows.is_empty() {
+        style.box_shadow.extend(shadows);
+    }
+}
+
+fn apply_ring_utility(
+    style: &mut ComputedStyle,
+    class: &str,
+    allow_underscore_space: bool,
+) -> bool {
+    let prev = current_ring_shadows(style);
+    if class == "ring" {
+        style.ring_width = Some(3.0);
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    if class == "ring-inset" {
+        style.ring_inset = true;
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    let Some(rest) = class.strip_prefix("ring-") else {
+        return false;
+    };
+    if let Some(offset_rest) = rest.strip_prefix("offset-") {
+        if offset_rest == "transparent" {
+            style.ring_offset_color = Some(Color::TRANSPARENT);
+            remove_matching_ring_shadows(style, &prev);
+            append_current_ring_shadows(style);
+            return true;
+        }
+        if offset_rest == "current" {
+            style.ring_offset_color = Some(style.color);
+            remove_matching_ring_shadows(style, &prev);
+            append_current_ring_shadows(style);
+            return true;
+        }
+        let width_opt = match offset_rest {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            "4" => Some(4.0),
+            "8" => Some(8.0),
+            other => extract_bracket_content(other).and_then(|inner| {
+                let trimmed = inner.trim();
+                if trimmed.starts_with("color:") {
+                    None
+                } else {
+                    resolve_arbitrary_px(trimmed.strip_prefix("length:").unwrap_or(trimmed))
+                }
+            }),
+        };
+        if let Some(w) = width_opt {
+            style.ring_offset_width = w.max(0.0);
+            remove_matching_ring_shadows(style, &prev);
+            append_current_ring_shadows(style);
+            return true;
+        }
+        let (color_part, opacity) = split_opacity(offset_rest);
+        if let Some(c) = lookup_color_or_arbitrary_opt(
+            color_part,
+            opacity,
+            allow_underscore_space,
+            Some(style.color),
+        ) {
+            style.ring_offset_color = Some(c);
+            remove_matching_ring_shadows(style, &prev);
+            append_current_ring_shadows(style);
+            return true;
+        }
+        return false;
+    }
+
+    if rest == "transparent" {
+        style.ring_color = Some(Color::TRANSPARENT);
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    if rest == "current" {
+        style.ring_color = Some(style.color);
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    let width_opt = match rest {
+        "0" => Some(0.0),
+        "1" => Some(1.0),
+        "2" => Some(2.0),
+        "4" => Some(4.0),
+        "8" => Some(8.0),
+        other => extract_bracket_content(other).and_then(|inner| {
+            let trimmed = inner.trim();
+            if trimmed.starts_with("color:") {
+                None
+            } else {
+                resolve_arbitrary_px(trimmed.strip_prefix("length:").unwrap_or(trimmed))
+            }
+        }),
+    };
+    if let Some(w) = width_opt {
+        style.ring_width = Some(w.max(0.0));
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    let (color_part, opacity) = split_opacity(rest);
+    if let Some(c) = lookup_color_or_arbitrary_opt(
+        color_part,
+        opacity,
+        allow_underscore_space,
+        Some(style.color),
+    ) {
+        style.ring_color = Some(c);
+        remove_matching_ring_shadows(style, &prev);
+        append_current_ring_shadows(style);
+        return true;
+    }
+    false
+}
+
+fn apply_outline_utility(
+    style: &mut ComputedStyle,
+    class: &str,
+    allow_underscore_space: bool,
+) -> bool {
+    if class == "outline-none" {
+        style.outline_style = BorderStyle::None;
+        style.outline_width = 0.0;
+        style.outline_offset = 0.0;
+        return true;
+    }
+    if class == "outline" {
+        style.outline_style = BorderStyle::Solid;
+        if style.outline_width == 0.0 {
+            style.outline_width = 1.0;
+        }
+        return true;
+    }
+    let Some(rest) = class.strip_prefix("outline-") else {
+        return false;
+    };
+    if let Some(offset_rest) = rest.strip_prefix("offset-") {
+        let off = match offset_rest {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            "4" => Some(4.0),
+            "8" => Some(8.0),
+            other => extract_bracket_content(other).and_then(resolve_arbitrary_px),
+        };
+        if let Some(px) = off {
+            style.outline_offset = px;
+            return true;
+        }
+        return false;
+    }
+    match rest {
+        "solid" => {
+            style.outline_style = BorderStyle::Solid;
+            return true;
+        }
+        "dashed" => {
+            style.outline_style = BorderStyle::Dashed;
+            return true;
+        }
+        "dotted" => {
+            style.outline_style = BorderStyle::Dotted;
+            return true;
+        }
+        "double" => {
+            style.outline_style = BorderStyle::Double;
+            return true;
+        }
+        "transparent" => {
+            style.outline_color = Some(Color::TRANSPARENT);
+            return true;
+        }
+        "current" => {
+            style.outline_color = Some(style.color);
+            return true;
+        }
+        _ => {}
+    }
+    let width_opt = match rest {
+        "0" => Some(0.0),
+        "1" => Some(1.0),
+        "2" => Some(2.0),
+        "4" => Some(4.0),
+        "8" => Some(8.0),
+        other => extract_bracket_content(other).and_then(|inner| {
+            let trimmed = inner.trim();
+            if trimmed.starts_with("color:") {
+                None
+            } else {
+                resolve_arbitrary_px(trimmed.strip_prefix("length:").unwrap_or(trimmed))
+            }
+        }),
+    };
+    if let Some(w) = width_opt {
+        style.outline_width = w.max(0.0);
+        if w > 0.0 && style.outline_style == BorderStyle::None {
+            style.outline_style = BorderStyle::Solid;
+        }
+        return true;
+    }
+    let (color_part, opacity) = split_opacity(rest);
+    if let Some(c) = lookup_color_or_arbitrary_opt(
+        color_part,
+        opacity,
+        allow_underscore_space,
+        Some(style.color),
+    ) {
+        style.outline_color = Some(c);
+        if style.outline_style == BorderStyle::None {
+            style.outline_style = BorderStyle::Solid;
+        }
+        if style.outline_width == 0.0 {
+            style.outline_width = 1.0;
+        }
+        return true;
+    }
+    false
+}
+
+/// Rewrites Tailwind v4 parenthesized custom-property shorthand `-(...)` outside brackets
+/// (e.g., `bg-(--surface)`) into `-[var(--surface)]`.
+fn normalize_parenthesized_vars<'a>(class: &'a str) -> std::borrow::Cow<'a, str> {
+    if !class.contains("-(--") {
+        return std::borrow::Cow::Borrowed(class);
+    }
+    let mut out = String::with_capacity(class.len() + 8);
+    let mut cursor = 0usize;
+    let mut bracket_depth = 0usize;
+    let bytes = class.as_bytes();
+    let mut idx = 0usize;
+    let mut changed = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'[' {
+            bracket_depth += 1;
+            idx += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            idx += 1;
+            continue;
+        }
+        if bracket_depth == 0 && class[idx..].starts_with("-(--") {
+            let open_paren = idx + 1;
+            let mut paren_depth = 0usize;
+            let mut close_paren = None;
+            for (rel_i, ch) in class[open_paren..].char_indices() {
+                match ch {
+                    '(' => paren_depth += 1,
+                    ')' => {
+                        paren_depth -= 1;
+                        if paren_depth == 0 {
+                            close_paren = Some(open_paren + rel_i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end_paren) = close_paren {
+                out.push_str(&class[cursor..=idx]);
+                out.push_str("[var(");
+                out.push_str(&class[open_paren + 1..end_paren]);
+                out.push_str(")]");
+                changed = true;
+                cursor = end_paren + 1;
+                idx = cursor;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(class);
+    }
+    out.push_str(&class[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Expands `var(--*)` inside all `[...]` arbitrary value brackets of a Tailwind class token
+/// against `style.custom_properties` before utility dispatch.
+#[allow(dead_code)]
+fn expand_arbitrary_vars_in_class<'a>(
+    class: &'a str,
+    style: &ComputedStyle,
+) -> std::borrow::Cow<'a, str> {
+    expand_arbitrary_vars_in_class_tracked(class, style).0
+}
+
+fn expand_arbitrary_vars_in_class_tracked<'a>(
+    class: &'a str,
+    style: &ComputedStyle,
+) -> (std::borrow::Cow<'a, str>, bool) {
+    let normalized = normalize_parenthesized_vars(class);
+    let src = normalized.as_ref();
+    if !src.contains("var(") || !src.contains('[') {
+        return match normalized {
+            std::borrow::Cow::Borrowed(b) => (std::borrow::Cow::Borrowed(b), false),
+            std::borrow::Cow::Owned(o) => (std::borrow::Cow::Owned(o), false),
+        };
+    }
+
+    let mut out = String::with_capacity(src.len());
+    let mut cursor = 0usize;
+    let mut expanded_any = false;
+
+    while cursor < src.len() {
+        let Some(rel_open) = src[cursor..].find('[') else {
+            out.push_str(&src[cursor..]);
+            break;
+        };
+        let open_bracket = cursor + rel_open;
+        let mut depth = 0usize;
+        let mut close_bracket = None;
+        for (rel_i, ch) in src[open_bracket..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_bracket = Some(open_bracket + rel_i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close_idx) = close_bracket else {
+            out.push_str(&src[cursor..]);
+            break;
+        };
+
+        out.push_str(&src[cursor..=open_bracket]);
+        let inner = &src[open_bracket + 1..close_idx];
+        if inner.contains("var(") {
+            let inner_unescaped = replace_tailwind_underscores(inner);
+            let resolved_inner = crate::cascade::resolve_var(&inner_unescaped, style);
+            out.push_str(resolved_inner.trim());
+            expanded_any = true;
+        } else {
+            out.push_str(inner);
+        }
+        out.push(']');
+        cursor = close_idx + 1;
+    }
+
+    if !expanded_any {
+        return match normalized {
+            std::borrow::Cow::Borrowed(b) => (std::borrow::Cow::Borrowed(b), false),
+            std::borrow::Cow::Owned(o) => (std::borrow::Cow::Owned(o), false),
+        };
+    }
+    (std::borrow::Cow::Owned(out), true)
 }
 
 /// Splits a modifier prefix (`hover:`, `dark:`, `sm:`) from a class token,
@@ -2880,11 +3398,29 @@ fn split_opacity(token: &str) -> (&str, Option<f32>) {
 }
 
 fn lookup_color_or_arbitrary(token: &str, opacity: Option<f32>) -> Option<Color> {
+    lookup_color_or_arbitrary_opt(token, opacity, true, None)
+}
+
+fn lookup_color_or_arbitrary_opt(
+    token: &str,
+    opacity: Option<f32>,
+    allow_underscore_space: bool,
+    current_color: Option<Color>,
+) -> Option<Color> {
     if let Some(inner) = extract_bracket_content(token) {
         let clean = inner.trim();
         let clean = clean.strip_prefix("color:").unwrap_or(clean).trim();
-        let normalized = replace_tailwind_underscores(clean);
-        if let Some(mut c) = crate::parser::parse_color(&normalized) {
+        let normalized = if allow_underscore_space {
+            std::borrow::Cow::Owned(replace_tailwind_underscores(clean))
+        } else {
+            std::borrow::Cow::Borrowed(clean)
+        };
+        let mut parsed = if normalized.eq_ignore_ascii_case("currentColor") {
+            current_color
+        } else {
+            crate::parser::parse_color(&normalized)
+        };
+        if let Some(mut c) = parsed.take() {
             if let Some(op) = opacity {
                 c.a = (c.a as f32 * op.clamp(0.0, 1.0)).round() as u8;
             }
@@ -2940,6 +3476,93 @@ fn resolve_spacing(token: &str) -> Option<f32> {
 }
 
 fn resolve_sizing_dimension(token: &str) -> Option<Dimension> {
+    if let Some(inner) = extract_bracket_content(token) {
+        let trimmed = inner.trim();
+        if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("none") {
+            return Some(Dimension::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("min-content") {
+            return Some(Dimension::MinContent);
+        }
+        if trimmed.eq_ignore_ascii_case("max-content") {
+            return Some(Dimension::MaxContent);
+        }
+        if trimmed.eq_ignore_ascii_case("fit-content") || trimmed.starts_with("fit-content(") {
+            if let Some(dim) = crate::parser::parse_dimension(trimmed) {
+                return Some(dim);
+            }
+        }
+        if let Some(px_str) = trimmed.strip_suffix("px") {
+            if let Ok(n) = px_str.trim().parse::<f32>() {
+                if n.is_finite() {
+                    return Some(Dimension::Px(n));
+                }
+            }
+        }
+        if let Some(pct) = trimmed.strip_suffix('%') {
+            if let Ok(n) = pct.trim().parse::<f32>() {
+                if n.is_finite() {
+                    return Some(Dimension::Percent(n));
+                }
+            }
+        }
+        if let Some(rem) = trimmed.strip_suffix("rem") {
+            if let Ok(n) = rem.trim().parse::<f32>() {
+                if n.is_finite() {
+                    return Some(Dimension::Px(n * 16.0));
+                }
+            }
+        }
+        if let Some(em) = trimmed.strip_suffix("em") {
+            if let Ok(n) = em.trim().parse::<f32>() {
+                if n.is_finite() {
+                    return Some(Dimension::Px(n * 16.0));
+                }
+            }
+        }
+        if let Some(pt) = trimmed.strip_suffix("pt") {
+            if let Ok(n) = pt.trim().parse::<f32>() {
+                if n.is_finite() {
+                    return Some(Dimension::Px(n * (96.0 / 72.0)));
+                }
+            }
+        }
+        for unit in ["dvw", "svw", "lvw", "vw"] {
+            if let Some(vw) = trimmed.strip_suffix(unit) {
+                if let Ok(n) = vw.trim().parse::<f32>() {
+                    if n.is_finite() {
+                        return Some(Dimension::Vw(n));
+                    }
+                }
+            }
+        }
+        for unit in ["dvh", "svh", "lvh", "vh"] {
+            if let Some(vh) = trimmed.strip_suffix(unit) {
+                if let Ok(n) = vh.trim().parse::<f32>() {
+                    if n.is_finite() {
+                        return Some(Dimension::Vh(n));
+                    }
+                }
+            }
+        }
+        let calc_str = trimmed.replace('_', " ");
+        if calc_str.starts_with("calc(")
+            || calc_str.contains('+')
+            || calc_str.contains('-')
+            || calc_str.contains('*')
+            || calc_str.contains('/')
+        {
+            if let Ok(expr) = crate::calc::parse_calc(&calc_str) {
+                let id = crate::calc::intern_calc(expr);
+                return Some(Dimension::Calc(id));
+            }
+        }
+        if let Some(px) = resolve_arbitrary_px(trimmed) {
+            return Some(Dimension::Px(px));
+        }
+        return None;
+    }
+
     match token {
         "full" => return Some(Dimension::Percent(100.0)),
         "screen" => return Some(Dimension::Vh(100.0)),
@@ -2960,67 +3583,6 @@ fn resolve_sizing_dimension(token: &str) -> Option<Dimension> {
         "6xl" => return Some(Dimension::Px(1152.0)),
         "7xl" => return Some(Dimension::Px(1280.0)),
         _ => {}
-    }
-
-    if let Some(inner) = extract_bracket_content(token) {
-        if let Some(px_str) = inner.strip_suffix("px") {
-            if let Ok(n) = px_str.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Px(n));
-                }
-            }
-        }
-        if let Some(pct) = inner.strip_suffix('%') {
-            if let Ok(n) = pct.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Percent(n));
-                }
-            }
-        }
-        if let Some(rem) = inner.strip_suffix("rem") {
-            if let Ok(n) = rem.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Px(n * 16.0));
-                }
-            }
-        }
-        if let Some(em) = inner.strip_suffix("em") {
-            if let Ok(n) = em.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Px(n * 16.0));
-                }
-            }
-        }
-        if let Some(vw) = inner.strip_suffix("vw") {
-            if let Ok(n) = vw.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Vw(n));
-                }
-            }
-        }
-        if let Some(vh) = inner.strip_suffix("vh") {
-            if let Ok(n) = vh.trim().parse::<f32>() {
-                if n.is_finite() {
-                    return Some(Dimension::Vh(n));
-                }
-            }
-        }
-        let calc_str = inner.replace('_', " ");
-        if calc_str.starts_with("calc(")
-            || calc_str.contains('+')
-            || calc_str.contains('-')
-            || calc_str.contains('*')
-            || calc_str.contains('/')
-        {
-            if let Ok(expr) = crate::calc::parse_calc(&calc_str) {
-                let id = crate::calc::intern_calc(expr);
-                return Some(Dimension::Calc(id));
-            }
-        }
-        if let Some(px) = resolve_arbitrary_px(inner) {
-            return Some(Dimension::Px(px));
-        }
-        return None;
     }
 
     if let Some((num, den)) = token.split_once('/') {

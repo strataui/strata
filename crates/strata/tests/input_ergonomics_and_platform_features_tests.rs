@@ -619,3 +619,81 @@ fn test_keydown_followed_by_ime_commit_echo_types_each_key_once() {
     runtime.step_event(&PlatformEvent::ReceivedCharacter('a'));
     assert!(!typed.borrow().is_empty());
 }
+
+#[test]
+fn test_fast_key_repeats_and_text_input_focus_detection() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    let typed = Rc::new(RefCell::new(String::new()));
+    let typed_kd = Rc::clone(&typed);
+    let typed_in = Rc::clone(&typed);
+
+    let view = View::new(NodeBlueprint::element(
+        Tag::Div,
+        "w-[400px] h-[200px] flex flex-row",
+        vec![],
+        vec![
+            NodeBlueprint::element(
+                Tag::Div,
+                "w-[180px] h-[120px]",
+                vec![
+                    Attribute::property("id", "editor-focus-target"),
+                    Attribute::property("role", "textbox"),
+                    Attribute::property("tabindex", "0"),
+                    Attribute::property("data-strata-code-editor", "true"),
+                    Attribute::event_listener(EventType::KeyDown, move |e: Event| {
+                        if !e.ctrl_key && !e.meta_key && !e.alt_key && e.key.chars().count() == 1 {
+                            typed_kd.borrow_mut().push_str(&e.key);
+                        }
+                    }),
+                    Attribute::event_listener(EventType::Input, move |e: Event| {
+                        typed_in.borrow_mut().push_str(&e.value);
+                    }),
+                ],
+                vec![NodeBlueprint::text("Editor")],
+            ),
+            NodeBlueprint::element(
+                Tag::Button,
+                "w-[100px] h-[40px]",
+                vec![Attribute::property("id", "non-text-btn")],
+                vec![NodeBlueprint::text("Run")],
+            ),
+        ],
+    ));
+
+    let mut runtime = AppRuntime::new(view, 400.0, 200.0, 1.0);
+    runtime.freeze_clock_at_epoch();
+    assert!(!runtime.is_text_input_focused());
+
+    // Focus the code editor widget
+    runtime.dispatch_pointer_down(40.0, 40.0);
+    runtime.dispatch_pointer_up(40.0, 40.0);
+    assert!(runtime.is_text_input_focused());
+
+    // 20 rapid key repeats at 10ms intervals (< old 50ms/150ms dedup windows)
+    for _ in 0..20 {
+        assert!(runtime.step_event(&PlatformEvent::KeyDown {
+            key: KeyCode::KeyX,
+            modifiers: Modifiers::default(),
+        }));
+        runtime.advance_clock(Duration::from_millis(10));
+        // Paired echo for the same key event is suppressed
+        assert!(!runtime.step_event(&PlatformEvent::ReceivedCharacter('x')));
+    }
+    assert_eq!(typed.borrow().len(), 20);
+    assert_eq!(typed.borrow().as_str(), "xxxxxxxxxxxxxxxxxxxx");
+
+    // Clicking a non-text button clears text input focus state
+    runtime.dispatch_pointer_down(220.0, 20.0);
+    runtime.dispatch_pointer_up(220.0, 20.0);
+    assert!(!runtime.is_text_input_focused());
+
+    // WindowConfig low-latency text input helper sets PresentMode::Mailbox
+    let cfg = WindowConfig::default().with_low_latency_text_input(true);
+    assert_eq!(
+        cfg.text_input_present_mode,
+        Some(strata_platform::PresentMode::Mailbox)
+    );
+}

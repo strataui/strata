@@ -2194,11 +2194,6 @@ impl AppRuntime {
         self.dispatch_dom_event_along_focus_path(ev)
     }
 
-    /// Time window during which a text echo (`ReceivedCharacter` / single-char `ImeCommit`) of a
-    /// physical `KeyDown` that a DOM listener already consumed is suppressed.
-    pub(crate) const KEY_TEXT_DEDUP_WINDOW: std::time::Duration =
-        std::time::Duration::from_millis(150);
-
     /// Case-insensitive Unicode scalar comparison used by the key/text echo de-duplication guard.
     pub(crate) fn chars_eq_ignore_case(a: char, b: char) -> bool {
         a == b || a.to_lowercase().eq(b.to_lowercase())
@@ -2221,7 +2216,8 @@ impl AppRuntime {
                         let mut chars = dom_key.chars();
                         if let (Some(ch), None) = (chars.next(), chars.next()) {
                             if !ch.is_control() {
-                                self.last_dom_keydown_consumed_char = Some((ch, self.now()));
+                                self.last_dom_keydown_consumed_char =
+                                    Some((ch, strata_platform::current_physical_key_event_id()));
                             }
                         }
                     }
@@ -2272,10 +2268,14 @@ impl AppRuntime {
                 }
                 PlatformEvent::ReceivedCharacter(ch) => {
                     if !ch.is_control() && self.current_focus_path.is_some() {
-                        if let Some((prev, ts)) = self.last_dom_keydown_consumed_char.take() {
-                            if Self::chars_eq_ignore_case(prev, *ch)
-                                && self.elapsed_since(ts) < Self::KEY_TEXT_DEDUP_WINDOW
-                            {
+                        if let Some((prev, prev_phys)) = self.last_dom_keydown_consumed_char.take() {
+                            let cur_phys = strata_platform::current_physical_key_event_id();
+                            let same_physical = if cur_phys != 0 {
+                                prev_phys == cur_phys
+                            } else {
+                                prev_phys == 0
+                            };
+                            if same_physical && Self::chars_eq_ignore_case(prev, *ch) {
                                 return KeyDispatchResult::Ignored;
                             }
                         }
@@ -2301,14 +2301,18 @@ impl AppRuntime {
                 }
                 PlatformEvent::ImeCommit(text) => {
                     // A single-character commit that follows a consumed physical `KeyDown`
-                    // is the input method echoing the same keystroke; deliver it only once.
+                    // within the same physical key event is the input method echoing the same keystroke.
                     let consumed = self.last_dom_keydown_consumed_char.take();
-                    if let Some((prev, ts)) = consumed {
+                    if let Some((prev, prev_phys)) = consumed {
+                        let cur_phys = strata_platform::current_physical_key_event_id();
+                        let same_physical = if cur_phys != 0 {
+                            prev_phys == cur_phys
+                        } else {
+                            prev_phys == 0
+                        };
                         let mut chars = text.chars();
                         if let (Some(ch), None) = (chars.next(), chars.next()) {
-                            if Self::chars_eq_ignore_case(prev, ch)
-                                && self.elapsed_since(ts) < Self::KEY_TEXT_DEDUP_WINDOW
-                            {
+                            if same_physical && Self::chars_eq_ignore_case(prev, ch) {
                                 return KeyDispatchResult::Ignored;
                             }
                         }

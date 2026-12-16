@@ -3954,6 +3954,8 @@ thread_local! {
     static EVENT_DISPATCH_CALLBACK: std::cell::RefCell<Option<Box<dyn Fn(crate::events::PlatformEvent) -> bool>>> = const { std::cell::RefCell::new(None) };
     static DRAWING_AREA_HANDLE: std::cell::RefCell<Option<gtk::DrawingArea>> = const { std::cell::RefCell::new(None) };
     static ACTIVE_PRESENT_MODE: std::cell::Cell<crate::surface::PresentMode> = const { std::cell::Cell::new(crate::surface::PresentMode::Fifo) };
+    static ACTIVE_PHYSICAL_KEY_EVENT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static NEXT_PHYSICAL_KEY_EVENT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     static ACTIVE_BACKDROP_BLUR_MODE: std::cell::Cell<strata_render::BackdropBlurMode> =
         const { std::cell::Cell::new(strata_render::BackdropBlurMode::ExactPerPanel) };
@@ -6599,6 +6601,19 @@ mod gtk_gpu_x11 {
             .flatten()
     }
 
+    pub(super) fn set_present_mode(mode: crate::surface::PresentMode) -> bool {
+        GPU_SURFACE_STATE
+            .try_with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(ref mut state) = *guard {
+                        return state.presenter.set_present_mode(mode);
+                    }
+                }
+                false
+            })
+            .unwrap_or(false)
+    }
+
     pub(super) fn active_msaa_samples() -> Option<u32> {
         GPU_SURFACE_STATE
             .try_with(|slot| {
@@ -6976,6 +6991,22 @@ pub fn gtk_gpu_surface_is_active() -> bool {
     #[cfg(not(all(feature = "wgpu-backend", feature = "xlib")))]
     {
         false
+    }
+}
+
+/// Returns the non-zero physical GTK key event sequence ID while inside a `key_press_event`
+/// handler, or `0` outside physical key event dispatch.
+pub fn gtk_current_physical_key_event_id() -> u64 {
+    ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.get())
+}
+
+/// Dynamically updates the active GTK window swapchain presentation mode (for example, switching
+/// to `PresentMode::Mailbox` while a text input or code editor is focused).
+pub fn gtk_set_present_mode(mode: crate::surface::PresentMode) {
+    ACTIVE_PRESENT_MODE.with(|m| m.set(mode));
+    #[cfg(all(feature = "wgpu-backend", feature = "xlib"))]
+    {
+        let _ = gtk_gpu_x11::set_present_mode(mode);
     }
 }
 
@@ -8129,6 +8160,7 @@ where
 
 fn clear_gtk_session_tls() {
     let _ = IS_CLOSING.try_with(|c| c.set(true));
+    let _ = ACTIVE_PHYSICAL_KEY_EVENT_ID.try_with(|c| c.set(0));
     // Destroy all thread-local GPU swapchain & offscreen wgpu renderer state while the
     // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
     gtk_destroy_gpu_state();
@@ -9228,6 +9260,21 @@ where
     window.connect_key_press_event(move |_widget, event| {
         use gtk::prelude::*;
 
+        struct PhysicalKeyEventGuard(u64);
+        impl Drop for PhysicalKeyEventGuard {
+            fn drop(&mut self) {
+                ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.set(self.0));
+            }
+        }
+        let prev_phys_id = ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.get());
+        let phys_id = NEXT_PHYSICAL_KEY_EVENT_ID.with(|n| {
+            let id = n.get().max(1);
+            n.set(id.wrapping_add(1).max(1));
+            id
+        });
+        ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.set(phys_id));
+        let _phys_guard = PhysicalKeyEventGuard(prev_phys_id);
+
         let state = event.state();
         let modifiers = crate::events::Modifiers {
             shift: state.contains(gtk::gdk::ModifierType::SHIFT_MASK),
@@ -9623,6 +9670,21 @@ pub fn resolved_font_family(atom: strata_primitives::AtomId, is_monospace: bool)
     }
 }
 
+#[inline]
+fn pango_measured_size(
+    layout: &pango::Layout,
+    font_size: f32,
+    line_height_multiplier: f32,
+) -> (f32, f32) {
+    let (ink_rect, logical_rect) = layout.extents();
+    let logical_w = logical_rect.width() as f32 / pango::SCALE as f32;
+    let ink_right = (ink_rect.x() + ink_rect.width()) as f32 / pango::SCALE as f32;
+    let measured_w = logical_w.max(ink_right).ceil();
+    let measured_h =
+        (logical_rect.height() as f32 / pango::SCALE as f32).max(font_size * line_height_multiplier);
+    (measured_w, measured_h)
+}
+
 /// Measures exact text dimensions using Pango font metrics and system fallback fonts.
 pub fn pango_measure_text(
     text: &str,
@@ -9655,10 +9717,7 @@ pub fn pango_measure_text(
             layout.set_width(-1);
         }
 
-        let (p_w, p_h) = layout.size();
-        let measured_w = p_w as f32 / pango::SCALE as f32;
-        let measured_h = (p_h as f32 / pango::SCALE as f32).max(font_size * line_height_multiplier);
-        (measured_w, measured_h)
+        pango_measured_size(layout, font_size, line_height_multiplier)
     })
 }
 
@@ -9703,10 +9762,7 @@ pub fn pango_measure_styled_text(
             layout.set_width(-1);
         }
 
-        let (p_w, p_h) = layout.size();
-        let measured_w = p_w as f32 / pango::SCALE as f32;
-        let measured_h = (p_h as f32 / pango::SCALE as f32).max(font_size * line_height_multiplier);
-        (measured_w, measured_h)
+        pango_measured_size(layout, font_size, line_height_multiplier)
     })
 }
 
@@ -9738,10 +9794,7 @@ pub fn pango_measure_text_family(
             layout.set_width(-1);
         }
 
-        let (p_w, p_h) = layout.size();
-        let measured_w = p_w as f32 / pango::SCALE as f32;
-        let measured_h = (p_h as f32 / pango::SCALE as f32).max(font_size * line_height_multiplier);
-        (measured_w, measured_h)
+        pango_measured_size(layout, font_size, line_height_multiplier)
     })
 }
 
@@ -9784,10 +9837,7 @@ pub fn pango_measure_styled_text_family(
             layout.set_width(-1);
         }
 
-        let (p_w, p_h) = layout.size();
-        let measured_w = p_w as f32 / pango::SCALE as f32;
-        let measured_h = (p_h as f32 / pango::SCALE as f32).max(font_size * line_height_multiplier);
-        (measured_w, measured_h)
+        pango_measured_size(layout, font_size, line_height_multiplier)
     })
 }
 

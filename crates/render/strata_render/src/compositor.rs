@@ -1148,6 +1148,58 @@ impl Compositor {
         }
     }
 
+    /// Returns a small right-side visual overhang margin (`3.0 px`) for `overflow-x: hidden`
+    /// text leaves whose text does not actually overflow their layout box, preventing minor
+    /// right side-bearing / hinting / TrueType Slug AA overhang from clipping the closing glyph
+    /// against its own shrink-wrapped scissor box while still respecting all ancestor clips.
+    fn non_overflowing_text_clip_overhang_x(node: &LayoutNode) -> f32 {
+        if node.style.overflow_x != Overflow::Hidden
+            || node.geometry.scroll_offset.x != 0.0
+            || !node.children.is_empty()
+            || node.geometry.content_box.width <= 0.0
+        {
+            return 0.0;
+        }
+        let content_w = node.geometry.content_box.width;
+        if !node.line_boxes.is_empty() {
+            let orig_ended_with_ellipsis = node
+                .text
+                .as_deref()
+                .is_some_and(|t| t.ends_with('\u{2026}'));
+            for line in &node.line_boxes {
+                if line.bounds.width > content_w + 0.5 {
+                    return 0.0;
+                }
+                if !orig_ended_with_ellipsis
+                    && line
+                        .text_fragments
+                        .iter()
+                        .any(|f| f.text.ends_with('\u{2026}'))
+                {
+                    return 0.0;
+                }
+            }
+            return 3.0;
+        }
+        if let Some(ref text) = node.text {
+            let is_mono = strata_layout::is_monospace_family(node.style.font_family);
+            let (tw, _) = strata_layout::text::measure_text_bounds_styled_with_family(
+                text,
+                node.style.font_size,
+                node.style.line_height,
+                None,
+                is_mono,
+                node.style.font_family,
+                node.style.font_weight,
+                node.style.font_style,
+            );
+            if tw <= content_w + 0.5 {
+                return 3.0;
+            }
+        }
+        0.0
+    }
+
     /// Evaluates if an inline element or its descendants have paintable atomic/SVG non-text visual content.
     fn inline_has_paintable_non_text_content(node: &LayoutNode) -> bool {
         if !node.svg_items.is_empty()
@@ -1831,7 +1883,8 @@ impl Compositor {
         } else {
             node_eff_steps.to_vec()
         };
-        let own_clip_bounds = if clips_overflow
+        let overhang_x = Self::non_overflowing_text_clip_overhang_x(node);
+        let mut own_clip_bounds = if clips_overflow
             && node.geometry.padding_box.width > 0.0
             && node.geometry.padding_box.height > 0.0
         {
@@ -1839,6 +1892,9 @@ impl Compositor {
         } else {
             bounds
         };
+        if overhang_x > 0.0 {
+            own_clip_bounds.width += overhang_x;
+        }
         let own_is_fixed_cb = node.style.establishes_fixed_containing_block();
         let own_is_abs_cb = node.style.position != Position::Static || own_is_fixed_cb || is_root;
         let has_scroll_offset = !node.geometry.scroll_offset_applied_to_children
@@ -2458,7 +2514,30 @@ impl Compositor {
                 .map_or(node.geometry.content_box.width, |tw| {
                     node.geometry.content_box.width.max(tw)
                 });
-            let bounds_width = if effective_text_w > 0.0 && !is_nowrap {
+            // If layout already determined this single-paragraph text fits on one line
+            // within its content box, suppress renderer-side re-wrapping so minor
+            // advance deltas between the layout measurer and GPU glyph advances
+            // never split an auto-sized flex/inline label onto two lines.
+            let single_line_w = if !is_nowrap && effective_text_w > 0.0 && !text.contains('\n') {
+                Some(
+                    strata_layout::text::measure_text_bounds_styled_with_family(
+                        text,
+                        font_size,
+                        line_height,
+                        None,
+                        is_monospace,
+                        node.style.font_family,
+                        font_weight,
+                        node.style.font_style,
+                    )
+                    .0,
+                )
+            } else {
+                None
+            };
+            let fits_single_line = single_line_w.is_some_and(|tw| tw <= effective_text_w + 0.5);
+            let treat_as_single_line = is_nowrap || fits_single_line;
+            let bounds_width = if effective_text_w > 0.0 && !treat_as_single_line {
                 Some(effective_text_w)
             } else {
                 None
@@ -2477,23 +2556,26 @@ impl Compositor {
             } else {
                 None
             };
-            let align_offset = if is_nowrap
+            let align_offset = if treat_as_single_line
                 && node.geometry.content_box.width > 0.0
                 && scroll_x == 0.0
                 && !matches!(
                     text_align,
                     strata_style::types::TextAlign::Left | strata_style::types::TextAlign::Justify
                 ) {
-                let (tw, _) = strata_layout::text::measure_text_bounds_styled_with_family(
-                    text,
-                    font_size,
-                    line_height,
-                    None,
-                    is_monospace,
-                    node.style.font_family,
-                    font_weight,
-                    node.style.font_style,
-                );
+                let tw = single_line_w.unwrap_or_else(|| {
+                    strata_layout::text::measure_text_bounds_styled_with_family(
+                        text,
+                        font_size,
+                        line_height,
+                        None,
+                        is_monospace,
+                        node.style.font_family,
+                        font_weight,
+                        node.style.font_style,
+                    )
+                    .0
+                });
                 match text_align {
                     strata_style::types::TextAlign::Center => {
                         ((node.geometry.content_box.width - tw) / 2.0).max(0.0)
@@ -2512,13 +2594,17 @@ impl Compositor {
                 || scroll_x != 0.0
                 || scroll_y != 0.0
             {
-                let c = if node.geometry.content_box.width > 0.0
+                let mut c = if node.geometry.content_box.width > 0.0
                     && node.geometry.content_box.height > 0.0
                 {
                     node.geometry.content_box
                 } else {
                     bounds
                 };
+                let overhang_x = Self::non_overflowing_text_clip_overhang_x(node);
+                if overhang_x > 0.0 {
+                    c.width += overhang_x;
+                }
                 if c.width > 0.0 && c.height > 0.0 {
                     Some(c)
                 } else {
@@ -2767,7 +2853,7 @@ impl Compositor {
             Self::paint_node_box_decorations(node, list);
 
             if should_clip {
-                let clip_bounds = if clips_overflow
+                let mut clip_bounds = if clips_overflow
                     && node.geometry.padding_box.width > 0.0
                     && node.geometry.padding_box.height > 0.0
                 {
@@ -2775,6 +2861,10 @@ impl Compositor {
                 } else {
                     bounds
                 };
+                let overhang_x = Self::non_overflowing_text_clip_overhang_x(node);
+                if overhang_x > 0.0 {
+                    clip_bounds.width += overhang_x;
+                }
                 list.push(DrawCommand::PushClip {
                     bounds: clip_bounds,
                     radius: border_radius,

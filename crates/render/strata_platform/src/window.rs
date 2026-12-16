@@ -249,6 +249,9 @@ pub struct WindowConfig {
     pub vibrancy: crate::vibrancy::VibrancyEffect,
     /// Swapchain presentation mode (`Immediate` / `Mailbox` for uncapped 3D viewports, `Fifo` default).
     pub present_mode: crate::surface::PresentMode,
+    /// Optional swapchain presentation mode applied while a text input or code editor is focused
+    /// (e.g. `Some(PresentMode::Mailbox)` to avoid FIFO VSync stalls during typing).
+    pub text_input_present_mode: Option<crate::surface::PresentMode>,
     /// Configurable 3D MSAA sample count (`1` default, `4` for 4x hardware MSAA when supported).
     pub msaa_samples: u32,
     /// GPU `backdrop-filter` blur strategy (`ExactPerPanel` default, or `SharedQuarterRes` for
@@ -264,6 +267,26 @@ impl WindowConfig {
     /// Sets swapchain present mode (e.g. `PresentMode::Immediate` for uncapped framerate).
     pub fn with_present_mode(mut self, present_mode: crate::surface::PresentMode) -> Self {
         self.present_mode = present_mode;
+        self
+    }
+
+    /// Sets an optional swapchain present mode used while a text input or code editor is focused.
+    pub fn with_text_input_present_mode(
+        mut self,
+        mode: Option<crate::surface::PresentMode>,
+    ) -> Self {
+        self.text_input_present_mode = mode;
+        self
+    }
+
+    /// Enables low-latency (`PresentMode::Mailbox`) presentation while a text input or editor
+    /// widget holds keyboard focus, restoring `present_mode` on blur.
+    pub fn with_low_latency_text_input(mut self, enabled: bool) -> Self {
+        self.text_input_present_mode = if enabled {
+            Some(crate::surface::PresentMode::Mailbox)
+        } else {
+            None
+        };
         self
     }
 
@@ -414,6 +437,7 @@ impl Default for WindowConfig {
             single_instance_id: None,
             vibrancy: crate::vibrancy::VibrancyEffect::None,
             present_mode: crate::surface::PresentMode::Fifo,
+            text_input_present_mode: None,
             msaa_samples: 1,
             backdrop_blur_mode: strata_render::BackdropBlurMode::ExactPerPanel,
             tooltip_delay: std::time::Duration::from_millis(450),

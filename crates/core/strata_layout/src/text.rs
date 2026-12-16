@@ -296,6 +296,61 @@ pub fn measure_text_bounds_with_white_space(
     (result.total_width, total_height)
 }
 
+/// Measures intrinsic text bounds honoring `white-space`, `font-family`, `font-weight`,
+/// and `font-style` so styled text leaves (e.g. `font-semibold` spans) match intrinsic
+/// `max-content` sizing during block and flex layout.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_text_bounds_with_white_space_styled(
+    text: &str,
+    font_size: f32,
+    line_height_multiplier: f32,
+    max_width: Option<f32>,
+    is_monospace: bool,
+    white_space: strata_style::types::WhiteSpace,
+    font_family: strata_primitives::AtomId,
+    font_weight: strata_style::types::FontWeight,
+    font_style: strata_style::types::FontStyle,
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, font_size * line_height_multiplier);
+    }
+    let mode = match white_space {
+        strata_style::types::WhiteSpace::Normal => WhiteSpaceMode::Normal,
+        strata_style::types::WhiteSpace::NoWrap => WhiteSpaceMode::NoWrap,
+        strata_style::types::WhiteSpace::Pre => WhiteSpaceMode::Pre,
+        strata_style::types::WhiteSpace::PreWrap => WhiteSpaceMode::PreWrap,
+        strata_style::types::WhiteSpace::PreLine => WhiteSpaceMode::PreLine,
+    };
+    let line_h = font_size * line_height_multiplier;
+    let ifc = InlineFormattingContext::new();
+    let options = InlineLayoutOptions {
+        font_size,
+        line_height: Some(line_h),
+        max_width,
+        white_space: mode,
+        vertical_align: VerticalAlignment::Baseline,
+        is_monospace,
+        exclusion_space: None,
+        bfc_offset_y: 0.0,
+    };
+    let item = crate::typography::InlineItem::Text {
+        text: text.to_string(),
+        style: crate::typography::InlineTextStyle {
+            font_size,
+            font_family,
+            font_weight,
+            font_style,
+            vertical_align: VerticalAlignment::Baseline,
+            line_height: Some(line_h),
+            is_monospace,
+            ..Default::default()
+        },
+    };
+    let result = ifc.layout_inline_stream(&[item], &options);
+    let total_height = result.line_count.max(1) as f32 * line_h;
+    (result.total_width.ceil(), total_height)
+}
+
 /// Measures intrinsic text bounds with explicit monospace font flag.
 pub fn measure_text_bounds_ext(
     text: &str,
@@ -519,19 +574,25 @@ pub fn measure_text_bounds_styled_with_family(
             return hit;
         }
 
-        let mut total_w = 0.0f32;
+        let mut cursor_x = 0.0f32;
+        let mut max_right = 0.0f32;
         let mut prev_gid: Option<u16> = None;
         for c in text.chars() {
             let gid = font.glyph_id(c);
             let adv = font.glyph_advance(gid, font_size);
             if let Some(pg) = prev_gid {
                 let kern = font.pair_kerning(pg, gid, font_size);
-                total_w += kern;
+                cursor_x += kern;
             }
-            total_w += adv;
+            if let Some(x_max) = font.glyph_x_max(gid, font_size) {
+                max_right = max_right.max(cursor_x + x_max);
+            }
+            cursor_x += adv;
+            max_right = max_right.max(cursor_x);
             prev_gid = Some(gid);
         }
 
+        let total_w = max_right.ceil();
         let total_h = font_size * line_height_multiplier;
         let bounds = (total_w, total_h);
         styled_cache_put(key, bounds);

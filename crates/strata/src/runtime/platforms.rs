@@ -127,6 +127,7 @@ where
             let anim_changed = runtime.poll_animations();
             let caret_changed = runtime.poll_caret_blink();
             let tooltip_changed = runtime.poll_hover_tooltip();
+            let dom_timers_fired = runtime.poll_dom_timers();
             #[cfg(feature = "mcp")]
             let mcp_changed = if let Some(ref mut c) = runtime.mcp_cursor {
                 c.poll_tick()
@@ -138,7 +139,7 @@ where
             if scroll_changed || anim_changed || caret_changed || tooltip_changed || mcp_changed {
                 needs_redraw = true;
             }
-            if strata_dom::reactive::has_dirty_signals() {
+            if dom_timers_fired || strata_dom::reactive::has_dirty_signals() {
                 needs_rebuild = true;
                 needs_redraw = true;
             }
@@ -444,6 +445,9 @@ impl AppRuntime {
             std::time::Duration::from_millis(200)
         };
         if let Some(due) = self.next_hover_tooltip_due_in() {
+            base = base.min(due.max(std::time::Duration::from_millis(1)));
+        }
+        if let Some(due) = self.next_dom_timer_due_in() {
             base = base.min(due.max(std::time::Duration::from_millis(1)));
         }
         if let Some(next_timer) = strata_js::web::time_until_next_timer() {
@@ -823,8 +827,9 @@ where
         let scroll_changed = self.runtime.poll_smooth_scroll();
         let caret_changed = self.runtime.poll_caret_blink();
         let tooltip_changed = self.runtime.poll_hover_tooltip();
+        let dom_timers_fired = self.runtime.poll_dom_timers();
         let dirty_signals = strata_dom::reactive::has_dirty_signals();
-        if dirty_signals {
+        if dom_timers_fired || dirty_signals {
             needs_rebuild = true;
             needs_redraw = true;
         }
@@ -1225,12 +1230,13 @@ where
                 let scroll_changed = runtime.poll_smooth_scroll();
                 let caret_changed = runtime.poll_caret_blink();
                 let tooltip_changed = runtime.poll_hover_tooltip();
+                let dom_timers_fired = runtime.poll_dom_timers();
                 let timers_fired = strata_js::web::tick_timers() > 0;
                 let signals_dirty = strata_dom::reactive::has_dirty_signals();
                 if signals_dirty {
                     broadcast_signal_dirty = true;
                 }
-                if timers_fired || signals_dirty {
+                if timers_fired || dom_timers_fired || signals_dirty {
                     needs_rebuild = true;
                     needs_redraw = true;
                 }

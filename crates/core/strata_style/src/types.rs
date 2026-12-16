@@ -1566,6 +1566,13 @@ pub struct ComputedStyle {
     pub outline_color: Option<Color>,
     pub outline_offset: f32,
 
+    // Ring Utilities (lowered into box_shadow in TailwindEngine)
+    pub ring_width: Option<f32>,
+    pub ring_color: Option<Color>,
+    pub ring_inset: bool,
+    pub ring_offset_width: f32,
+    pub ring_offset_color: Option<Color>,
+
     // Aspect Ratio & Layout
     pub aspect_ratio: Option<f32>,
     pub object_fit: ObjectFit,
@@ -1701,6 +1708,12 @@ impl Default for ComputedStyle {
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,
+
+            ring_width: None,
+            ring_color: None,
+            ring_inset: false,
+            ring_offset_width: 0.0,
+            ring_offset_color: None,
 
             aspect_ratio: None,
             object_fit: ObjectFit::Fill,
