@@ -367,6 +367,12 @@ impl StrataAppBuilder {
         self
     }
 
+    /// Configures the pointer-movement tolerance (in logical pixels) for `Click` synthesis.
+    pub fn with_click_slop_px(mut self, slop_px: f32) -> Self {
+        self.window_config = self.window_config.with_click_slop_px(slop_px);
+        self
+    }
+
     pub fn on_start<F: FnMut(&mut AppRuntime) + 'static>(mut self, cb: F) -> Self {
         self.hooks.on_start = Some(Box::new(cb));
         self

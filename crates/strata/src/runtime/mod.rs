@@ -213,6 +213,9 @@ pub struct AppRuntime {
     pub hover_tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
     pub hover_tooltip_style: strata_platform::HoverTooltipStyle,
+    /// Maximum pointer travel distance (in logical pixels) between `MouseDown` and `MouseUp`
+    /// that still qualifies as a `Click` (default `6.0` px).
+    pub click_slop_px: f32,
     /// Scroll offsets keyed by hierarchical tree path (e.g. [0, 1, 0]).
     pub scroll_offsets: std::collections::HashMap<Vec<usize>, (f32, f32)>,
     /// Scroll offsets keyed by element string ID (e.g. "browser-viewport-tab-1").
@@ -548,6 +551,7 @@ impl AppRuntime {
             hover_tooltip_visible: false,
             hover_tooltip_delay: std::time::Duration::from_millis(450),
             hover_tooltip_style: strata_platform::HoverTooltipStyle::default(),
+            click_slop_px: CLICK_DRAG_TOLERANCE_PX,
             scroll_offsets: std::collections::HashMap::new(),
             scroll_offsets_by_id: std::collections::HashMap::new(),
             active_scrollbars: Vec::new(),
@@ -761,14 +765,30 @@ impl AppRuntime {
     }
 
     /// Applies runtime-relevant preferences from a [`WindowConfig`] (such as native hover
-    /// tooltip dwell delay and styling).
+    /// tooltip dwell delay, tooltip styling, and click pointer-movement tolerance).
     pub fn apply_window_config(&mut self, config: &WindowConfig) -> &mut Self {
         self.hover_tooltip_delay = config.tooltip_delay;
         self.hover_tooltip_style = config.tooltip_style;
+        self.set_click_slop_px(config.click_slop_px);
         if self.hover_tooltip_visible {
             self.paint_dirty = true;
         }
         self
+    }
+
+    /// Sets the pointer-movement tolerance (in logical pixels) for `Click` synthesis.
+    pub fn set_click_slop_px(&mut self, slop_px: f32) -> &mut Self {
+        self.click_slop_px = if slop_px.is_finite() {
+            slop_px.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Returns the configured pointer-movement tolerance (in logical pixels) for `Click` synthesis.
+    pub fn click_slop_px(&self) -> f32 {
+        self.click_slop_px
     }
 
     /// Sets the pointer dwell delay before native hover tooltips (`title` / `alt`) become visible.

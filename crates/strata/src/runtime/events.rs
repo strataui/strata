@@ -3002,9 +3002,14 @@ impl AppRuntime {
 
     /// Marks the active click candidate as dragged if pointer travel exceeds click drag tolerance.
     pub(crate) fn mark_pending_click_dragged_if_moved(&mut self, px: f32, py: f32) {
+        let drag_threshold = if self.click_slop_px > 0.0 {
+            self.click_slop_px
+        } else {
+            CLICK_DRAG_TOLERANCE_PX
+        };
         if let Some(ref mut pending) = self.pending_click {
             if !pending.dragged
-                && (px - pending.down_x).hypot(py - pending.down_y) > CLICK_DRAG_TOLERANCE_PX
+                && (px - pending.down_x).hypot(py - pending.down_y) > drag_threshold
             {
                 pending.dragged = true;
             }
@@ -3050,45 +3055,44 @@ impl AppRuntime {
         let Some(pending) = self.pending_click.take() else {
             return false;
         };
+        let drag_threshold = if self.click_slop_px > 0.0 {
+            self.click_slop_px
+        } else {
+            CLICK_DRAG_TOLERANCE_PX
+        };
+        let travel = (px - pending.down_x).hypot(py - pending.down_y);
         if suppressed_by_drag
             || pending.button != button
             || pending.dragged
-            || (px - pending.down_x).hypot(py - pending.down_y) > CLICK_DRAG_TOLERANCE_PX
+            || travel > drag_threshold
         {
             return false;
         }
         let Some(down_path) = pending.down_path else {
             return false;
         };
-        let Some(up_path) =
-            Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
-        else {
-            return false;
-        };
-
-        // W3C UI Events: click dispatches on the lowest common inclusive ancestor of
-        // the MouseDown and MouseUp targets (preventing click misfires when sliding from
-        // one sibling button onto another, while allowing child-to-child wobble inside a button).
-        let common_len = down_path
-            .iter()
-            .zip(up_path.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut dispatch_path = down_path[..common_len].to_vec();
+        let up_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
 
         // If an `onmousedown` rebuild shifted a sibling index before `MouseUp`, recover the
-        // clickable ancestor via its surviving `EntityId`, explicit `id`, or `key` when it
-        // still contains `up_path`.
+        // clickable ancestor via its surviving `EntityId`, explicit `id`, or `key`.
         let recovered_path = pending
             .clickable_entity
             .and_then(|eid| self.layout_root.find_path_by_entity_id(eid))
             .or_else(|| {
                 pending.clickable_id.as_deref().and_then(|id| {
-                    self.collect_matching_layout_paths(|bp, _| {
+                    let matches = self.collect_matching_layout_paths(|bp, _| {
                         blueprint_nonempty_attr(bp, "id") == Some(id)
-                    })
-                    .into_iter()
-                    .find(|p| up_path.starts_with(p))
+                    });
+                    if let Some(ref up) = up_path {
+                        if let Some(p) = matches.iter().find(|p| up.starts_with(p)) {
+                            return Some(p.clone());
+                        }
+                    }
+                    if matches.len() == 1 {
+                        matches.into_iter().next()
+                    } else {
+                        None
+                    }
                 })
             })
             .or_else(|| {
@@ -3096,18 +3100,81 @@ impl AppRuntime {
                     .clickable_key
                     .as_ref()
                     .and_then(|(key_attr, key_val)| {
-                        self.collect_matching_layout_paths(|bp, _| {
+                        let matches = self.collect_matching_layout_paths(|bp, _| {
                             blueprint_nonempty_attr(bp, key_attr) == Some(key_val.as_str())
-                        })
-                        .into_iter()
-                        .find(|p| up_path.starts_with(p))
+                        });
+                        if let Some(ref up) = up_path {
+                            if let Some(p) = matches.iter().find(|p| up.starts_with(p)) {
+                                return Some(p.clone());
+                            }
+                        }
+                        if matches.len() == 1 {
+                            matches.into_iter().next()
+                        } else {
+                            None
+                        }
                     })
             });
-        if let Some(ent_path) = recovered_path {
-            if up_path.starts_with(&ent_path) && ent_path.len() > dispatch_path.len() {
-                dispatch_path = ent_path;
+
+        let dispatch_path = if self.click_slop_px > 0.0 {
+            // Within `click_slop_px`, preserve the original `MouseDown` target even if
+            // micro-jitter moved the cursor slightly past the element's edge.
+            if let Some(ref up) = up_path {
+                let common_len = down_path
+                    .iter()
+                    .zip(up.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let mut path = down_path[..common_len].to_vec();
+                if let Some(ent_path) = recovered_path {
+                    if ent_path.len() > path.len() {
+                        path = ent_path;
+                    }
+                } else if pending.clickable_entity.is_none()
+                    && down_path.len() > path.len()
+                    && !Self::resolve_chain_for_path(
+                        &self.root_blueprint,
+                        &self.layout_root,
+                        &down_path,
+                    )
+                    .is_empty()
+                {
+                    path = down_path;
+                }
+                path
+            } else if let Some(ent_path) = recovered_path {
+                ent_path
+            } else if pending.clickable_entity.is_none()
+                && !Self::resolve_chain_for_path(
+                    &self.root_blueprint,
+                    &self.layout_root,
+                    &down_path,
+                )
+                .is_empty()
+            {
+                down_path
+            } else {
+                return false;
             }
-        }
+        } else {
+            // Strict W3C UI Events LCA mode (`click_slop_px == 0.0`): click dispatches on
+            // the lowest common inclusive ancestor of the MouseDown and MouseUp targets.
+            let Some(up_path) = up_path else {
+                return false;
+            };
+            let common_len = down_path
+                .iter()
+                .zip(up_path.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut path = down_path[..common_len].to_vec();
+            if let Some(ent_path) = recovered_path {
+                if up_path.starts_with(&ent_path) && ent_path.len() > path.len() {
+                    path = ent_path;
+                }
+            }
+            path
+        };
 
         if button == 0 {
             self.dispatch_bubbling_event_from_path(

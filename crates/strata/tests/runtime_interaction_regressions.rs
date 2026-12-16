@@ -115,7 +115,7 @@ fn test_onclick_cancelled_on_drag_or_sibling_release_and_allows_child_wobble() {
         "Dragging beyond click tolerance must suppress onclick even if pointer returns"
     );
 
-    // 2. Press on Button A edge (x=98), slide 4px onto adjacent Button B (x=102) and release -> neither clicks.
+    // 2. Press on Button A edge (x=98), slide 10px (> default 6px click_slop_px) onto adjacent Button B (x=108) and release -> neither clicks.
     rt.step_event(&PlatformEvent::MouseDown {
         button: MouseButton::Left,
         x: 98.0,
@@ -123,13 +123,13 @@ fn test_onclick_cancelled_on_drag_or_sibling_release_and_allows_child_wobble() {
     });
     rt.step_event(&PlatformEvent::MouseUp {
         button: MouseButton::Left,
-        x: 102.0,
+        x: 108.0,
         y: 20.0,
     });
     assert_eq!(
         a_clicks.get(),
         0,
-        "Sliding off Button A must not click Button A"
+        "Sliding beyond click_slop_px off Button A must not click Button A"
     );
     assert_eq!(
         b_clicks.get(),
@@ -152,6 +152,122 @@ fn test_onclick_cancelled_on_drag_or_sibling_release_and_allows_child_wobble() {
         a_clicks.get(),
         1,
         "Small wobble between children inside the same clickable button must still trigger onclick"
+    );
+}
+
+#[test]
+fn test_click_slop_px_preserves_small_target_on_micro_jitter_and_suppresses_drags() {
+    let small_clicks = Rc::new(Cell::new(0usize));
+    let card_clicks = Rc::new(Cell::new(0usize));
+    let sc = Rc::clone(&small_clicks);
+    let cc = Rc::clone(&card_clicks);
+
+    let cfg = strata_platform::WindowConfig::default();
+    assert_eq!(cfg.click_slop_px, 6.0);
+    let custom_cfg = cfg.with_click_slop_px(5.0);
+    assert_eq!(custom_cfg.click_slop_px, 5.0);
+    assert_eq!(
+        strata_platform::WindowConfig::default()
+            .with_click_slop_px(-3.0)
+            .click_slop_px,
+        0.0
+    );
+
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div class="flex flex-col w-[300px] h-[200px]">
+                <div class="flex flex-row w-[300px] h-[40px]">
+                    <button
+                        id="tiny-btn"
+                        class="w-[16px] h-[16px]"
+                        onclick={move |_| sc.set(sc.get() + 1)}
+                    >
+                        "x"
+                    </button>
+                </div>
+                <div
+                    id="big-card"
+                    class="w-[200px] h-[100px]"
+                    onclick={move |_| cc.set(cc.get() + 1)}
+                >
+                    "Clickable Card"
+                </div>
+            </div>
+        },
+        300.0,
+        200.0,
+        1.0,
+    );
+    rt.apply_window_config(&custom_cfg);
+    assert_eq!(rt.click_slop_px(), 5.0);
+
+    // 1. Micro-jitter (3px <= 5px click_slop_px) past tiny button edge onto parent toolbar -> still clicks tiny-btn!
+    rt.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: 15.0,
+        y: 8.0,
+    });
+    rt.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: 18.0,
+        y: 8.0,
+    });
+    assert_eq!(
+        small_clicks.get(),
+        1,
+        "Micro-jitter <= click_slop_px past small button edge must still fire Click on original target"
+    );
+
+    // 2. Micro-jitter (2px <= 5px) past window edge (up_path = None) -> still clicks tiny-btn!
+    rt.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: 1.0,
+        y: 8.0,
+    });
+    rt.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: -1.0,
+        y: 8.0,
+    });
+    assert_eq!(
+        small_clicks.get(),
+        2,
+        "Micro-jitter <= click_slop_px past outer edge must still fire Click on original target"
+    );
+
+    // 3. Deliberate 20px drag inside larger clickable card (> 5px click_slop_px) -> suppresses Click.
+    rt.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: 20.0,
+        y: 60.0,
+    });
+    rt.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: 40.0,
+        y: 60.0,
+    });
+    assert_eq!(
+        card_clicks.get(),
+        0,
+        "Deliberate 20px drag inside a clickable container must suppress Click"
+    );
+
+    // 4. Setting click_slop_px to 0.0 restores strict W3C LCA (3px slip off tiny-btn drops Click).
+    rt.set_click_slop_px(0.0);
+    rt.step_event(&PlatformEvent::MouseDown {
+        button: MouseButton::Left,
+        x: 15.0,
+        y: 8.0,
+    });
+    rt.step_event(&PlatformEvent::MouseUp {
+        button: MouseButton::Left,
+        x: 18.0,
+        y: 8.0,
+    });
+    assert_eq!(
+        small_clicks.get(),
+        2,
+        "With click_slop_px = 0.0, slipping off tiny-btn must cancel Click"
     );
 }
 

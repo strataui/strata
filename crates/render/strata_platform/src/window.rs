@@ -261,6 +261,14 @@ pub struct WindowConfig {
     pub tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
     pub tooltip_style: HoverTooltipStyle,
+    /// Maximum pointer travel distance (in logical pixels) between `MouseDown` and `MouseUp`
+    /// that still qualifies as a `Click` (default `6.0` px).
+    ///
+    /// When `click_slop_px > 0.0` and travel is `<= click_slop_px`, `Click` still targets the
+    /// original `MouseDown` element even if micro-jitter moved the cursor past its edge.
+    /// Pointer travel exceeding `click_slop_px` suppresses `Click` as a drag. Setting `0.0`
+    /// enforces strict lowest-common-ancestor hit-testing with zero edge slop.
+    pub click_slop_px: f32,
 }
 
 impl WindowConfig {
@@ -317,6 +325,16 @@ impl WindowConfig {
     /// Configures visual styling and offset for native hover tooltips.
     pub fn with_tooltip_style(mut self, style: HoverTooltipStyle) -> Self {
         self.tooltip_style = style;
+        self
+    }
+
+    /// Configures the pointer-movement tolerance (in logical pixels) for `Click` synthesis.
+    pub fn with_click_slop_px(mut self, slop_px: f32) -> Self {
+        self.click_slop_px = if slop_px.is_finite() {
+            slop_px.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -442,6 +460,7 @@ impl Default for WindowConfig {
             backdrop_blur_mode: strata_render::BackdropBlurMode::ExactPerPanel,
             tooltip_delay: std::time::Duration::from_millis(450),
             tooltip_style: HoverTooltipStyle::default(),
+            click_slop_px: 6.0,
         }
     }
 }
