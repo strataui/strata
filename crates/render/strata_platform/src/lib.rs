@@ -171,7 +171,8 @@ pub use gtk_window::{
     cairo_rounded_rect, cairo_rounded_rect_radii, gtk_active_msaa_samples,
     gtk_active_present_mode_is_vsync, gtk_active_window_id, gtk_begin_window_drag,
     gtk_begin_window_drag_by_id, gtk_close, gtk_close_window, gtk_current_modifiers,
-    gtk_current_physical_key_event_id, gtk_destroy_gpu_state, gtk_focus_window,
+    gtk_current_physical_key_char, gtk_current_physical_key_event_id, gtk_destroy_gpu_state,
+    gtk_focus_window,
     gtk_focus_window_by_id, gtk_get_clipboard_text,
     gtk_gpu_2d_enabled, gtk_gpu_surface_is_active, gtk_is_closing, gtk_is_fullscreen,
     gtk_is_maximized, gtk_is_window_fullscreen, gtk_is_window_maximized, gtk_last_gpu_telemetry,
@@ -405,6 +406,10 @@ pub fn gtk_current_physical_key_event_id() -> u64 {
     0
 }
 #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+pub fn gtk_current_physical_key_char() -> Option<char> {
+    None
+}
+#[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
 pub fn gtk_set_present_mode(_mode: crate::surface::PresentMode) {}
 
 /// Returns the active non-zero physical key event sequence ID while inside a physical platform
@@ -418,6 +423,21 @@ pub fn current_physical_key_event_id() -> u64 {
     #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
     {
         0
+    }
+}
+
+/// Returns the OS keyboard-layout-resolved printable Unicode character for the active physical
+/// key press (preserving non-US layouts where e.g. `Shift+,` produces `;`), or `None` outside
+/// physical key press dispatch or for non-printable keys.
+#[inline]
+pub fn current_physical_key_char() -> Option<char> {
+    #[cfg(all(target_os = "linux", feature = "gtk-compat"))]
+    {
+        gtk_current_physical_key_char()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "gtk-compat")))]
+    {
+        None
     }
 }
 

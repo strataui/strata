@@ -2178,13 +2178,28 @@ impl AppRuntime {
         (handled, default_prevented, false)
     }
 
+    /// Resolves the W3C `KeyboardEvent.key` string for a platform key event, preferring the
+    /// OS keyboard-layout Unicode character when inside a printable non-chord physical key press
+    /// (so non-US layouts where `Shift+,` produces `;` emit `";"` instead of `":"`).
+    fn resolve_dom_key_for_event(
+        key: strata_platform::KeyCode,
+        modifiers: strata_platform::Modifiers,
+    ) -> String {
+        if !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
+            if let Some(ch) = strata_platform::current_physical_key_char() {
+                return ch.to_string();
+            }
+        }
+        Self::keycode_to_dom_key(key, modifiers.shift)
+    }
+
     fn dispatch_dom_key_event(
         &self,
         event_type: strata_dom::EventType,
         key: strata_platform::KeyCode,
         modifiers: strata_platform::Modifiers,
     ) -> (bool, bool, bool) {
-        let dom_key = Self::keycode_to_dom_key(key, modifiers.shift);
+        let dom_key = Self::resolve_dom_key_for_event(key, modifiers);
         let mut ev = strata_dom::Event::new(event_type);
         ev.key = dom_key;
         ev.ctrl_key = modifiers.ctrl;
@@ -2212,7 +2227,7 @@ impl AppRuntime {
                         && !modifiers.alt
                         && !modifiers.meta
                     {
-                        let dom_key = Self::keycode_to_dom_key(*key, modifiers.shift);
+                        let dom_key = Self::resolve_dom_key_for_event(*key, *modifiers);
                         let mut chars = dom_key.chars();
                         if let (Some(ch), None) = (chars.next(), chars.next()) {
                             if !ch.is_control() {

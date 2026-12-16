@@ -3955,6 +3955,7 @@ thread_local! {
     static DRAWING_AREA_HANDLE: std::cell::RefCell<Option<gtk::DrawingArea>> = const { std::cell::RefCell::new(None) };
     static ACTIVE_PRESENT_MODE: std::cell::Cell<crate::surface::PresentMode> = const { std::cell::Cell::new(crate::surface::PresentMode::Fifo) };
     static ACTIVE_PHYSICAL_KEY_EVENT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ACTIVE_PHYSICAL_KEY_CHAR: std::cell::Cell<Option<char>> = const { std::cell::Cell::new(None) };
     static NEXT_PHYSICAL_KEY_EVENT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     static ACTIVE_BACKDROP_BLUR_MODE: std::cell::Cell<strata_render::BackdropBlurMode> =
@@ -7000,6 +7001,13 @@ pub fn gtk_current_physical_key_event_id() -> u64 {
     ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.get())
 }
 
+/// Returns the OS keyboard-layout-resolved printable Unicode character for the active GTK
+/// `key_press_event` (e.g. `Some(';')` when `Shift+,` produces `;` on a Turkish/European layout),
+/// or `None` for non-printable keys or outside `key_press_event` dispatch.
+pub fn gtk_current_physical_key_char() -> Option<char> {
+    ACTIVE_PHYSICAL_KEY_CHAR.with(|c| c.get())
+}
+
 /// Dynamically updates the active GTK window swapchain presentation mode (for example, switching
 /// to `PresentMode::Mailbox` while a text input or code editor is focused).
 pub fn gtk_set_present_mode(mode: crate::surface::PresentMode) {
@@ -8161,6 +8169,7 @@ where
 fn clear_gtk_session_tls() {
     let _ = IS_CLOSING.try_with(|c| c.set(true));
     let _ = ACTIVE_PHYSICAL_KEY_EVENT_ID.try_with(|c| c.set(0));
+    let _ = ACTIVE_PHYSICAL_KEY_CHAR.try_with(|c| c.set(None));
     // Destroy all thread-local GPU swapchain & offscreen wgpu renderer state while the
     // main thread and GTK/X11 connection are still alive, never during `__call_tls_dtors`.
     gtk_destroy_gpu_state();
@@ -9260,20 +9269,25 @@ where
     window.connect_key_press_event(move |_widget, event| {
         use gtk::prelude::*;
 
-        struct PhysicalKeyEventGuard(u64);
+        struct PhysicalKeyEventGuard(u64, Option<char>);
         impl Drop for PhysicalKeyEventGuard {
             fn drop(&mut self) {
                 ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.set(self.0));
+                ACTIVE_PHYSICAL_KEY_CHAR.with(|c| c.set(self.1));
             }
         }
         let prev_phys_id = ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.get());
+        let prev_phys_char = ACTIVE_PHYSICAL_KEY_CHAR.with(|c| c.get());
         let phys_id = NEXT_PHYSICAL_KEY_EVENT_ID.with(|n| {
             let id = n.get().max(1);
             n.set(id.wrapping_add(1).max(1));
             id
         });
+        let keyval = event.keyval();
+        let phys_char = keyval.to_unicode().filter(|c| !c.is_control());
         ACTIVE_PHYSICAL_KEY_EVENT_ID.with(|c| c.set(phys_id));
-        let _phys_guard = PhysicalKeyEventGuard(prev_phys_id);
+        ACTIVE_PHYSICAL_KEY_CHAR.with(|c| c.set(phys_char));
+        let _phys_guard = PhysicalKeyEventGuard(prev_phys_id, prev_phys_char);
 
         let state = event.state();
         let modifiers = crate::events::Modifiers {
@@ -9289,7 +9303,6 @@ where
             return gtk::glib::Propagation::Stop;
         }
 
-        let keyval = event.keyval();
         let key_name = keyval.name().unwrap_or_default();
         let key_code = resolve_gtk_keycode(key_name.as_str(), event.hardware_keycode());
 
