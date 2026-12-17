@@ -476,13 +476,32 @@ impl AppRuntime {
                     strata_style::types::Cursor::Default => {}
                 }
 
-                let is_portal_backdrop = attributes.iter().any(|a| {
-                    matches!(
-                        a,
-                        strata_dom::Attribute::Property { key, value }
-                            if key == "data-portal-backdrop" && value == "true"
-                    )
-                });
+                let has_prop = |name: &str, val: &str| {
+                    attributes.iter().any(|a| {
+                        matches!(
+                            a,
+                            strata_dom::Attribute::Property { key, value }
+                                if key == name && value == val
+                        )
+                    })
+                };
+                // Explicit default-cursor surfaces (window drag regions, `cursor-default`)
+                // stop the ancestor walk so a distant Click listener cannot leak a pointer.
+                let is_default_surface = has_prop("data-cursor", "default")
+                    || has_prop("data-app-region", "drag")
+                    || classes.iter().any(|c| {
+                        c.split_whitespace().any(|tok| tok == "cursor-default")
+                    });
+                let is_portal_backdrop = has_prop("data-portal-backdrop", "true")
+                    || has_prop("data-dismiss-backdrop", "true");
+                if is_default_surface
+                    && !matches!(tag, Tag::Button | Tag::A)
+                    && !classes.iter().any(|c| {
+                        c.split_whitespace().any(|tok| tok == "cursor-pointer")
+                    })
+                {
+                    return strata_platform::window::CursorIcon::Default;
+                }
                 let has_pointer = matches!(tag, Tag::Button | Tag::A)
                     || classes.iter().any(|c| {
                         c.split_whitespace()
