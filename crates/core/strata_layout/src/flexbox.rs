@@ -28,6 +28,8 @@ struct FlexItemMeta {
     auto_margin_cross_start: bool,
     auto_margin_cross_end: bool,
     baseline_offset: f32,
+    /// Pass 1 skipped the speculative layout (definite size + flex-grow); Pass 2 must lay out.
+    pass1_layout_skipped: bool,
 }
 
 struct FlexLine {
@@ -421,8 +423,14 @@ pub fn solve_flexbox_with_definite_cross_guarded(
                 target_avail_h,
             )
         });
+        // A grow item with a definite size gets re-laid out at its final size in Pass 2 anyway;
+        // skipping the speculative Pass 1 layout avoids O(2^depth) nested re-layout.
+        let skip_pass1 = effective_align != AlignItems::Baseline
+            && child.style.flex_grow > 0.0
+            && (is_row || inner_height.is_some());
         let (mut child_w, mut child_h, cached_baseline_opt) =
             match (clamped_item_w, resolved_item_h) {
+                (Some(w), Some(h)) if skip_pass1 => (w, h, None),
                 (Some(w), Some(h)) => {
                     let saved_w = child.style.width;
                     let saved_min_w = child.style.min_width;
@@ -674,6 +682,7 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             auto_margin_cross_start: auto_m_cross_start,
             auto_margin_cross_end: auto_m_cross_end,
             baseline_offset,
+            pass1_layout_skipped: skip_pass1 && clamped_item_w.is_some() && resolved_item_h.is_some(),
         });
     }
 
@@ -1086,7 +1095,8 @@ pub fn solve_flexbox_with_definite_cross_guarded(
             } else {
                 container.children[it.index].geometry.border_box.height
             };
-            if (it.resolved_main - it.hypothetical_main).abs() > 0.5
+            if it.pass1_layout_skipped
+                || (it.resolved_main - it.hypothetical_main).abs() > 0.5
                 || (is_row && (it.resolved_main - prev_main).abs() > 0.5)
             {
                 let child = &mut container.children[it.index];

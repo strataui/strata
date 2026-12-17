@@ -3872,6 +3872,7 @@ impl AppRuntime {
                 tooltip_dismissed || res.needs_redraw() || dynamic_updated
             }
             PlatformEvent::DoubleClick { x, y, .. } => {
+                self.cancel_pending_click();
                 self.last_mouse_pos = (*x, *y);
                 let tooltip_dismissed = self.dismiss_hover_tooltip_and_repaint();
                 let dbl_handled = self.dispatch_dblclick(*x, *y);

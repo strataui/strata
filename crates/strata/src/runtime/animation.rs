@@ -220,8 +220,71 @@ impl AppRuntime {
         }
     }
 
+    fn collect_explicit_id_paths_rec(
+        node: &LayoutNode,
+        bp: Option<&NodeBlueprint>,
+        parent_hash: u64,
+        child_index: usize,
+        path: &mut Vec<usize>,
+        out: &mut std::collections::HashMap<Vec<usize>, u64>,
+    ) {
+        let node_id = blueprint_node_identity_hash(parent_hash, child_index, bp);
+        if blueprint_has_explicit_identity(bp) {
+            out.insert(path.clone(), node_id);
+        }
+        let flat_children = flattened_blueprint_children(bp);
+        for (idx, child) in node.children.iter().enumerate() {
+            path.push(idx);
+            Self::collect_explicit_id_paths_rec(
+                child,
+                flat_children.get(idx).copied(),
+                node_id,
+                idx,
+                path,
+                out,
+            );
+            path.pop();
+        }
+    }
+
+    fn tree_has_any_animation_or_transition(node: &LayoutNode) -> bool {
+        if !node.style.transitions.is_empty()
+            || !node.style.animations.is_empty()
+            || node.style.starting_style.is_some()
+        {
+            return true;
+        }
+        node.children
+            .iter()
+            .any(Self::tree_has_any_animation_or_transition)
+    }
+
     /// Synchronizes running animations and transitions with the current layout tree.
     pub fn sync_tree_animations(&mut self, now_ms: f64) {
+        // Fast path: with no running animations/transitions and no style in the tree declaring
+        // any, a full walk (cloning every node style and path) cannot change anything.
+        if !self.transition_manager.has_active_transitions()
+            && !self.animation_manager.has_active_animations()
+            && !Self::tree_has_any_animation_or_transition(&self.layout_root)
+        {
+            self.base_node_styles.clear();
+            self.previous_node_styles.clear();
+            self.previous_child_counts.clear();
+            self.node_paths.clear();
+            self.path_node_ids.clear();
+            // Keep stable identities for explicit `id`/`key` nodes (resize observers, reparenting).
+            let mut out = std::collections::HashMap::new();
+            Self::collect_explicit_id_paths_rec(
+                &self.layout_root,
+                Some(&self.root_blueprint),
+                0xcbf29ce484222325u64,
+                0,
+                &mut Vec::new(),
+                &mut out,
+            );
+            self.path_node_ids = out;
+            return;
+        }
         let mut new_base_styles = std::collections::HashMap::new();
         let mut new_node_paths = std::collections::HashMap::new();
         let mut new_path_node_ids = std::collections::HashMap::new();
@@ -312,6 +375,13 @@ impl AppRuntime {
         boundaries: &[Vec<usize>],
         now_ms: f64,
     ) -> bool {
+        if !boundaries.is_empty()
+            && !self.transition_manager.has_active_transitions()
+            && !self.animation_manager.has_active_animations()
+            && !Self::tree_has_any_animation_or_transition(&self.layout_root)
+        {
+            return true;
+        }
         if boundaries.is_empty() || self.base_node_styles.is_empty() {
             return false;
         }

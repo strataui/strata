@@ -508,6 +508,68 @@ impl DisplayList {
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
     }
+
+    /// Removes adjacent `PopClip`/`PushClip` (and `PopTransform`/`PushTransform`) pairs that
+    /// re-establish exactly the state that was just left, e.g. consecutive siblings sharing the
+    /// same `overflow: hidden` ancestors. Runs in a single linear pass and preserves rendering.
+    ///
+    /// Must not be used on display lists whose command indices are recorded in paint slots.
+    pub fn coalesce_redundant_clips(&mut self) {
+        let cmds = std::mem::take(&mut self.commands);
+        let mut out: Vec<DrawCommand> = Vec::with_capacity(cmds.len());
+        let mut open_clips: Vec<DrawCommand> = Vec::new();
+        let mut open_txs: Vec<DrawCommand> = Vec::new();
+        let mut popped: Vec<DrawCommand> = Vec::new();
+        for cmd in cmds {
+            match cmd {
+                DrawCommand::PushClip { .. } => {
+                    if matches!(out.last(), Some(DrawCommand::PopClip))
+                        && popped.last() == Some(&cmd)
+                    {
+                        out.pop();
+                        popped.pop();
+                        open_clips.push(cmd);
+                    } else {
+                        popped.clear();
+                        open_clips.push(cmd.clone());
+                        out.push(cmd);
+                    }
+                }
+                DrawCommand::PushTransform { .. } => {
+                    if matches!(out.last(), Some(DrawCommand::PopTransform))
+                        && popped.last() == Some(&cmd)
+                    {
+                        out.pop();
+                        popped.pop();
+                        open_txs.push(cmd);
+                    } else {
+                        popped.clear();
+                        open_txs.push(cmd.clone());
+                        out.push(cmd);
+                    }
+                }
+                DrawCommand::PopClip => {
+                    match open_clips.pop() {
+                        Some(push) => popped.push(push),
+                        None => popped.clear(),
+                    }
+                    out.push(cmd);
+                }
+                DrawCommand::PopTransform => {
+                    match open_txs.pop() {
+                        Some(push) => popped.push(push),
+                        None => popped.clear(),
+                    }
+                    out.push(cmd);
+                }
+                other => {
+                    popped.clear();
+                    out.push(other);
+                }
+            }
+        }
+        self.commands = out;
+    }
 }
 
 /// Tracks damaged (dirty) screen regions across frames to minimize redraw overhead.
@@ -690,6 +752,7 @@ impl Compositor {
         Self::paint_stacking_context_guarded_with_scrollbars(
             root, &mut list, cull_rect, scrollbars, 0,
         );
+        list.coalesce_redundant_clips();
         list
     }
 
@@ -722,6 +785,7 @@ impl Compositor {
             0,
             None,
         );
+        list.coalesce_redundant_clips();
         list
     }
 
@@ -3194,5 +3258,66 @@ mod scroll_cull_tests {
                 "is_stacking_context={is_stacking_context}: child far below viewport (y=500..540 with scroll_y=150) must be culled"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod coalesce_clip_tests {
+    use super::*;
+
+    fn clip(x: f32) -> DrawCommand {
+        DrawCommand::PushClip {
+            bounds: Rect::new(x, 0.0, 10.0, 10.0),
+            radius: BorderRadius::default(),
+        }
+    }
+
+    fn draw(x: f32) -> DrawCommand {
+        DrawCommand::DrawRect {
+            bounds: Rect::new(x, 0.0, 1.0, 1.0),
+            color: Color::default(),
+        }
+    }
+
+    #[test]
+    fn nested_identical_clip_runs_are_coalesced() {
+        let mut list = DisplayList::new();
+        for c in [
+            clip(1.0),
+            clip(2.0),
+            draw(1.0),
+            DrawCommand::PopClip,
+            DrawCommand::PopClip,
+            clip(1.0),
+            clip(2.0),
+            draw(2.0),
+            DrawCommand::PopClip,
+            DrawCommand::PopClip,
+        ] {
+            list.push(c);
+        }
+        list.coalesce_redundant_clips();
+        assert_eq!(
+            list.commands,
+            vec![
+                clip(1.0),
+                clip(2.0),
+                draw(1.0),
+                draw(2.0),
+                DrawCommand::PopClip,
+                DrawCommand::PopClip
+            ]
+        );
+    }
+
+    #[test]
+    fn different_clips_are_not_merged() {
+        let mut list = DisplayList::new();
+        for c in [clip(1.0), draw(1.0), DrawCommand::PopClip, clip(2.0), draw(2.0), DrawCommand::PopClip] {
+            list.push(c);
+        }
+        let before = list.commands.clone();
+        list.coalesce_redundant_clips();
+        assert_eq!(list.commands, before);
     }
 }

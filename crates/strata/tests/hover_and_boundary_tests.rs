@@ -313,3 +313,217 @@ fn test_ancestor_hover_propagation_and_sibling_isolation() {
         "Sibling button must remain unhovered"
     );
 }
+
+#[test]
+fn hover_tooltip_adds_width_slack_and_expands_box_height_on_wrap() {
+    let view = View::new(NodeBlueprint::element(
+        Tag::Div,
+        "w-[400px] h-[200px]",
+        Vec::new(),
+        Vec::new(),
+    ));
+    let mut rt = AppRuntime::new(view, 400.0, 200.0, 1.0);
+    rt.hover_tooltip_visible = true;
+    rt.hover_tooltip_anchor = (40.0, 40.0);
+
+    // 1. Single-line tooltip gets >= 2px width slack above measured text width so the last word
+    //    cannot spuriously wrap onto a second line.
+    let label = "Enable as Pluggable Input Pin";
+    rt.hover_tooltip_text = Some(label.to_string());
+    let style = rt.hover_tooltip_style;
+    let (tw, _th) = strata_layout::measure_text_bounds_styled_with_family(
+        label,
+        style.font_size.max(6.0),
+        style.line_height.max(1.0),
+        Some(style.max_width.max(24.0)),
+        false,
+        strata_primitives::AtomId::FONT_SANS,
+        strata_style::types::FontWeight::Normal,
+        strata_style::types::FontStyle::Normal,
+    );
+    rt.display_list.clear();
+    rt.render_hover_tooltip();
+    let mut single_box_h = 0.0_f32;
+    let mut single_text_bw = 0.0_f32;
+    for cmd in &rt.display_list.commands {
+        match cmd {
+            strata_render::compositor::DrawCommand::DrawRoundedRect { bounds, .. } => {
+                single_box_h = bounds.height;
+            }
+            strata_render::compositor::DrawCommand::DrawText { bounds_width, .. } => {
+                single_text_bw = bounds_width.unwrap_or(0.0);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        single_text_bw >= tw + 2.0 - 0.01,
+        "single-line tooltip DrawText bounds_width ({single_text_bw}) must include +2px slack over measured width ({tw})"
+    );
+
+    // 2. Genuinely wrapping multi-line tooltip expands box_h beyond single-line height.
+    rt.hover_tooltip_text = Some(
+        "This is a genuinely long tooltip description that must wrap across multiple lines inside the maximum tooltip width."
+            .to_string(),
+    );
+    rt.display_list.clear();
+    rt.render_hover_tooltip();
+    let mut wrapped_box_h = 0.0_f32;
+    let mut wrapped_text_bh = 0.0_f32;
+    for cmd in &rt.display_list.commands {
+        match cmd {
+            strata_render::compositor::DrawCommand::DrawRoundedRect { bounds, .. } => {
+                wrapped_box_h = bounds.height;
+            }
+            strata_render::compositor::DrawCommand::DrawText { bounds_height, .. } => {
+                wrapped_text_bh = bounds_height.unwrap_or(0.0);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        wrapped_box_h > single_box_h + style.font_size * 0.8,
+        "wrapping tooltip box_h ({wrapped_box_h}) must expand beyond single-line height ({single_box_h})"
+    );
+    assert!(
+        wrapped_box_h >= wrapped_text_bh + style.padding_y * 2.0 - 0.01,
+        "rounded tooltip background ({wrapped_box_h}) must enclose wrapped DrawText height ({wrapped_text_bh})"
+    );
+}
+
+#[test]
+fn double_click_cancels_pending_click_and_does_not_click_replacement_element() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let replaced = Rc::new(Cell::new(false));
+    let dbl_count = Rc::new(Cell::new(0usize));
+    let b_click_count = Rc::new(Cell::new(0usize));
+
+    let make_view = {
+        let replaced = Rc::clone(&replaced);
+        let dbl_count = Rc::clone(&dbl_count);
+        let b_click_count = Rc::clone(&b_click_count);
+        move || {
+            if !replaced.get() {
+                let rep = Rc::clone(&replaced);
+                let dbl = Rc::clone(&dbl_count);
+                View::new(NodeBlueprint::element(
+                    Tag::Div,
+                    "w-[200px] h-[60px]",
+                    vec![
+                        Attribute::property("id", "item-a"),
+                        Attribute::event_listener(EventType::DblClick, move |_| {
+                            dbl.set(dbl.get() + 1);
+                            rep.set(true);
+                        }),
+                    ],
+                    vec![NodeBlueprint::text("Item A")],
+                ))
+            } else {
+                let clk = Rc::clone(&b_click_count);
+                View::new(NodeBlueprint::element(
+                    Tag::Div,
+                    "w-[200px] h-[60px]",
+                    vec![
+                        Attribute::property("id", "item-b"),
+                        Attribute::event_listener(EventType::Click, move |_| {
+                            clk.set(clk.get() + 1);
+                        }),
+                    ],
+                    vec![NodeBlueprint::text("Item B")],
+                ))
+            }
+        }
+    };
+
+    let mut rt = AppRuntime::from_root(&make_view, 200.0, 60.0, 1.0);
+
+    // 1. First click
+    rt.step_event(&strata_platform::PlatformEvent::MouseDown {
+        x: 50.0,
+        y: 25.0,
+        button: strata_platform::MouseButton::Left,
+    });
+    rt.step_event(&strata_platform::PlatformEvent::MouseUp {
+        x: 50.0,
+        y: 25.0,
+        button: strata_platform::MouseButton::Left,
+    });
+
+    // 2. Second press arms `pending_click`, then native DoubleClick arrives before MouseUp
+    //    and replaces `#item-a` with `#item-b`.
+    rt.step_event(&strata_platform::PlatformEvent::MouseDown {
+        x: 50.0,
+        y: 25.0,
+        button: strata_platform::MouseButton::Left,
+    });
+    rt.step_event(&strata_platform::PlatformEvent::DoubleClick {
+        x: 50.0,
+        y: 25.0,
+        button: strata_platform::MouseButton::Left,
+    });
+    rt.update_root(&make_view);
+    rt.step_event(&strata_platform::PlatformEvent::MouseUp {
+        x: 50.0,
+        y: 25.0,
+        button: strata_platform::MouseButton::Left,
+    });
+
+    assert_eq!(dbl_count.get(), 1, "DoubleClick must fire on #item-a");
+    assert_eq!(
+        b_click_count.get(),
+        0,
+        "MouseUp after DoubleClick must not fire spurious onclick on replacement #item-b"
+    );
+}
+
+#[test]
+fn mouse_up_does_not_click_replaced_element_with_different_id() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let b_click_count = Rc::new(Cell::new(0usize));
+    let mut rt = AppRuntime::new(
+        View::new(NodeBlueprint::element(
+            Tag::Div,
+            "w-[200px] h-[60px]",
+            vec![Attribute::property("id", "btn-a")],
+            vec![NodeBlueprint::text("A")],
+        )),
+        200.0,
+        60.0,
+        1.0,
+    );
+
+    rt.step_event(&strata_platform::PlatformEvent::MouseDown {
+        x: 40.0,
+        y: 20.0,
+        button: strata_platform::MouseButton::Left,
+    });
+
+    let clk = Rc::clone(&b_click_count);
+    rt.update_view(View::new(NodeBlueprint::element(
+        Tag::Div,
+        "w-[200px] h-[60px]",
+        vec![
+            Attribute::property("id", "btn-b"),
+            Attribute::event_listener(EventType::Click, move |_| {
+                clk.set(clk.get() + 1);
+            }),
+        ],
+        vec![NodeBlueprint::text("B")],
+    )));
+
+    rt.step_event(&strata_platform::PlatformEvent::MouseUp {
+        x: 40.0,
+        y: 20.0,
+        button: strata_platform::MouseButton::Left,
+    });
+
+    assert_eq!(
+        b_click_count.get(),
+        0,
+        "MouseUp must not fire onclick on a newly-mounted element whose id changed since MouseDown"
+    );
+}

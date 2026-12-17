@@ -3003,6 +3003,23 @@ impl AppRuntime {
                 })
             })
             .unwrap_or((None, None, None));
+        let (down_target_id, down_target_key) = down_path
+            .as_ref()
+            .and_then(|path| {
+                let chain =
+                    Self::resolve_chain_for_path(&self.root_blueprint, &self.layout_root, path);
+                chain
+                    .iter()
+                    .rev()
+                    .find(|(bp, _)| matches!(bp, NodeBlueprint::Element { .. }))
+                    .map(|(bp, _)| {
+                        (
+                            blueprint_nonempty_attr(bp, "id").map(str::to_string),
+                            blueprint_explicit_key(bp),
+                        )
+                    })
+            })
+            .unwrap_or((None, None));
         self.pending_click = Some(PendingMouseClick {
             button,
             down_x: px,
@@ -3011,6 +3028,8 @@ impl AppRuntime {
             clickable_entity,
             clickable_id,
             clickable_key,
+            down_target_id,
+            down_target_key,
             dragged: false,
         });
     }
@@ -3131,6 +3150,14 @@ impl AppRuntime {
                     })
             });
 
+        // If the clickable ancestor that received `MouseDown` had an explicit identity and is
+        // no longer present in the tree, do not fire `onclick` on a replacement element.
+        if (pending.clickable_id.is_some() || pending.clickable_key.is_some())
+            && recovered_path.is_none()
+        {
+            return false;
+        }
+
         let dispatch_path = if self.click_slop_px > 0.0 {
             // Within `click_slop_px`, preserve the original `MouseDown` target even if
             // micro-jitter moved the cursor slightly past the element's edge.
@@ -3141,7 +3168,7 @@ impl AppRuntime {
                     .take_while(|(a, b)| a == b)
                     .count();
                 let mut path = down_path[..common_len].to_vec();
-                if let Some(ent_path) = recovered_path {
+                if let Some(ent_path) = recovered_path.clone() {
                     if ent_path.len() > path.len() {
                         path = ent_path;
                     }
@@ -3154,10 +3181,10 @@ impl AppRuntime {
                     )
                     .is_empty()
                 {
-                    path = down_path;
+                    path = down_path.clone();
                 }
                 path
-            } else if let Some(ent_path) = recovered_path {
+            } else if let Some(ent_path) = recovered_path.clone() {
                 ent_path
             } else if pending.clickable_entity.is_none()
                 && !Self::resolve_chain_for_path(
@@ -3167,7 +3194,7 @@ impl AppRuntime {
                 )
                 .is_empty()
             {
-                down_path
+                down_path.clone()
             } else {
                 return false;
             }
@@ -3183,13 +3210,41 @@ impl AppRuntime {
                 .take_while(|(a, b)| a == b)
                 .count();
             let mut path = down_path[..common_len].to_vec();
-            if let Some(ent_path) = recovered_path {
+            if let Some(ent_path) = recovered_path.clone() {
                 if up_path.starts_with(&ent_path) && ent_path.len() > path.len() {
                     path = ent_path;
                 }
             }
             path
         };
+
+        if recovered_path.is_none()
+            && (pending.down_target_id.is_some() || pending.down_target_key.is_some())
+            && dispatch_path == down_path
+        {
+            let chain = Self::resolve_chain_for_path(
+                &self.root_blueprint,
+                &self.layout_root,
+                &dispatch_path,
+            );
+            let Some((cur_el, _)) = chain
+                .iter()
+                .rev()
+                .find(|(bp, _)| matches!(bp, NodeBlueprint::Element { .. }))
+            else {
+                return false;
+            };
+            if pending.down_target_id.is_some()
+                && blueprint_nonempty_attr(cur_el, "id") != pending.down_target_id.as_deref()
+            {
+                return false;
+            }
+            if pending.down_target_key.is_some()
+                && blueprint_explicit_key(cur_el) != pending.down_target_key
+            {
+                return false;
+            }
+        }
 
         if button == 0 {
             self.dispatch_bubbling_event_from_path(

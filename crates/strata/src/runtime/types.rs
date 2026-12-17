@@ -272,6 +272,10 @@ pub(crate) struct PendingMouseClick {
     pub clickable_id: Option<String>,
     /// Explicit `key="..."` or `data-key="..."` of the deepest clickable ancestor on `MouseDown`.
     pub clickable_key: Option<(String, String)>,
+    /// Explicit `id="..."` of the deepest hit-tested element on `MouseDown`, if present.
+    pub down_target_id: Option<String>,
+    /// Explicit `key="..."` or `data-key="..."` of the deepest hit-tested element on `MouseDown`.
+    pub down_target_key: Option<(String, String)>,
     /// Set to `true` once pointer travel exceeds drag tolerance or a drag gesture initiates.
     pub dragged: bool,
 }

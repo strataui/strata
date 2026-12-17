@@ -2245,6 +2245,9 @@ impl AppRuntime {
         let max_text_w = (self.viewport_width - pad_x * 2.0 - margin * 2.0)
             .clamp(24.0_f32.min(max_allowed_w), max_allowed_w);
 
+        // Add a small subpixel width slack (+2.0 px) so single-line tooltips never spuriously
+        // wrap their last word due to measurer vs renderer advance rounding.
+        const WIDTH_SLACK: f32 = 2.0;
         let (tw, th) = strata_layout::measure_text_bounds_styled_with_family(
             text,
             font_size,
@@ -2255,11 +2258,31 @@ impl AppRuntime {
             font_weight,
             strata_style::types::FontStyle::Normal,
         );
-        let text_w = tw.max(12.0).min(max_text_w);
-        let text_h = th.max(font_size * line_height);
+        let text_w = (tw + WIDTH_SLACK).max(12.0).min(max_text_w);
         let box_w = (text_w + pad_x * 2.0)
             .ceil()
             .min((self.viewport_width - margin * 2.0).max(24.0));
+        let inner_w = (box_w - pad_x * 2.0).max(1.0);
+        // Re-measure wrapped height at the final `inner_w` whenever the tooltip is width-clamped
+        // so `box_h` always covers all wrapped lines cleanly inside the rounded background.
+        let wrapped_h = if inner_w + 0.01 < tw + WIDTH_SLACK || text.contains('\n') {
+            strata_layout::measure_text_bounds_styled_with_family(
+                text,
+                font_size,
+                line_height,
+                Some(inner_w),
+                false,
+                font_family,
+                font_weight,
+                strata_style::types::FontStyle::Normal,
+            )
+            .1
+        } else {
+            th
+        };
+        let single_line_h =
+            strata_render::compositor::effective_draw_text_line_height(font_size, line_height);
+        let text_h = th.max(wrapped_h).max(single_line_h);
         let box_h = (text_h + pad_y * 2.0)
             .ceil()
             .min((self.viewport_height - margin * 2.0).max(22.0));

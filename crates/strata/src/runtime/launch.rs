@@ -1340,6 +1340,7 @@ where
                 }
             }
             if let strata_platform::PlatformEvent::DoubleClick { button, x, y } = event {
+                rt.cancel_pending_click();
                 let _btn_idx = button.to_button_index();
                 if *button == strata_platform::MouseButton::Left && allow_maximize {
                     let region = AppRuntime::hit_test_property(
