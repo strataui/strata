@@ -238,6 +238,8 @@ pub struct AppRuntime {
     pub hover_tooltip_since: Option<std::time::Instant>,
     /// Whether the native hover tooltip popup is currently displayed.
     pub hover_tooltip_visible: bool,
+    /// Bounding box of the native hover tooltip rendered into the current display list tail, if any.
+    pub(crate) last_hover_tooltip_bounds: Option<strata_layout::Rect>,
     /// Dwell delay before a native hover tooltip becomes visible.
     pub hover_tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
@@ -336,6 +338,8 @@ pub struct AppRuntime {
     pub(crate) stylesheet_index: StylesheetSelectorIndex,
     /// Cached document-root inherited style (`:root` / `html` / `body` custom properties & defaults).
     pub(crate) cached_root_inherited_style: Option<ComputedStyle>,
+    /// Cached key `(is_dark_mode, root_classes, root_attrs_hash)` guarding `cached_root_inherited_style`.
+    pub(crate) cached_root_style_sig: Option<(bool, u64)>,
     /// Whether the active rendering backend consumes compiled 2D GPU path segments.
     /// Defaults to `strata_platform::gtk_gpu_2d_enabled()` so Cairo software 2D frames
     /// skip redundant path tessellation.
@@ -593,6 +597,7 @@ impl AppRuntime {
             hover_tooltip_anchor: (0.0, 0.0),
             hover_tooltip_since: None,
             hover_tooltip_visible: false,
+            last_hover_tooltip_bounds: None,
             hover_tooltip_delay: std::time::Duration::from_millis(450),
             hover_tooltip_style: strata_platform::HoverTooltipStyle::default(),
             click_slop_px: CLICK_DRAG_TOLERANCE_PX,
@@ -641,6 +646,7 @@ impl AppRuntime {
             cached_style_entries: Vec::new(),
             stylesheet_index: StylesheetSelectorIndex::default(),
             cached_root_inherited_style: None,
+            cached_root_style_sig: None,
             gpu_2d_paths_enabled: strata_platform::gtk_gpu_2d_enabled(),
             pointer_capture_target: None,
             has_resize_listeners: false,

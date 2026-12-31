@@ -288,7 +288,12 @@ impl AppRuntime {
                 ),
             );
         }
-        if isolated_anim_synced && !self.had_active_animations && !self.has_active_animations() {
+        let layout_animations_active = self.transition_manager.has_layout_affecting_transitions()
+            || self.animation_manager.has_layout_affecting_animations();
+        if isolated_anim_synced && !layout_animations_active {
+            if self.had_active_animations || self.has_active_animations() {
+                self.apply_animations_to_layout_tree();
+            }
             self.reconcile_pointer_capture_after_view_update();
             self.refresh_hover_tooltip_after_view_update();
             if self.tick_isolated_boundaries(isolated_boundaries) {
@@ -305,10 +310,16 @@ impl AppRuntime {
     /// and compiling a new display list.
     pub fn update_view(&mut self, new_view: View) {
         let animations_were_active = self.had_active_animations || self.has_active_animations();
+        let layout_animations_were_active = self
+            .transition_manager
+            .has_layout_affecting_transitions()
+            || self.animation_manager.has_layout_affecting_animations();
         if animations_were_active {
-            self.unapply_scroll_offsets();
-            self.applied_scroll_offsets.clear();
-            self.applied_portal_offsets.clear();
+            if layout_animations_were_active {
+                self.unapply_scroll_offsets();
+                self.applied_scroll_offsets.clear();
+                self.applied_portal_offsets.clear();
+            }
             self.restore_base_styles_to_layout_tree();
         }
         let mut next_blueprint = new_view.root.flatten_fragments();
@@ -354,15 +365,44 @@ impl AppRuntime {
             is_mouse_down: self.is_mouse_down,
             is_dark_mode: self.is_dark_mode,
         };
+        let root_style_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            if let NodeBlueprint::Element {
+                classes,
+                attributes,
+                ..
+            } = &self.root_blueprint
+            {
+                for c in classes.iter() {
+                    c.hash(&mut h);
+                }
+                for a in attributes {
+                    if let strata_dom::Attribute::Property { key, value } = a {
+                        key.hash(&mut h);
+                        value.hash(&mut h);
+                    }
+                }
+            }
+            (self.is_dark_mode, h.finish())
+        };
         let next_root_inherited = if !self.cached_stylesheets.is_empty() {
-            Some(Self::resolve_document_root_inherited_style(
-                &self.root_blueprint,
-                &self.cached_stylesheets,
-                &ctx,
-            ))
+            if sheets_unchanged
+                && self.cached_root_style_sig == Some(root_style_sig)
+                && self.cached_root_inherited_style.is_some()
+            {
+                self.cached_root_inherited_style.clone()
+            } else {
+                Some(Self::resolve_document_root_inherited_style(
+                    &self.root_blueprint,
+                    &self.cached_stylesheets,
+                    &ctx,
+                ))
+            }
         } else {
             None
         };
+        self.cached_root_style_sig = Some(root_style_sig);
         let root_inherited_changed = match (&self.cached_root_inherited_style, &next_root_inherited)
         {
             (Some(a), Some(b)) => !Self::inherited_style_equal(a, b),
@@ -429,13 +469,14 @@ impl AppRuntime {
         // R5: Promote in-flow mutations strictly contained inside size-invariant layout boundaries
         // (e.g. clipped/scrollable `flex-1 min-h-0 overflow-y-auto` panes and fixed sidebars)
         // into isolated boundary relayouts so clean sibling panes skip full root layout.
+        let layout_animations_active = self.transition_manager.has_layout_affecting_transitions()
+            || self.animation_manager.has_layout_affecting_animations();
         if matches!(reconcile_outcome, Some(ReconcileOutcome::MutatedInFlow))
             && !mutated_in_flow_paths.is_empty()
             && !root_inherited_changed
             && !active_state_changed
-            && !animations_were_active
-            && !self.had_active_animations
-            && !self.has_active_animations()
+            && !layout_animations_were_active
+            && !layout_animations_active
         {
             self.promote_in_flow_mutations_to_isolated(
                 &mutated_in_flow_paths,
@@ -504,9 +545,8 @@ impl AppRuntime {
         ) && !isolated_boundaries.is_empty()
             && !root_inherited_changed
             && !active_state_changed
-            && !animations_were_active
-            && !self.had_active_animations
-            && !self.has_active_animations()
+            && !layout_animations_were_active
+            && !layout_animations_active
             && !active_input_reconciled;
 
         let now_ms = self.now_ms();
@@ -633,10 +673,26 @@ impl AppRuntime {
         }
         let mut buf = Vec::new();
         if let Some(id) = id_val {
+            if let Some(NodeBlueprint::Element { attributes: na, .. }) =
+                Self::find_blueprint_at_path(new_root, old_path)
+            {
+                if na.iter().any(|a| matches!(a, strata_dom::Attribute::Property { key, value } if key == "id" && value == id)) {
+                    return None;
+                }
+            }
             return find_by_attr(new_root, &["id"], id, false, &mut buf, 0);
         }
         if is_canvas3d {
             if let Some(k) = key_val {
+                if let Some(NodeBlueprint::Element { attributes: na, .. }) =
+                    Self::find_blueprint_at_path(new_root, old_path)
+                {
+                    let same_c3d = na.iter().any(|a| matches!(a, strata_dom::Attribute::Property { key, value } if key == "data-strata-canvas3d" && value == "true"));
+                    let same_k = na.iter().any(|a| matches!(a, strata_dom::Attribute::Property { key, value } if (key == "key" || key == "data-key") && value == k));
+                    if same_c3d && same_k {
+                        return None;
+                    }
+                }
                 return find_by_attr(new_root, &["key", "data-key"], k, true, &mut buf, 0);
             }
         }

@@ -233,23 +233,42 @@ fn geo_eval_env_ibl(
     let key_align = max(dot(dir, sun_dir), 0.0);
     let r2 = roughness * roughness;
 
-    // Studio dome environment (RetainedScene3D previews & dn == 0)
-    let st_y = clamp(dir.y, -1.0, 1.0);
-    let st_hemi = 0.5 + 0.5 * st_y;
-    let st_zenith = vec3<f32>(0.60, 0.66, 0.76);
-    let st_horizon = vec3<f32>(0.38, 0.42, 0.47);
-    let st_ground = vec3<f32>(0.13, 0.14, 0.17);
-    let st_sharp = select(
-        mix(st_ground, st_horizon, smoothstep(-0.75, 0.0, st_y)),
-        mix(st_horizon, st_zenith, smoothstep(0.0, 0.85, st_y)),
-        st_y >= 0.0,
-    );
-    let st_softbox = geo_srgb_to_linear(max(cam.sun_color.rgb, vec3<f32>(0.25)))
-        * pow(key_align, mix(40.0, 3.5, r2)) * mix(0.85, 0.16, roughness);
-    let st_avg = mix(st_ground, st_zenith, 0.52) * (0.76 + 0.34 * st_hemi);
-    let studio_env = mix(st_sharp + st_softbox, st_avg + st_softbox * 0.30, r2);
+    if (dn < 0.999) {
+        // Studio dome environment (RetainedScene3D previews & dn == 0)
+        let st_y = clamp(dir.y, -1.0, 1.0);
+        let st_hemi = 0.5 + 0.5 * st_y;
+        let st_zenith = vec3<f32>(0.60, 0.66, 0.76);
+        let st_horizon = vec3<f32>(0.38, 0.42, 0.47);
+        let st_ground = vec3<f32>(0.13, 0.14, 0.17);
+        let st_sharp = select(
+            mix(st_ground, st_horizon, smoothstep(-0.75, 0.0, st_y)),
+            mix(st_horizon, st_zenith, smoothstep(0.0, 0.85, st_y)),
+            st_y >= 0.0,
+        );
+        let st_softbox = geo_srgb_to_linear(max(cam.sun_color.rgb, vec3<f32>(0.25)))
+            * pow(key_align, mix(40.0, 3.5, r2)) * mix(0.85, 0.16, roughness);
+        let st_avg = mix(st_ground, st_zenith, 0.52) * (0.76 + 0.34 * st_hemi);
+        let studio_env = mix(st_sharp + st_softbox, st_avg + st_softbox * 0.30, r2);
+        if (dn <= 0.001) {
+            return studio_env;
+        }
+        // Blend with planetary environment only in the 2.5D transition band.
+        let pl_y = clamp(dot(dir, local_up), -1.0, 1.0);
+        let sky_top_lin = max(geo_srgb_to_linear(cam.sky_top.rgb), vec3<f32>(0.14, 0.24, 0.46) * day_t);
+        let sky_bot_lin = max(geo_srgb_to_linear(cam.sky_bottom.rgb), vec3<f32>(0.34, 0.42, 0.54) * day_t);
+        let ground_lin = vec3<f32>(0.07, 0.08, 0.10) * mix(0.25, 1.0, day_t);
+        let amb_lin = geo_srgb_to_linear(cam.ambient_color.rgb);
+        let pl_sharp = select(
+            mix(ground_lin, sky_bot_lin, smoothstep(-0.65, 0.0, pl_y)),
+            mix(sky_bot_lin, sky_top_lin, smoothstep(0.0, 0.85, pl_y)),
+            pl_y >= 0.0,
+        ) * mix(1.0, 0.65, overcast);
+        let pl_avg = max(amb_lin * 1.05, mix(ground_lin, sky_top_lin, 0.52) * day_t * mix(1.0, 0.70, overcast));
+        let planet_env = max(mix(pl_sharp, pl_avg, r2), amb_lin * 0.42);
+        return mix(studio_env, planet_env, dn);
+    }
 
-    // Planetary outdoor sky/ground hemisphere environment (EarthViewport & dn > 0)
+    // Planetary outdoor sky/ground hemisphere environment (EarthViewport & dn >= 0.999)
     let pl_y = clamp(dot(dir, local_up), -1.0, 1.0);
     let sky_top_lin = max(geo_srgb_to_linear(cam.sky_top.rgb), vec3<f32>(0.14, 0.24, 0.46) * day_t);
     let sky_bot_lin = max(geo_srgb_to_linear(cam.sky_bottom.rgb), vec3<f32>(0.34, 0.42, 0.54) * day_t);
@@ -261,9 +280,7 @@ fn geo_eval_env_ibl(
         pl_y >= 0.0,
     ) * mix(1.0, 0.65, overcast);
     let pl_avg = max(amb_lin * 1.05, mix(ground_lin, sky_top_lin, 0.52) * day_t * mix(1.0, 0.70, overcast));
-    let planet_env = max(mix(pl_sharp, pl_avg, r2), amb_lin * 0.42);
-
-    return mix(studio_env, planet_env, dn);
+    return max(mix(pl_sharp, pl_avg, r2), amb_lin * 0.42);
 }
 
 fn sample_geo_shadow(world_rel: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, shadow_radius: f32) -> f32 {
@@ -290,18 +307,11 @@ fn sample_geo_shadow(world_rel: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, sha
 fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let inst = geo_instances[in.inst_idx];
 
-    // Affine UV transform + screen-space derivatives in uniform control flow.
-    let c_uv = cos(inst.uv_rotation_rad);
-    let s_uv = sin(inst.uv_rotation_rad);
-    let su = in.uv * inst.uv_params.zw;
-    let base_uv = vec2<f32>(
-        su.x * c_uv - su.y * s_uv,
-        su.x * s_uv + su.y * c_uv,
-    ) + inst.uv_params.xy;
+    // Screen-space derivatives strictly in uniform control flow before per-instance fast-path branching.
     let dp1 = dpdx(in.world_rel);
     let dp2 = dpdy(in.world_rel);
-    let duv1 = dpdx(base_uv);
-    let duv2 = dpdy(base_uv);
+    let duv_raw1 = dpdx(in.uv);
+    let duv_raw2 = dpdy(in.uv);
 
     let flags = inst.flags;
     let receive_shadows = (flags & 1u) != 0u;
@@ -319,6 +329,7 @@ fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @lo
     let alpha_mode = inst.mode_bits & 3u; // 0 = Opaque, 1 = Mask, 2 = Blend
     let is_unlit = (inst.mode_bits & 4u) != 0u;
     let target_is_srgb = (inst.mode_bits & 8u) != 0u;
+    let is_standard_opaque_pbr = (inst.mode_bits & 16u) != 0u;
 
     let view_dir = select(
         vec3<f32>(0.0, 0.0, 1.0),
@@ -326,45 +337,159 @@ fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @lo
         dot(in.world_rel, in.world_rel) > 1e-8,
     );
 
-    // Geometric normal & orthonormal TBN frame (with degenerate-UV fallback for anisotropic shading).
     let len_sq = dot(in.normal, in.normal);
     var ng = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len_sq > 1e-10);
     if (!front_facing && dot(ng, view_dir) < 0.0) {
         ng = -ng;
     }
 
-    let dp2perp = cross(dp2, ng);
-    let dp1perp = cross(ng, dp1);
-    let raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
-    let raw_b = dp2perp * duv1.y + dp1perp * duv2.y;
-    let inv_max = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
-    var t_vec: vec3<f32>;
-    var b_vec: vec3<f32>;
+    // Standard opaque PBR fast-path: skips UV rotation, TBN, parallax, normal map, and extended lobes.
+    if (is_standard_opaque_pbr) {
+        let uv_f = in.uv * inst.uv_params.zw + inst.uv_params.xy;
+        let duv1_f = duv_raw1 * inst.uv_params.zw;
+        let duv2_f = duv_raw2 * inst.uv_params.zw;
+
+        var tex_f = vec4<f32>(1.0);
+        if (has_albedo_map) {
+            tex_f = textureSampleGrad(geo_albedo_tex, geo_albedo_sampler, uv_f, duv1_f, duv2_f);
+        }
+        let tinted_f = inst.base_color * in.vert_color * tex_f;
+        let accent_tf = clamp(in.uv.y * inst.anchor_low.w, 0.0, 1.0);
+        let albedo_lin_f = geo_srgb_to_linear(mix(tinted_f.rgb, vec3<f32>(0.97, 0.99, 1.0), accent_tf));
+
+        var em_f = max(inst.emissive.xyz, vec3<f32>(0.0));
+        if (has_emissive_map) {
+            let em_t = textureSampleGrad(geo_emissive_tex, geo_albedo_sampler, uv_f, duv1_f, duv2_f).rgb;
+            em_f = em_f * geo_srgb_to_linear(em_t);
+        }
+
+        var rough_f = clamp(inst.col0.w, 0.04, 1.0);
+        var metal_f = clamp(inst.col1.w, 0.0, 1.0);
+        if (has_mr_map) {
+            let mr_f = textureSampleGrad(geo_mr_tex, geo_albedo_sampler, uv_f, duv1_f, duv2_f);
+            rough_f = clamp(rough_f * mr_f.g, 0.04, 1.0);
+            metal_f = clamp(metal_f * mr_f.b, 0.0, 1.0);
+        }
+        var ao_f = 1.0;
+        if (has_ao_map) {
+            let ao_raw_f = clamp(textureSampleGrad(geo_ao_tex, geo_albedo_sampler, uv_f, duv1_f, duv2_f).r, 0.0, 1.0);
+            ao_f = mix(1.0, ao_raw_f, clamp(inst.emissive.w, 0.0, 1.0));
+        }
+
+        let f0_f = mix(vec3<f32>(0.04), albedo_lin_f, metal_f);
+        let f90_f = vec3<f32>(1.0);
+        let alpha_f = max(rough_f * rough_f, 0.0016);
+
+        let sun_dir_f = select(
+            vec3<f32>(0.45, 0.72, 0.53),
+            normalize(cam.sun_dir.xyz),
+            dot(cam.sun_dir.xyz, cam.sun_dir.xyz) > 1e-6,
+        );
+        let dn_f = max(clamp(cam.env_params.x, 0.0, 1.0), clamp(cam.atmo_25d_params.z * cam.env_params.z, 0.0, 1.0));
+        let overcast_f = clamp(cam.weather_opt_params.x, 0.0, 1.0);
+        let shadow_w_f = clamp(cam.atmo_25d_params.w, 0.0, 1.0);
+        var shadow_val_f = 1.0;
+        if (receive_shadows && shadow_w_f > 0.001) {
+            shadow_val_f = mix(
+                1.0,
+                sample_geo_shadow(in.world_rel, ng, sun_dir_f, max(cam.weather_opt_params.w, 10.0)),
+                shadow_w_f * (1.0 - overcast_f * 0.55),
+            );
+        }
+        let world_pos_f = cam.eye_high.xyz + cam.eye_low.xyz + in.world_rel;
+        let local_up_f = select(vec3<f32>(0.0, 0.0, 1.0), normalize(world_pos_f), dot(world_pos_f, world_pos_f) > 1e-6);
+        let day_t_f = smoothstep(-0.08, 0.24, dot(local_up_f, sun_dir_f));
+        let sun_lin_f = geo_srgb_to_linear(max(cam.sun_color.rgb, vec3<f32>(0.02)));
+        let key_rad_f = mix(sun_lin_f * 2.15, sun_lin_f * mix(0.70, 2.05, day_t_f) * (1.0 - overcast_f * 0.55), dn_f) * shadow_val_f;
+
+        let ndotv_f = max(dot(ng, view_dir), 1e-4);
+        let ndotl_f = max(dot(ng, sun_dir_f), 0.0);
+        let h_sum_f = sun_dir_f + view_dir;
+        let h_f = select(view_dir, normalize(h_sum_f), dot(h_sum_f, h_sum_f) > 1e-6);
+        let ndoth_f = max(dot(ng, h_f), 0.0);
+        let vdoth_f = max(dot(view_dir, h_f), 0.0);
+        let f_dir_f = geo_f_schlick(vdoth_f, f0_f, f90_f);
+        let d_dir_f = geo_d_ggx(ndoth_f, alpha_f);
+        let v_dir_f = geo_v_smith_ggx_correlated(ndotv_f, max(ndotl_f, 1e-4), alpha_f);
+        var spec_total_f = f_dir_f * (d_dir_f * v_dir_f) * key_rad_f * ndotl_f;
+        var diff_total_f = (vec3<f32>(1.0) - f_dir_f) * (1.0 - metal_f) * albedo_lin_f * GEO_INV_PI * key_rad_f * ndotl_f;
+
+        if (dn_f < 0.999) {
+            let fill_dir_f = normalize(vec3<f32>(-sun_dir_f.x * 0.80, -sun_dir_f.y * 0.55 + 0.42, max(sun_dir_f.z * 0.35, 0.28)));
+            let fill_rad_f = vec3<f32>(0.34, 0.39, 0.48) * (1.0 - dn_f);
+            let ndotl_fl = max(dot(ng, fill_dir_f), 0.0);
+            let hf_sum_fl = fill_dir_f + view_dir;
+            let hf_fl = select(view_dir, normalize(hf_sum_fl), dot(hf_sum_fl, hf_sum_fl) > 1e-6);
+            let f_fl = geo_f_schlick(max(dot(view_dir, hf_fl), 0.0), f0_f, f90_f);
+            let d_fl = geo_d_ggx(max(dot(ng, hf_fl), 0.0), alpha_f);
+            let v_fl = geo_v_smith_ggx_correlated(ndotv_f, max(ndotl_fl, 1e-4), alpha_f);
+            spec_total_f = spec_total_f + f_fl * (d_fl * v_fl) * fill_rad_f * ndotl_fl;
+            diff_total_f = diff_total_f + (vec3<f32>(1.0) - f_fl) * (1.0 - metal_f) * albedo_lin_f * GEO_INV_PI * fill_rad_f * ndotl_fl;
+        }
+
+        let ibl_diff_f = geo_eval_env_ibl(ng, 1.0, local_up_f, sun_dir_f, dn_f, day_t_f, overcast_f);
+        let ibl_spec_f = geo_eval_env_ibl(reflect(-view_dir, ng), rough_f, local_up_f, sun_dir_f, dn_f, day_t_f, overcast_f);
+        let f_ibl_f = geo_env_brdf_approx(f0_f, f90_f, rough_f, ndotv_f);
+        let spec_ao_f = clamp(pow(ndotv_f + ao_f, exp2(-16.0 * rough_f - 1.0)) - 1.0 + ao_f, 0.0, 1.0);
+        spec_total_f = spec_total_f + ibl_spec_f * f_ibl_f * spec_ao_f;
+        diff_total_f = diff_total_f + max(vec3<f32>(1.0) - f_ibl_f, vec3<f32>(0.0)) * (1.0 - metal_f) * albedo_lin_f * ibl_diff_f * ao_f;
+
+        let hdr_f = diff_total_f + spec_total_f + em_f;
+        let tm_f = geo_aces_filmic(max(hdr_f, vec3<f32>(0.0)));
+        let enc_f = select(geo_linear_to_srgb(tm_f), tm_f, target_is_srgb);
+        return vec4<f32>(enc_f, tinted_f.a);
+    }
+
+    // Extended PBR path: affine UV transform (guarded trig) & conditional TBN frame.
+    let su = in.uv * inst.uv_params.zw;
+    let su1 = duv_raw1 * inst.uv_params.zw;
+    let su2 = duv_raw2 * inst.uv_params.zw;
+    var base_uv = su + inst.uv_params.xy;
+    var duv1 = su1;
+    var duv2 = su2;
+    if (abs(inst.uv_rotation_rad) > 1e-6) {
+        let c_uv = cos(inst.uv_rotation_rad);
+        let s_uv = sin(inst.uv_rotation_rad);
+        base_uv = vec2<f32>(su.x * c_uv - su.y * s_uv, su.x * s_uv + su.y * c_uv) + inst.uv_params.xy;
+        duv1 = vec2<f32>(su1.x * c_uv - su1.y * s_uv, su1.x * s_uv + su1.y * c_uv);
+        duv2 = vec2<f32>(su2.x * c_uv - su2.y * s_uv, su2.x * s_uv + su2.y * c_uv);
+    }
+
+    let height_scale = max(inst.aniso_height.w, 0.0);
+    let need_tbn = has_normal_map || (has_height_map && height_scale > 1e-4) || abs(inst.aniso_height.x) > 1e-3;
+    var t_vec = vec3<f32>(1.0, 0.0, 0.0);
+    var b_vec = vec3<f32>(0.0, 1.0, 0.0);
     var has_uv_tbn = false;
-    if (inv_max > 1e-10) {
-        let inv_s = inverseSqrt(inv_max);
-        let rt = raw_t * inv_s;
-        let rb = raw_b * inv_s;
-        let ortho_t = rt - ng * dot(ng, rt);
-        if (dot(ortho_t, ortho_t) > 1e-8) {
-            t_vec = normalize(ortho_t);
-            let sign_b = select(-1.0, 1.0, dot(cross(ng, t_vec), rb) >= 0.0);
-            b_vec = cross(ng, t_vec) * sign_b;
-            has_uv_tbn = true;
+    if (need_tbn) {
+        let dp2perp = cross(dp2, ng);
+        let dp1perp = cross(ng, dp1);
+        let raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
+        let raw_b = dp2perp * duv1.y + dp1perp * duv2.y;
+        let inv_max = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
+        if (inv_max > 1e-10) {
+            let inv_s = inverseSqrt(inv_max);
+            let rt = raw_t * inv_s;
+            let rb = raw_b * inv_s;
+            let ortho_t = rt - ng * dot(ng, rt);
+            if (dot(ortho_t, ortho_t) > 1e-8) {
+                t_vec = normalize(ortho_t);
+                let sign_b = select(-1.0, 1.0, dot(cross(ng, t_vec), rb) >= 0.0);
+                b_vec = cross(ng, t_vec) * sign_b;
+                has_uv_tbn = true;
+            } else {
+                let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(ng.z) < 0.95);
+                t_vec = normalize(cross(up_ref, ng));
+                b_vec = cross(ng, t_vec);
+            }
         } else {
             let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(ng.z) < 0.95);
             t_vec = normalize(cross(up_ref, ng));
             b_vec = cross(ng, t_vec);
         }
-    } else {
-        let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(ng.z) < 0.95);
-        t_vec = normalize(cross(up_ref, ng));
-        b_vec = cross(ng, t_vec);
     }
 
     // Parallax Occlusion height offset when height_texture is bound and height_scale > 0.
     var uv = base_uv;
-    let height_scale = max(inst.aniso_height.w, 0.0);
     if (has_height_map && height_scale > 1e-4 && has_uv_tbn) {
         let vt_z = max(dot(view_dir, ng), 0.15);
         let p_dir = vec2<f32>(dot(view_dir, t_vec), dot(view_dir, b_vec)) / vt_z * clamp(height_scale, 0.0, 0.25);
@@ -479,43 +604,53 @@ fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @lo
         clearcoat = clamp(clearcoat * cc_tex.r, 0.0, 1.0);
     }
 
-    // Anisotropy parameters & tangent frame aligned with shading normal `n`.
+    // Anisotropy parameters & tangent frame aligned with shading normal `n` (only when active).
     var aniso_strength = clamp(inst.aniso_height.x, -1.0, 1.0);
-    let c_aniso = cos(inst.aniso_height.y);
-    let s_aniso = sin(inst.aniso_height.y);
-    var aniso_dir = vec2<f32>(c_aniso, s_aniso);
-    if (has_anisotropy_map && abs(aniso_strength) > 1e-4) {
-        let a_tex = textureSampleGrad(geo_anisotropy_tex, geo_albedo_sampler, uv, duv1, duv2);
-        let map_d = a_tex.xy * 2.0 - vec2<f32>(1.0);
-        if (dot(map_d, map_d) > 1e-5) {
-            let rot_d = vec2<f32>(
-                map_d.x * c_aniso - map_d.y * s_aniso,
-                map_d.x * s_aniso + map_d.y * c_aniso,
-            );
-            aniso_dir = normalize(rot_d);
-        }
-        aniso_strength = clamp(aniso_strength * a_tex.z, -1.0, 1.0);
-    }
-    let use_aniso = abs(aniso_strength) > 1e-3;
     let alpha_iso = max(roughness * roughness, 0.0016);
-    let at_r = clamp(alpha_iso * (1.0 + aniso_strength), 0.002, 1.0);
-    let ab_r = clamp(alpha_iso * (1.0 - aniso_strength), 0.002, 1.0);
-    let ortho_ts = t_vec - n * dot(n, t_vec);
-    let t_s = select(
-        normalize(cross(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.95), n)),
-        normalize(ortho_ts),
-        dot(ortho_ts, ortho_ts) > 1e-8,
-    );
-    let b_s = cross(n, t_s);
-    let at = normalize(t_s * aniso_dir.x + b_s * aniso_dir.y);
-    let ab = cross(n, at);
+    let use_aniso = abs(aniso_strength) > 1e-3;
+    var at_r = alpha_iso;
+    var ab_r = alpha_iso;
+    var at = vec3<f32>(1.0, 0.0, 0.0);
+    var ab = vec3<f32>(0.0, 1.0, 0.0);
+    if (use_aniso) {
+        let c_aniso = cos(inst.aniso_height.y);
+        let s_aniso = sin(inst.aniso_height.y);
+        var aniso_dir = vec2<f32>(c_aniso, s_aniso);
+        if (has_anisotropy_map) {
+            let a_tex = textureSampleGrad(geo_anisotropy_tex, geo_albedo_sampler, uv, duv1, duv2);
+            let map_d = a_tex.xy * 2.0 - vec2<f32>(1.0);
+            if (dot(map_d, map_d) > 1e-5) {
+                let rot_d = vec2<f32>(
+                    map_d.x * c_aniso - map_d.y * s_aniso,
+                    map_d.x * s_aniso + map_d.y * c_aniso,
+                );
+                aniso_dir = normalize(rot_d);
+            }
+            aniso_strength = clamp(aniso_strength * a_tex.z, -1.0, 1.0);
+        }
+        at_r = clamp(alpha_iso * (1.0 + aniso_strength), 0.002, 1.0);
+        ab_r = clamp(alpha_iso * (1.0 - aniso_strength), 0.002, 1.0);
+        let ortho_ts = t_vec - n * dot(n, t_vec);
+        let t_s = select(
+            normalize(cross(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.95), n)),
+            normalize(ortho_ts),
+            dot(ortho_ts, ortho_ts) > 1e-8,
+        );
+        let b_s = cross(n, t_s);
+        at = normalize(t_s * aniso_dir.x + b_s * aniso_dir.y);
+        ab = cross(n, at);
+    }
 
-    // Sheen parameters.
-    var sheen_col_lin = geo_srgb_to_linear(clamp(inst.sheen_irid.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    // Sheen parameters (skip sRGB pow when sheen is zero).
+    var sheen_col_lin = vec3<f32>(0.0);
     let sheen_rough = clamp(inst.aniso_height.z, 0.04, 1.0);
-    if (has_sheen_map) {
-        let sh_tex = textureSampleGrad(geo_sheen_tex, geo_albedo_sampler, uv, duv1, duv2).rgb;
-        sheen_col_lin = sheen_col_lin * geo_srgb_to_linear(sh_tex);
+    let sheen_raw = clamp(inst.sheen_irid.xyz, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (max(sheen_raw.r, max(sheen_raw.g, sheen_raw.b)) > 1e-4 || has_sheen_map) {
+        sheen_col_lin = geo_srgb_to_linear(sheen_raw);
+        if (has_sheen_map) {
+            let sh_tex = textureSampleGrad(geo_sheen_tex, geo_albedo_sampler, uv, duv1, duv2).rgb;
+            sheen_col_lin = sheen_col_lin * geo_srgb_to_linear(sh_tex);
+        }
     }
     let sheen_max = max(sheen_col_lin.r, max(sheen_col_lin.g, sheen_col_lin.b));
 
@@ -524,7 +659,7 @@ fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @lo
     let irid_ior = clamp(inst.irid_trans.x, 1.0, 2.5);
     let irid_thickness = clamp(inst.irid_trans.y, 100.0, 1200.0);
 
-    // Transmission & Beer-Lambert attenuation parameters.
+    // Transmission & Beer-Lambert attenuation parameters (skip sRGB pow when inactive).
     var transmission = clamp(inst.irid_trans.z, 0.0, 1.0);
     if (has_transmission_map && transmission > 1e-4) {
         let tr_tex = textureSampleGrad(geo_transmission_tex, geo_albedo_sampler, uv, duv1, duv2);
@@ -532,15 +667,21 @@ fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @lo
     }
     transmission = transmission * (1.0 - metalness);
     let thickness = clamp(inst.irid_trans.w, 0.0, 10.0);
-    let atten_color_lin = max(
-        geo_srgb_to_linear(clamp(inst.attenuation.xyz, vec3<f32>(0.0), vec3<f32>(1.0))),
-        vec3<f32>(1e-4),
-    );
+    var atten_color_lin = vec3<f32>(1.0);
+    if (transmission > 1e-3) {
+        atten_color_lin = max(
+            geo_srgb_to_linear(clamp(inst.attenuation.xyz, vec3<f32>(0.0), vec3<f32>(1.0))),
+            vec3<f32>(1e-4),
+        );
+    }
     let atten_dist = max(inst.attenuation.w, 1e-4);
 
-    // Subsurface parameters.
+    // Subsurface parameters (skip sRGB pow when inactive).
     let subsurface = clamp(inst.subsurface.w, 0.0, 1.0);
-    let sss_color_lin = geo_srgb_to_linear(clamp(inst.subsurface.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var sss_color_lin = vec3<f32>(1.0);
+    if (subsurface > 1e-3 && metalness < 0.999) {
+        sss_color_lin = geo_srgb_to_linear(clamp(inst.subsurface.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
     let sss_radius = clamp(inst.subsurface_radius, 0.05, 5.0);
 
     // Lighting environment (unified studio preview + planetary outdoor lighting).

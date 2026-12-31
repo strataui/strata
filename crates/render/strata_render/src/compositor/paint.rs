@@ -530,9 +530,10 @@ impl Compositor {
         cull: Option<Rect>,
         depth: usize,
     ) {
-        Self::paint_node_content_inner(node, list, cull, false, &[], depth, None);
+        Self::paint_node_content_inner(node, list, cull, false, &[], depth, None, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_node_content_inner(
         node: &LayoutNode,
         list: &mut DisplayList,
@@ -541,6 +542,7 @@ impl Compositor {
         scrollbars: &[ScrollbarOverlay],
         depth: usize,
         mut slots: Option<&mut SlotRecorder<'_>>,
+        force_node_slot: bool,
     ) {
         if depth >= Self::MAX_COMPOSITOR_DEPTH {
             return;
@@ -616,9 +618,9 @@ impl Compositor {
             && node.entity_id.is_valid()
             && !node.is_top_layer
             && node.scene_3d.is_none()
-            && Self::should_record_node_paint_slot(node)
+            && (force_node_slot || Self::should_record_node_paint_slot(node))
             && !Self::has_scrollbar(node, scrollbars)
-            && !Self::subtree_has_hoisted_descendants(node);
+            && (!skip_hoisted || !Self::subtree_has_escaping_descendants(node, scrollbars));
         let slot_start = if record_scroll || record_node {
             Some(list.commands.len())
         } else {
@@ -709,6 +711,7 @@ impl Compositor {
                     scrollbars,
                     depth + 1,
                     slots.as_deref_mut(),
+                    false,
                 );
             }
         }

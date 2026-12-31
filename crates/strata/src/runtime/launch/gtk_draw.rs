@@ -273,8 +273,11 @@ pub(super) fn build_gtk_on_event(
                 // viewport's retained generation or camera mutated.
                 let retained_3d_changed = rt.poll_retained_3d_dirty();
                 let overlay_only_reuse_3d = overlay_dirty
-                    && !rebuild_done
                     && !retained_3d_changed
+                    && (!dl_recompiled
+                        || rt.last_repaint_was_2d_paint_only()
+                        || rt.last_repaint_was_portal_only()
+                        || (!dl_changed && mcp_active))
                     && (rt.last_repaint_was_2d_paint_only()
                         || rt.last_repaint_was_portal_only()
                         || (!dl_changed && mcp_active));

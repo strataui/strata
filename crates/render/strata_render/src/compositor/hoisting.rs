@@ -271,6 +271,7 @@ impl Compositor {
             scrollbars,
             depth,
             None,
+            false,
         );
         if depth == 0 {
             Self::paint_top_layer_portals(node, list, cull, scrollbars, None, None, None);
@@ -334,6 +335,7 @@ impl Compositor {
                     scrollbars,
                     1,
                     Some(&mut recorder),
+                    false,
                 );
                 portal_list.coalesce_redundant_clips_inner(
                     &mut p_isolated,
@@ -353,6 +355,7 @@ impl Compositor {
                     scrollbars,
                     1,
                     None,
+                    false,
                 );
                 portal_list.coalesce_redundant_clips_inner(
                     &mut [],
@@ -519,6 +522,7 @@ impl Compositor {
             .any(|c| Self::subtree_has_fixed_escape(c, depth + 1))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_hoisted_participants<'a>(
         parent: &'a LayoutNode,
         current_steps: &mut Vec<ClipScrollStep>,
@@ -527,6 +531,7 @@ impl Compositor {
         positive_z: &mut Vec<HoistedParticipant<'a>>,
         scrollbars: &[ScrollbarOverlay],
         depth: usize,
+        under_node_slot: bool,
     ) {
         if depth >= Self::MAX_COMPOSITOR_DEPTH {
             return;
@@ -555,6 +560,7 @@ impl Compositor {
                     node: child,
                     kind: HoistedKind::StackingContext,
                     steps: current_steps.clone(),
+                    under_node_slot: under_node_slot && z == 0,
                 };
                 if z < 0 {
                     negative_z.push(entry);
@@ -569,9 +575,17 @@ impl Compositor {
                         node: child,
                         kind: HoistedKind::PositionedNode,
                         steps: current_steps.clone(),
+                        under_node_slot,
                     });
                 }
                 if !child.children.is_empty() {
+                    let child_is_slot_cand = child.entity_id.is_valid()
+                        && !child.is_top_layer
+                        && child.scene_3d.is_none()
+                        && Self::should_record_node_paint_slot(child)
+                        && !Self::has_scrollbar(child, scrollbars)
+                        && !Self::subtree_has_escaping_descendants(child, scrollbars);
+                    let child_under_node_slot = under_node_slot || child_is_slot_cand;
                     let step = Self::node_clip_scroll_step(child);
                     let pushed = step.is_some();
                     if let Some(s) = step {
@@ -585,6 +599,7 @@ impl Compositor {
                         positive_z,
                         scrollbars,
                         depth + 1,
+                        child_under_node_slot,
                     );
                     if pushed {
                         current_steps.pop();
@@ -595,6 +610,7 @@ impl Compositor {
                         node: child,
                         kind: HoistedKind::Scrollbar,
                         steps: current_steps.clone(),
+                        under_node_slot: false,
                     });
                 }
             }
@@ -623,6 +639,38 @@ impl Compositor {
             }
             for child in &cur.children {
                 stack.push((child, cur.style.display));
+            }
+        }
+        false
+    }
+
+    pub(super) fn subtree_has_escaping_descendants(
+        root: &LayoutNode,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> bool {
+        let root_fixed_cb = root.style.establishes_fixed_containing_block();
+        let mut stack: Vec<(&LayoutNode, bool, usize)> = Vec::new();
+        for child in &root.children {
+            stack.push((child, root_fixed_cb, 1));
+        }
+        while let Some((cur, has_fixed_cb, depth)) = stack.pop() {
+            if depth >= Self::MAX_COMPOSITOR_DEPTH
+                || cur.style.display == Display::None
+                || cur.style.content_visibility == strata_style::types::ContentVisibility::Hidden
+            {
+                continue;
+            }
+            if cur.is_top_layer
+                || cur.scene_3d.is_some()
+                || (cur.style.position == Position::Fixed && !has_fixed_cb)
+                || cur.style.z_index.is_some_and(|z| z != 0)
+                || Self::has_scrollbar(cur, scrollbars)
+            {
+                return true;
+            }
+            let next_fixed_cb = has_fixed_cb || cur.style.establishes_fixed_containing_block();
+            for child in &cur.children {
+                stack.push((child, next_fixed_cb, depth + 1));
             }
         }
         false

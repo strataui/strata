@@ -131,6 +131,57 @@ pub(in crate::gtk_window) fn try_present_display_list_timed(
             } else {
                 [0.035, 0.035, 0.043, 1.0]
             };
+            let tile_cols = w.div_ceil(64).max(1);
+            let tile_rows = h.div_ceil(64).max(1);
+            let total_tiles = tile_cols * tile_rows;
+            if !overlay_dirty
+                && !needs_map_before_present
+                && state.overlay_uploaded
+                && viewports.is_empty()
+                && state.presenter.has_cached_hybrid_frame()
+            {
+                if let Ok((wgpu_3d_submit, swapchain_present)) =
+                    state.presenter.present_cached_hybrid_frame_timed()
+                {
+                    super::super::record_tile_cache_stats(0, total_tiles);
+                    super::super::record_gpu_telemetry(state.presenter.gpu_telemetry());
+                    if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
+                        matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+                    }) {
+                        super::super::CURR_TICK_VSYNC_PRESENTED.with(|v| v.set(true));
+                    }
+                    return crate::GpuPresentTimings {
+                        presented: true,
+                        raster_2d: std::time::Duration::ZERO,
+                        wgpu_3d_submit,
+                        swapchain_present,
+                    };
+                }
+            }
+            let damage_union = if !needs_map_before_present && state.overlay_uploaded {
+                damage_rects_opt.as_deref().and_then(|rects| {
+                    let mut iter = rects.iter().filter(|r| r.width > 0.0 && r.height > 0.0);
+                    let first = iter.next()?;
+                    let mut min_x = first.x;
+                    let mut min_y = first.y;
+                    let mut max_x = first.x + first.width;
+                    let mut max_y = first.y + first.height;
+                    for r in iter {
+                        min_x = min_x.min(r.x);
+                        min_y = min_y.min(r.y);
+                        max_x = max_x.max(r.x + r.width);
+                        max_y = max_y.max(r.y + r.height);
+                    }
+                    Some(strata_layout::Rect::new(
+                        min_x,
+                        min_y,
+                        (max_x - min_x).max(0.0),
+                        (max_y - min_y).max(0.0),
+                    ))
+                })
+            } else {
+                None
+            };
             if needs_map_before_present {
                 state.set_mapped(true);
             }
@@ -140,14 +191,31 @@ pub(in crate::gtk_window) fn try_present_display_list_timed(
                     width.max(1.0),
                     height.max(1.0),
                     1.0,
-                    None,
+                    damage_union,
                     clear_color,
                     portal_only,
                 )
             {
                 state.last_viewports = viewports;
                 state.overlay_uploaded = true;
-                super::super::record_tile_cache_stats(0, 0);
+                let tiles_dirty = if state.presenter.last_present_was_cached_replay() {
+                    0
+                } else if let Some(dmg) = state.presenter.last_present_damage_used() {
+                    let x0 = (dmg.x.floor().max(0.0) as u32).min(w.saturating_sub(1)) / 64;
+                    let y0 = (dmg.y.floor().max(0.0) as u32).min(h.saturating_sub(1)) / 64;
+                    let x1 = ((dmg.x + dmg.width).ceil().max(1.0) as u32)
+                        .saturating_sub(1)
+                        .min(w.saturating_sub(1))
+                        / 64;
+                    let y1 = ((dmg.y + dmg.height).ceil().max(1.0) as u32)
+                        .saturating_sub(1)
+                        .min(h.saturating_sub(1))
+                        / 64;
+                    ((x1.saturating_sub(x0) + 1) * (y1.saturating_sub(y0) + 1)).min(total_tiles)
+                } else {
+                    total_tiles
+                };
+                super::super::record_tile_cache_stats(tiles_dirty, total_tiles);
                 super::super::record_gpu_telemetry(state.presenter.gpu_telemetry());
                 if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
                     matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)

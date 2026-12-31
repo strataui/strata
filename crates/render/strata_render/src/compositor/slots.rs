@@ -50,6 +50,14 @@ pub struct NodePaintSlot {
     pub(crate) depth: usize,
 }
 
+impl NodePaintSlot {
+    /// Returns the spatial cull rect captured when this slot was recorded, if any.
+    #[inline]
+    pub fn cull(&self) -> Option<Rect> {
+        self.cull
+    }
+}
+
 /// Recorded command index and paint callback handle for a callback-driven `<Canvas2D>` element
 /// emitted into a [`DisplayList`], enabling lightweight in-place re-rasterization without DOM
 /// reconciliation or flex layout recalculation.
@@ -164,4 +172,5 @@ pub(super) struct HoistedParticipant<'a> {
     pub(super) node: &'a LayoutNode,
     pub(super) kind: HoistedKind,
     pub(super) steps: Vec<ClipScrollStep>,
+    pub(super) under_node_slot: bool,
 }

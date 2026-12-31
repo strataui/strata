@@ -74,6 +74,12 @@ pub struct WgpuWindowPresenter {
     ui_overlay: Option<CachedOverlayTexture>,
     scene3d_cache: Option<CachedScene3DTarget>,
     display_offscreen: Option<DisplayOffscreenTarget>,
+    display_offscreen_valid: bool,
+    display_offscreen_size: (u32, u32),
+    display_offscreen_clear: [f32; 4],
+    display_offscreen_has_backdrop: bool,
+    last_present_used_damage: Option<strata_layout::Rect>,
+    last_present_was_cached_replay: bool,
     cached_hybrid_frame: Option<CachedHybridFrame>,
     renderer_2d: Wgpu2DRenderer,
     renderer: Wgpu3DRenderer,
@@ -121,6 +127,12 @@ impl WgpuWindowPresenter {
             scene3d_cache_hits: 0,
             scene3d_cache_misses: 0,
             display_offscreen: None,
+            display_offscreen_valid: false,
+            display_offscreen_size: (0, 0),
+            display_offscreen_clear: [0.0; 4],
+            display_offscreen_has_backdrop: false,
+            last_present_used_damage: None,
+            last_present_was_cached_replay: false,
             cached_hybrid_frame: None,
         })
     }
@@ -243,6 +255,12 @@ impl WgpuWindowPresenter {
             scene3d_cache_hits: 0,
             scene3d_cache_misses: 0,
             display_offscreen: None,
+            display_offscreen_valid: false,
+            display_offscreen_size: (0, 0),
+            display_offscreen_clear: [0.0; 4],
+            display_offscreen_has_backdrop: false,
+            last_present_used_damage: None,
+            last_present_was_cached_replay: false,
             cached_hybrid_frame: None,
         })
     }
@@ -264,6 +282,7 @@ impl WgpuWindowPresenter {
             _ => 3,
         };
         surface.configure(self.renderer.device(), cfg);
+        self.display_offscreen_valid = false;
         true
     }
 
@@ -313,6 +332,20 @@ impl WgpuWindowPresenter {
     /// Returns `(hits, misses)` for the offscreen `Scene3D` color attachment cache.
     pub fn scene3d_cache_stats(&self) -> (u64, u64) {
         (self.scene3d_cache_hits, self.scene3d_cache_misses)
+    }
+
+    /// Returns the snapped logical damage rectangle used on the most recent GPU-2D present, or
+    /// `None` when a full-frame collect/render executed.
+    #[inline]
+    pub fn last_present_damage_used(&self) -> Option<strata_layout::Rect> {
+        self.last_present_used_damage
+    }
+
+    /// Returns `true` when the most recent GPU-2D present replayed the cached hybrid frame with
+    /// zero CPU 2D re-collection.
+    #[inline]
+    pub fn last_present_was_cached_replay(&self) -> bool {
+        self.last_present_was_cached_replay
     }
 
     /// Total allocated GPU VRAM bytes across 3D targets, tile atlases, 2D buffers, and cached overlays.

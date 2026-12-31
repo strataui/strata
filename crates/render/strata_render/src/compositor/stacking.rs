@@ -18,6 +18,7 @@ impl Compositor {
         scrollbars: &[ScrollbarOverlay],
         depth: usize,
         mut slots: Option<&mut SlotRecorder<'_>>,
+        force_node_slot: bool,
     ) {
         let record_isolated = !is_root
             && node.entity_id.is_valid()
@@ -32,7 +33,7 @@ impl Compositor {
             && node.entity_id.is_valid()
             && !node.is_top_layer
             && node.scene_3d.is_none()
-            && Self::should_record_node_paint_slot(node)
+            && (force_node_slot || Self::should_record_node_paint_slot(node))
             && !Self::subtree_has_top_layer_or_escaping_fixed(node);
         let slot_start = if (record_isolated || record_scroll || record_node) && slots.is_some() {
             Some(list.commands.len())
@@ -345,6 +346,7 @@ impl Compositor {
             &mut positive_z,
             scrollbars,
             depth + 1,
+            false,
         );
 
         // Stable ascending z-index sort preserves DOM order on ties
@@ -456,6 +458,7 @@ impl Compositor {
                 scrollbars,
                 depth + 1,
                 slots.as_deref_mut(),
+                false,
             );
         }
 
@@ -493,6 +496,7 @@ impl Compositor {
                 scrollbars,
                 depth + 1,
                 slots.as_deref_mut(),
+                false,
             );
         }
 
@@ -506,6 +510,7 @@ impl Compositor {
                 scrollbars,
                 depth + 1,
                 slots.as_deref_mut(),
+                false,
             );
         }
 
@@ -519,6 +524,7 @@ impl Compositor {
                 scrollbars,
                 depth + 1,
                 slots.as_deref_mut(),
+                false,
             );
         }
 
@@ -552,6 +558,7 @@ impl Compositor {
                         scrollbars,
                         depth + 1,
                         slots.as_deref_mut(),
+                        entry.under_node_slot,
                     );
                 }
                 HoistedKind::PositionedNode => {
@@ -567,6 +574,7 @@ impl Compositor {
                             scrollbars,
                             depth + 1,
                             slots.as_deref_mut(),
+                            entry.under_node_slot,
                         );
                         Self::pop_clip_scroll_steps(eff, list);
                     }
@@ -628,6 +636,7 @@ impl Compositor {
                 scrollbars,
                 depth + 1,
                 slots.as_deref_mut(),
+                false,
             );
         }
 

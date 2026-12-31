@@ -161,8 +161,10 @@ impl AppRuntime {
         self.hover_tooltip_since = None;
         self.hover_tooltip_visible = false;
         if was_visible {
-            self.paint_dirty = true;
-            self.compile_display_list();
+            if !self.refresh_display_list_overlay_tail_and_bump() {
+                self.paint_dirty = true;
+                self.compile_display_list();
+            }
         }
         was_visible
     }
@@ -202,13 +204,16 @@ impl AppRuntime {
             return false;
         }
         self.hover_tooltip_visible = true;
-        self.paint_dirty = true;
-        self.compile_display_list();
+        if !self.refresh_display_list_overlay_tail_and_bump() {
+            self.paint_dirty = true;
+            self.compile_display_list();
+        }
         true
     }
 
     /// Appends native hover tooltip draw commands on top of the compiled display list when active.
     pub fn render_hover_tooltip(&mut self) {
+        self.last_hover_tooltip_bounds = None;
         if !self.hover_tooltip_visible {
             return;
         }
@@ -322,6 +327,7 @@ impl AppRuntime {
         y = y.max(margin);
 
         let bounds = strata_layout::Rect::new(x, y, box_w, box_h);
+        self.last_hover_tooltip_bounds = Some(bounds);
         let radius = strata_style::types::BorderRadius::all(style.corner_radius.max(0.0));
 
         if style.shadow_color.a > 0 {

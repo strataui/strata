@@ -396,71 +396,14 @@ pub(super) fn handle_gtk_mouse_move<E>(
                         }
                         *needs_rebuild = true;
                     }
-                    // R2: Perform a single shared visual hit-test per MouseMove and share it
-                    // across retained-3D checks, PointerMove/MouseMove listeners, hover updates,
-                    // and cursor resolution.
-                    let hit_start = std::time::Instant::now();
-                    let shared_hit = rt.hit_test_visual_path(*x, *y);
-                    rt.record_hit_test_time(hit_start.elapsed());
-
-                    let signals_before = strata_dom::reactive::has_dirty_signals();
-                    let focus_before = strata_dom::has_pending_focus_commands();
-                    let is_retained_canvas =
-                        rt.target_is_retained_canvas3d_with_hit(shared_hit.as_deref());
-                    let dom_start = std::time::Instant::now();
-                    let action =
-                        rt.dispatch_pointer_move_action_with_hit(*x, *y, shared_hit.as_deref());
-                    rt.record_dom_listener_time(dom_start.elapsed());
-                    let signals_changed =
-                        !signals_before && strata_dom::reactive::has_dirty_signals();
-                    let focus_changed =
-                        !focus_before && strata_dom::has_pending_focus_commands();
-                    let dynamic_changed = rt.sync_dynamic_text();
-                    let no_signals =
-                        !signals_before && !strata_dom::reactive::has_dirty_signals();
-                    let is_dom_invoked = action == PointerMoveAction::DomListenerInvoked;
-                    let retained_3d = is_dom_invoked && no_signals && is_retained_canvas;
-                    let retained_2d =
-                        is_dom_invoked && no_signals && strata_dom::has_canvas2d_dirty();
-                    if retained_3d || retained_2d {
-                        if retained_3d {
-                            rt.mark_viewport_3d_dirty();
-                        }
-                        if retained_2d {
-                            rt.mark_canvas2d_dirty();
-                        }
-                    } else if is_dom_invoked {
-                        // R1: Only rebuild when reactive signals, focus/caret, or dynamic text
-                        // actually mutated inside the listener — never merely because a no-op
-                        // onmousemove/onpointermove handler existed and returned.
-                        if signals_changed || focus_changed || dynamic_changed {
-                            *needs_rebuild = true;
-                        } else if rt.poll_retained_3d_dirty() {
-                            rt.mark_viewport_3d_dirty();
-                        }
-                    } else if action.needs_rebuild() {
+                    // R1/R2/R7: Route through the shared single-hit-test pointer-move pipeline.
+                    let (move_rebuild, move_redraw, cur) = rt.process_pointer_move_shared(*x, *y);
+                    if move_rebuild {
                         *needs_rebuild = true;
-                    } else if action.needs_redraw() {
+                    }
+                    if move_redraw {
                         *needs_redraw = true;
                     }
-                    let hover_changed = rt.update_hover_with_hit(*x, *y, shared_hit.clone());
-                    if strata_dom::reactive::has_dirty_signals() {
-                        *needs_rebuild = true;
-                        *needs_redraw = true;
-                    } else if hover_changed {
-                        if rt.hover_is_paint_only() {
-                            *needs_redraw = true;
-                        } else {
-                            *needs_rebuild = true;
-                        }
-                    }
-                    let cur = super::super::platforms::resolved_cursor_at_with_hit(
-                        rt,
-                        *x,
-                        *y,
-                        shared_hit.as_deref(),
-                    );
-                    rt.current_cursor = cur;
                     strata_platform::gtk_set_cursor(cur);
                 }
 }

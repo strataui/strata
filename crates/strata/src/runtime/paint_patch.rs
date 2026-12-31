@@ -145,6 +145,52 @@ impl AppRuntime {
         }
     }
 
+    /// Re-emits only the transient overlay tail (caret + native hover tooltip), records tight
+    /// damage rects for the previous and new tooltip bounds, and bumps `display_list_generation`
+    /// with `last_display_list_patch_mode = "OverlayTail"`.
+    pub(crate) fn refresh_display_list_overlay_tail_and_bump(&mut self) -> bool {
+        if self.display_list_overlay_tail_start > self.display_list.commands.len() {
+            return false;
+        }
+        let compile_start = std::time::Instant::now();
+        let prev_bounds = self.last_hover_tooltip_bounds;
+        self.display_list
+            .commands
+            .truncate(self.display_list_overlay_tail_start);
+        self.render_active_input_caret();
+        self.render_hover_tooltip();
+        let next_bounds = self.last_hover_tooltip_bounds;
+
+        let mut damage = Vec::new();
+        for b in [prev_bounds, next_bounds].into_iter().flatten() {
+            damage.push(strata_layout::Rect::new(
+                (b.x - 4.0).max(0.0),
+                (b.y - 4.0).max(0.0),
+                b.width + 8.0,
+                b.height + 8.0,
+            ));
+        }
+        self.pending_overlay_damage_rects = if damage.is_empty() {
+            None
+        } else {
+            Some(damage)
+        };
+        if self.gpu_2d_paths_enabled {
+            self.gpu_path_pipeline
+                .resize(self.viewport_width, self.viewport_height);
+            self.gpu_path_pipeline
+                .compile_frame(&self.display_list, None);
+        }
+        self.pending_scroll_blit = None;
+        self.last_repaint_portal_only = false;
+        self.last_repaint_2d_paint_only = true;
+        self.last_display_list_patch_mode = "OverlayTail";
+        self.frame_profile.compile += compile_start.elapsed();
+        self.paint_dirty = false;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        true
+    }
+
     /// Splices freshly painted draw commands strictly for the dirty isolated stacking-context
     /// boundaries (`roots`) into `self.display_list` without re-walking clean siblings.
     ///
@@ -482,7 +528,81 @@ impl AppRuntime {
             collapsed.push(p);
         }
 
-        let mut targets: Vec<(usize, usize, &[usize])> = Vec::with_capacity(collapsed.len());
+        let mut targets: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(collapsed.len());
+        let mut seen_starts: Vec<usize> = Vec::with_capacity(collapsed.len());
+        let lookup_node_slot = |slots: &[RuntimeNodePaintSlot], path: &[usize], tail_start: usize| -> Option<(usize, usize, bool)> {
+            let mut matched: Option<(usize, usize, bool)> = None;
+            let mut match_count = 0usize;
+            for rslot in slots {
+                if rslot.path.as_slice() == path {
+                    match_count += 1;
+                    if rslot.slot.start <= rslot.slot.end && rslot.slot.end <= tail_start {
+                        matched = Some((rslot.slot.start, rslot.slot.end, rslot.slot.skip_hoisted));
+                    }
+                }
+            }
+            if match_count == 1 { matched } else { None }
+        };
+        let collect_hoisted_desc_slots = |root_node: &LayoutNode,
+                                          root_path: &[usize],
+                                          parent_cull: Option<strata_layout::Rect>,
+                                          slots: &[RuntimeNodePaintSlot],
+                                          tail_start: usize,
+                                          targets: &mut Vec<(usize, usize, Vec<usize>)>,
+                                          seen_starts: &mut Vec<usize>|
+         -> bool {
+            let mut stack: Vec<(&LayoutNode, Vec<usize>, strata_style::types::Display)> = Vec::new();
+            for (i, ch) in root_node.children.iter().enumerate() {
+                let mut cp = Vec::with_capacity(root_path.len() + 1);
+                cp.extend_from_slice(root_path);
+                cp.push(i);
+                stack.push((ch, cp, root_node.style.display));
+            }
+            while let Some((child, child_path, parent_display)) = stack.pop() {
+                if child.is_top_layer
+                    || child.style.display == strata_style::types::Display::None
+                    || child.style.content_visibility
+                        == strata_style::types::ContentVisibility::Hidden
+                {
+                    continue;
+                }
+                let child_is_sc =
+                    child.establishes_stacking_context_in(Some(parent_display), false);
+                let is_hoisted =
+                    child_is_sc || child.style.position != strata_style::types::Position::Static;
+                if is_hoisted {
+                    match lookup_node_slot(slots, &child_path, tail_start) {
+                        Some((hs, he, _)) => {
+                            if !seen_starts.contains(&hs) {
+                                seen_starts.push(hs);
+                                targets.push((hs, he, child_path.clone()));
+                            }
+                        }
+                        None => {
+                            let culled = parent_cull.is_some_and(|c| {
+                                child.geometry.border_box.width > 0.0
+                                    && child.geometry.border_box.height > 0.0
+                                    && child.geometry.border_box.intersect(c).is_none()
+                            });
+                            if !culled {
+                                return false;
+                            }
+                        }
+                    }
+                    // Stacking-context children paint all their own non-escaping descendants.
+                    if child_is_sc {
+                        continue;
+                    }
+                }
+                for (i, gc) in child.children.iter().enumerate() {
+                    let mut gp = Vec::with_capacity(child_path.len() + 1);
+                    gp.extend_from_slice(&child_path);
+                    gp.push(i);
+                    stack.push((gc, gp, child.style.display));
+                }
+            }
+            true
+        };
         for &n_path in &collapsed {
             let Some(node) = Self::get_layout_node(&self.layout_root, n_path) else {
                 return false;
@@ -490,25 +610,35 @@ impl AppRuntime {
             if node.is_top_layer || Self::subtree_has_scene_3d(node) {
                 return false;
             }
-            let mut matched: Option<(usize, usize)> = None;
-            let mut match_count = 0usize;
-            for rslot in &self.node_paint_slots {
-                if rslot.path.as_slice() == n_path {
-                    match_count += 1;
-                    if rslot.slot.start <= rslot.slot.end
-                        && rslot.slot.end <= self.display_list_overlay_tail_start
-                    {
-                        matched = Some((rslot.slot.start, rslot.slot.end));
-                    }
-                }
-            }
-            let Some((start, end)) = matched else {
+            let Some((start, end, skip_hoisted)) = lookup_node_slot(
+                &self.node_paint_slots,
+                n_path,
+                self.display_list_overlay_tail_start,
+            ) else {
                 return false;
             };
-            if match_count != 1 {
-                return false;
+            if !seen_starts.contains(&start) {
+                seen_starts.push(start);
+                targets.push((start, end, n_path.to_vec()));
             }
-            targets.push((start, end, n_path));
+            if skip_hoisted {
+                let parent_cull = self
+                    .node_paint_slots
+                    .iter()
+                    .find(|s| s.path.as_slice() == n_path)
+                    .and_then(|s| s.slot.cull());
+                if !collect_hoisted_desc_slots(
+                    node,
+                    n_path,
+                    parent_cull,
+                    &self.node_paint_slots,
+                    self.display_list_overlay_tail_start,
+                    &mut targets,
+                    &mut seen_starts,
+                ) {
+                    return false;
+                }
+            }
         }
 
         // Sort descending by start index so disjoint slices are patched right-to-left safely.
@@ -525,7 +655,8 @@ impl AppRuntime {
         let scrollbar_overlays = self.build_scrollbar_overlays();
         let mut all_in_place = true;
 
-        for (_orig_start, _orig_end, n_path) in targets {
+        for (_orig_start, _orig_end, n_path) in &targets {
+            let n_path = n_path.as_slice();
             let Some(slot_pos) = self
                 .node_paint_slots
                 .iter()

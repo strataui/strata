@@ -787,3 +787,173 @@ fn r7_profiler_eliminates_zero_over_zero_blind_spots_and_splits_input_subphases(
     assert!(summary.hit_test.max_us >= hover_rec.hit_test_us);
     assert!(summary.hover_restyle.max_us >= hover_rec.hover_restyle_us);
 }
+
+#[test]
+fn f1_hover_fast_path_allows_overlay_only_reuse_3d_even_when_dl_gen_advances() {
+    let view = rsx! {
+        <div class="w-[500px] h-[300px] bg-[#09090b] p-[12px]">
+            <div id="hover-btn" class="w-[140px] h-[40px] bg-[#18181b] hover:bg-[#27272a]">
+                "Hover"
+            </div>
+        </div>
+    };
+    let mut rt = AppRuntime::new(view, 500.0, 300.0, 1.0);
+    rt.compile_display_list();
+    let gen0 = rt.display_list_generation();
+    let btn = find_rect(&rt, "hover-btn");
+    assert!(rt.update_hover(btn.x + 12.0, btn.y + 12.0));
+    assert_ne!(rt.display_list_generation(), gen0);
+    assert!(!rt.is_paint_dirty());
+    assert!(rt.last_repaint_was_2d_paint_only());
+    // Exact F1 gating predicate from gtk_draw.rs (without `&& !rebuild_done`).
+    let dl_recompiled = false;
+    let overlay_dirty = true;
+    let dl_changed = true;
+    let mcp_active = false;
+    let eval = |retained_3d_changed: bool| {
+        overlay_dirty
+            && !retained_3d_changed
+            && (!dl_recompiled
+                || rt.last_repaint_was_2d_paint_only()
+                || rt.last_repaint_was_portal_only()
+                || (!dl_changed && mcp_active))
+            && (rt.last_repaint_was_2d_paint_only()
+                || rt.last_repaint_was_portal_only()
+                || (!dl_changed && mcp_active))
+    };
+    assert!(eval(false));
+    assert!(!eval(true));
+}
+
+#[test]
+fn f2_node_slot_patches_cards_with_relative_and_absolute_badge_and_tooltip_uses_overlay_tail() {
+    let view = rsx! {
+        <div class="w-[500px] h-[300px] bg-[#09090b] p-[12px] flex flex-col gap-[8px]">
+            <div id="card" class="group w-[200px] h-[48px] flex flex-row items-center bg-[#18181b] hover:bg-[#27272a]">
+                <div class="relative w-[24px] h-[24px]">
+                    <div id="badge" class="absolute top-[0px] left-[0px] w-[10px] h-[10px] bg-[#3b82f6] group-hover:bg-[#ef4444]" />
+                </div>
+                <span class="text-[#e4e4e7]">"Row"</span>
+            </div>
+            <div id="tip-a" title="First Tooltip" class="w-[100px] h-[28px] bg-[#18181b]">"A"</div>
+            <div id="tip-b" title="Second Tooltip" class="w-[100px] h-[28px] bg-[#18181b]">"B"</div>
+        </div>
+    };
+    let mut rt = AppRuntime::new(view, 500.0, 300.0, 1.0);
+    rt.compile_display_list();
+    let card = find_rect(&rt, "card");
+    rt.step_event(&PlatformEvent::MouseMove {
+        x: card.x + 10.0,
+        y: card.y + 10.0,
+    });
+    assert!(
+        matches!(
+            rt.last_display_list_patch_mode(),
+            "InPlaceNode" | "NodeSlice"
+        ),
+        "expected per-node patch for card with relative/absolute badge, got {}",
+        rt.last_display_list_patch_mode()
+    );
+    let patched_cmds = rt.display_list.commands.clone();
+    rt.compile_display_list();
+    assert_eq!(
+        patched_cmds.len(),
+        rt.display_list.commands.len(),
+        "patched DisplayList length must match fresh full compile"
+    );
+
+    // Moving between two titled elements before dwell expires must NOT recompile DisplayList.
+    let tip_a = find_rect(&rt, "tip-a");
+    let tip_b = find_rect(&rt, "tip-b");
+    rt.step_event(&PlatformEvent::MouseMove {
+        x: tip_a.x + 10.0,
+        y: tip_a.y + 10.0,
+    });
+    let gen_before_tip_swap = rt.display_list_generation();
+    rt.step_event(&PlatformEvent::MouseMove {
+        x: tip_b.x + 10.0,
+        y: tip_b.y + 10.0,
+    });
+    assert_eq!(
+        rt.display_list_generation(),
+        gen_before_tip_swap,
+        "swapping hidden tooltip target before dwell must not trigger FullCompile"
+    );
+    assert!(rt.advance_clock(Duration::from_millis(600)) == rt.now());
+    assert!(rt.poll_hover_tooltip());
+    assert_eq!(rt.last_display_list_patch_mode(), "OverlayTail");
+    assert!(rt.dismiss_hover_tooltip_and_repaint());
+    assert_eq!(rt.last_display_list_patch_mode(), "OverlayTail");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn f4_mcp_move_pointer_uses_shared_r1_r2_r7_path_and_preserves_in_place_patch() {
+    let move_calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let mc = move_calls.clone();
+    let view = rsx! {
+        <div class="w-[500px] h-[300px] bg-[#09090b] p-[12px]" onmousemove={move |_| { mc.set(mc.get() + 1); }}>
+            <div id="hover-btn" class="w-[140px] h-[40px] bg-[#18181b] hover:bg-[#27272a]">
+                "Hover"
+            </div>
+        </div>
+    };
+    let mut rt = AppRuntime::new(view, 500.0, 300.0, 1.0);
+    rt.compile_display_list();
+    let btn = find_rect(&rt, "hover-btn");
+    let (needs_rebuild, needs_redraw) =
+        rt.mcp_move_pointer_outcome(btn.x + 12.0, btn.y + 12.0, false);
+    assert!(!needs_rebuild, "no-op onmousemove via MCP must not request rebuild");
+    assert!(needs_redraw);
+    assert!(!rt.is_paint_dirty(), "MCP hover must preserve in-place patch without forcing FullCompile");
+    assert_eq!(move_calls.get(), 1);
+    assert!(rt.frame_profile().hit_test > Duration::ZERO);
+}
+
+#[test]
+fn f5_localized_mutation_with_stylesheet_and_paint_transition_stays_isolated() {
+    let (count, set_count) = strata_dom::create_signal(0u32);
+    let make_view = move || {
+        let val = count.get();
+        rsx! {
+            <div class="w-[800px] h-[400px] flex flex-row bg-[#09090b]">
+                <style>
+                    ".row-btn { color: #e4e4e7; } .row-btn:hover { background-color: #27272a; } .other-btn:hover { color: #38bdf8; }"
+                </style>
+                <div class="w-[240px] h-[400px] overflow-y-auto flex flex-col">
+                    <div id="anim-btn" class="w-[200px] h-[32px] bg-[#18181b] hover:bg-[#3f3f46] transition-colors duration-300">
+                        "Animated"
+                    </div>
+                </div>
+                <div class="flex-1 min-w-0 h-[400px] overflow-y-auto flex flex-col">
+                    <div id="mut-label" class="row-btn w-[200px] h-[32px]">
+                        {format!("Count: {val}")}
+                    </div>
+                </div>
+            </div>
+        }
+    };
+    let mut rt = AppRuntime::new(make_view(), 800.0, 400.0, 1.0);
+    rt.compile_display_list();
+    let anim_btn = find_rect(&rt, "anim-btn");
+    rt.step_event(&PlatformEvent::MouseMove {
+        x: anim_btn.x + 10.0,
+        y: anim_btn.y + 10.0,
+    });
+    let full_layouts_before = rt.layout_compute_count();
+    let isolated_before = rt.isolated_boundary_layouts;
+    set_count.set(1);
+    rt.update_view(make_view());
+    assert!(rt.last_update_reconciled());
+    assert!(
+        rt.last_reconcile_stats().rebuilt_nodes <= 4,
+        "expected localized rebuild, got {:?}",
+        rt.last_reconcile_stats()
+    );
+    assert_eq!(
+        rt.isolated_boundary_layouts,
+        isolated_before + 1,
+        "paint-only transition on sibling pane must not block isolated boundary layout (layouts before={full_layouts_before}, after={})",
+        rt.layout_compute_count()
+    );
+}

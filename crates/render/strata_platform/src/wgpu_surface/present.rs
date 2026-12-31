@@ -3,9 +3,32 @@
 use super::config::surface_perf_logging_enabled;
 use super::{CachedHybridFrame, WgpuWindowPresenter};
 use strata_layout::Rect;
-use strata_render::compositor::DisplayList;
+use strata_render::compositor::{DisplayList, DrawCommand};
 use strata_render::scene3d::Scene3D;
-use strata_render::{GpuBatchSummary, Hardware2DFrame};
+use strata_render::{
+    GpuBatchSummary, GpuQuadInstance, Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind,
+    HardwareRenderItem,
+};
+
+fn list_has_backdrop_filter(list: &DisplayList) -> bool {
+    list.commands().iter().any(|cmd| {
+        matches!(cmd, DrawCommand::PushBackdropFilter { filter, bounds, .. }
+            if !filter.is_empty() && bounds.width > 0.0 && bounds.height > 0.0)
+    })
+}
+
+fn snap_damage_rect(dmg: Rect, logical_w: f32, logical_h: f32) -> Option<Rect> {
+    let x0 = dmg.x.floor().clamp(0.0, logical_w);
+    let y0 = dmg.y.floor().clamp(0.0, logical_h);
+    let x1 = (dmg.x + dmg.width).ceil().clamp(0.0, logical_w);
+    let y1 = (dmg.y + dmg.height).ceil().clamp(0.0, logical_h);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some(Rect::new(x0, y0, w, h))
+}
 
 impl WgpuWindowPresenter {
     /// Presents `scene` directly to the swapchain surface and composites cached 2D UI overlay if enabled.
@@ -261,8 +284,51 @@ impl WgpuWindowPresenter {
         let t_collect0 = std::time::Instant::now();
         let lw = logical_width.max(1.0);
         let lh = logical_height.max(1.0);
+        let snapped_damage = damage.and_then(|d| snap_damage_rect(d, lw, lh));
+        let damage_small_enough = snapped_damage.is_some_and(|d| {
+            let area = d.width * d.height;
+            let full = (lw * lh).max(1.0);
+            area <= full * 0.70
+        });
+        let use_partial_damage = damage_small_enough
+            && overlay_only_reuse_3d
+            && self.display_offscreen_valid
+            && self.display_offscreen_size == (target_w, target_h)
+            && self.display_offscreen_clear == clear_color
+            && !self.display_offscreen_has_backdrop
+            && clear_color[3] >= 0.999
+            && !list_has_backdrop_filter(list);
+        let active_damage = if use_partial_damage {
+            snapped_damage
+        } else {
+            None
+        };
         self.collector.resize(lw, lh);
-        let frame = self.collector.collect_hardware_frame(list, damage);
+        let mut frame = self.collector.collect_hardware_frame(list, active_damage);
+        if let Some(dmg) = active_damage {
+            // Reset only the damaged sub-rect on persistent `display_offscreen` before replaying
+            // the damaged commands with LoadOp::Load.
+            let bg_col = strata_style::types::Color::rgba(
+                (clear_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (clear_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (clear_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (clear_color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            let q_idx = frame.quads.len();
+            frame
+                .quads
+                .push(GpuQuadInstance::from_rect(dmg, bg_col, dmg));
+            frame.items.insert(
+                0,
+                HardwareRenderItem::Batch(HardwareDrawOp {
+                    kind: HardwareDrawOpKind::Quads,
+                    start: q_idx,
+                    end: q_idx + 1,
+                    clip_mask: None,
+                    scissor_rect: Some(dmg),
+                }),
+            );
+        }
         self.last_batch_summary = frame.summary;
         let raster_2d_dur = t_collect0.elapsed();
 
@@ -271,6 +337,7 @@ impl WgpuWindowPresenter {
             Ok(frame_tex) => frame_tex,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
                 surface.configure(self.renderer.device(), cfg);
+                self.display_offscreen_valid = false;
                 surface
                     .get_current_texture()
                     .map_err(|e| format!("acquire surface texture failed: {e}"))?
@@ -278,14 +345,9 @@ impl WgpuWindowPresenter {
             Err(e) => return Err(format!("acquire surface texture failed: {e}")),
         };
         let view = output.texture.create_view(&Default::default());
-        let src_tex = if surface_supports_copy_src {
-            Some(&output.texture)
-        } else {
-            None
-        };
-        self.render_hybrid_frame_to_view(
+        let _ = surface_supports_copy_src;
+        self.render_hybrid_frame_internal_persistent(
             &frame,
-            src_tex,
             &view,
             target_w,
             target_h,
@@ -293,15 +355,22 @@ impl WgpuWindowPresenter {
             lh,
             dpr,
             clear_color,
-            damage,
+            active_damage,
             overlay_only_reuse_3d,
+            use_partial_damage,
         );
         let wgpu_submit_dur = t_sub0.elapsed();
         let t_pres0 = std::time::Instant::now();
         output.present();
         let present_dur = t_pres0.elapsed();
         let summary = frame.summary;
-        if damage.is_none() {
+        self.last_present_used_damage = active_damage;
+        self.last_present_was_cached_replay = false;
+        self.display_offscreen_valid = true;
+        self.display_offscreen_size = (target_w, target_h);
+        self.display_offscreen_clear = clear_color;
+        self.display_offscreen_has_backdrop = frame.has_backdrop_filters();
+        if active_damage.is_none() {
             self.cached_hybrid_frame = Some(CachedHybridFrame {
                 frame,
                 logical_w: lw,
@@ -309,6 +378,8 @@ impl WgpuWindowPresenter {
                 dpr,
                 clear_color,
             });
+        } else {
+            self.cached_hybrid_frame = None;
         }
         Ok((summary, raster_2d_dur, wgpu_submit_dur, present_dur))
     }
@@ -365,14 +436,9 @@ impl WgpuWindowPresenter {
             }
         };
         let view = output.texture.create_view(&Default::default());
-        let src_tex = if surface_supports_copy_src {
-            Some(&output.texture)
-        } else {
-            None
-        };
-        self.render_hybrid_frame_to_view(
+        let _ = surface_supports_copy_src;
+        self.render_hybrid_frame_internal_persistent(
             &cached.frame,
-            src_tex,
             &view,
             target_w,
             target_h,
@@ -382,11 +448,18 @@ impl WgpuWindowPresenter {
             cached.clear_color,
             None,
             false,
+            false,
         );
         let wgpu_submit_dur = t_sub0.elapsed();
         let t_pres0 = std::time::Instant::now();
         output.present();
         let present_dur = t_pres0.elapsed();
+        self.last_present_used_damage = None;
+        self.last_present_was_cached_replay = true;
+        self.display_offscreen_valid = true;
+        self.display_offscreen_size = (target_w, target_h);
+        self.display_offscreen_clear = cached.clear_color;
+        self.display_offscreen_has_backdrop = cached.frame.has_backdrop_filters();
         self.cached_hybrid_frame = Some(cached);
         Ok((wgpu_submit_dur, present_dur))
     }

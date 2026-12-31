@@ -52,6 +52,7 @@ impl WgpuWindowPresenter {
                 readback: rb,
                 padded_bytes_per_row: padded,
             });
+            self.display_offscreen_valid = false;
         }
     }
 
@@ -110,7 +111,7 @@ impl WgpuWindowPresenter {
         Some(h.finish())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(super) fn render_hybrid_frame_to_view(
         &mut self,
         frame: &Hardware2DFrame,
@@ -157,9 +158,81 @@ impl WgpuWindowPresenter {
         copy_to_display_readback: bool,
         overlay_only_reuse_3d: bool,
     ) {
+        self.render_hybrid_frame_internal_with_options(
+            frame,
+            target_texture,
+            target_view,
+            target_w,
+            target_h,
+            logical_w,
+            logical_h,
+            dpr,
+            clear_color,
+            damage,
+            copy_to_display_readback,
+            overlay_only_reuse_3d,
+            false,
+            false,
+        );
+    }
+
+    /// Renders into persistent `display_offscreen` and blits to `target_view` in one encoder so
+    /// subsequent partial-damage GPU-2D updates preserve undamaged pixels across swapchain cycles.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_hybrid_frame_internal_persistent(
+        &mut self,
+        frame: &Hardware2DFrame,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        dpr: f32,
+        clear_color: [f32; 4],
+        damage: Option<Rect>,
+        overlay_only_reuse_3d: bool,
+        preserve_offscreen_outside_damage: bool,
+    ) {
+        self.render_hybrid_frame_internal_with_options(
+            frame,
+            None,
+            target_view,
+            target_w,
+            target_h,
+            logical_w,
+            logical_h,
+            dpr,
+            clear_color,
+            damage,
+            false,
+            overlay_only_reuse_3d,
+            true,
+            preserve_offscreen_outside_damage,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_hybrid_frame_internal_with_options(
+        &mut self,
+        frame: &Hardware2DFrame,
+        target_texture: Option<&wgpu::Texture>,
+        target_view: &wgpu::TextureView,
+        target_w: u32,
+        target_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+        dpr: f32,
+        clear_color: [f32; 4],
+        damage: Option<Rect>,
+        copy_to_display_readback: bool,
+        overlay_only_reuse_3d: bool,
+        force_offscreen_blit: bool,
+        preserve_offscreen_outside_damage: bool,
+    ) {
         let w = target_w.max(1);
         let h = target_h.max(1);
-        let need_offscreen_blit = frame.has_backdrop_filters() && target_texture.is_none();
+        let need_offscreen_blit =
+            force_offscreen_blit || (frame.has_backdrop_filters() && target_texture.is_none());
         if need_offscreen_blit {
             self.ensure_display_offscreen_target(w, h);
         }
@@ -229,12 +302,14 @@ impl WgpuWindowPresenter {
                 });
         let mut submit_count = 0u32;
         let mut pending_ts_slot: Option<usize> = None;
+        let mut overlay_ts_slot: Option<usize> = self.renderer.acquire_overlay_timestamp_slot();
+        let mut overlay_ts_written = false;
         let mut recorded_3d_in_encoder = false;
         let mut shared_pyramid_ready = false;
 
         let sx = w as f32 / logical_w.max(1.0);
         let sy = h as f32 / logical_h.max(1.0);
-        let mut has_drawn = false;
+        let mut has_drawn = preserve_offscreen_outside_damage;
         let mut idx = 0usize;
         let n = frame.items.len();
 
@@ -246,7 +321,13 @@ impl WgpuWindowPresenter {
                         idx += 1;
                     }
                     let clear = if !has_drawn { Some(clear_color) } else { None };
-                    self.renderer_2d.record_batch_slice_to_view(
+                    let ts_range = if !overlay_ts_written {
+                        overlay_ts_slot
+                            .and_then(|s| self.renderer.timestamp_query_set(s).map(|qs| (qs, 4, 5)))
+                    } else {
+                        None
+                    };
+                    if self.renderer_2d.record_batch_slice_to_view_with_timestamps(
                         &mut encoder,
                         frame,
                         start..idx,
@@ -257,7 +338,10 @@ impl WgpuWindowPresenter {
                         logical_h,
                         clear,
                         damage,
-                    );
+                        ts_range,
+                    ) {
+                        overlay_ts_written = true;
+                    }
                     has_drawn = true;
                 }
                 HardwareRenderItem::Viewport3D { bounds, scene } => {
@@ -324,10 +408,24 @@ impl WgpuWindowPresenter {
                             has_drawn = true;
                         }
                         if let Some(ref cache) = self.scene3d_cache {
-                            let sc_x0 = (vp[0].floor().max(0.0) as u32).min(w);
-                            let sc_y0 = (vp[1].floor().max(0.0) as u32).min(h);
-                            let sc_x1 = ((vp[0] + vp[2]).ceil().max(0.0) as u32).min(w);
-                            let sc_y1 = ((vp[1] + vp[3]).ceil().max(0.0) as u32).min(h);
+                            let (mut sc_x0, mut sc_y0, mut sc_x1, mut sc_y1) = (
+                                (vp[0].floor().max(0.0) as u32).min(w),
+                                (vp[1].floor().max(0.0) as u32).min(h),
+                                ((vp[0] + vp[2]).ceil().max(0.0) as u32).min(w),
+                                ((vp[1] + vp[3]).ceil().max(0.0) as u32).min(h),
+                            );
+                            if let Some(dmg) = damage {
+                                let dx0 = ((dmg.x * sx).floor().max(0.0) as u32).min(w);
+                                let dy0 = ((dmg.y * sy).floor().max(0.0) as u32).min(h);
+                                let dx1 =
+                                    (((dmg.x + dmg.width) * sx).ceil().max(0.0) as u32).min(w);
+                                let dy1 =
+                                    (((dmg.y + dmg.height) * sy).ceil().max(0.0) as u32).min(h);
+                                sc_x0 = sc_x0.max(dx0);
+                                sc_y0 = sc_y0.max(dy0);
+                                sc_x1 = sc_x1.min(dx1);
+                                sc_y1 = sc_y1.min(dy1);
+                            }
                             let scissor = [
                                 sc_x0,
                                 sc_y0,
@@ -354,8 +452,18 @@ impl WgpuWindowPresenter {
                         // Flush only if a prior Viewport3D already wrote to Wgpu3DRenderer's shared
                         // camera/instance uniform buffers in this encoder.
                         if recorded_3d_in_encoder {
+                            if overlay_ts_written {
+                                if let Some(oslot) = overlay_ts_slot {
+                                    self.renderer
+                                        .resolve_overlay_timestamp_slot(&mut encoder, oslot);
+                                }
+                            }
                             self.renderer_2d.queue().submit(Some(encoder.finish()));
                             self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                            if overlay_ts_written {
+                                self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+                                overlay_ts_written = false;
+                            }
                             submit_count += 1;
                             encoder = self.renderer_2d.device().create_command_encoder(
                                 &wgpu::CommandEncoderDescriptor {
@@ -414,8 +522,18 @@ impl WgpuWindowPresenter {
                 }
                 HardwareRenderItem::GpuSurface { bounds, callback } => {
                     if has_drawn {
+                        if overlay_ts_written {
+                            if let Some(oslot) = overlay_ts_slot {
+                                self.renderer
+                                    .resolve_overlay_timestamp_slot(&mut encoder, oslot);
+                            }
+                        }
                         self.renderer_2d.queue().submit(Some(encoder.finish()));
                         self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                        if overlay_ts_written {
+                            self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+                            overlay_ts_written = false;
+                        }
                         submit_count += 1;
                         encoder = self.renderer_2d.device().create_command_encoder(
                             &wgpu::CommandEncoderDescriptor {
@@ -541,8 +659,24 @@ impl WgpuWindowPresenter {
 
         if need_offscreen_blit {
             let blit_bg = &self.display_offscreen.as_ref().unwrap().blit_bg;
+            let blit_ts = if !overlay_ts_written {
+                overlay_ts_slot.and_then(|s| {
+                    self.renderer
+                        .timestamp_query_set(s)
+                        .map(|qs| wgpu::RenderPassTimestampWrites {
+                            query_set: qs,
+                            beginning_of_pass_write_index: Some(4),
+                            end_of_pass_write_index: Some(5),
+                        })
+                })
+            } else {
+                None
+            };
+            if blit_ts.is_some() {
+                overlay_ts_written = true;
+            }
             self.renderer_2d
-                .record_blit_texture_to_view(&mut encoder, blit_bg, target_view);
+                .record_blit_texture_to_view_with_ts(&mut encoder, blit_bg, target_view, blit_ts);
         }
 
         if copy_to_display_readback {
@@ -571,8 +705,17 @@ impl WgpuWindowPresenter {
             }
         }
 
+        if overlay_ts_written {
+            if let Some(oslot) = overlay_ts_slot {
+                self.renderer
+                    .resolve_overlay_timestamp_slot(&mut encoder, oslot);
+            }
+        }
         self.renderer_2d.queue().submit(Some(encoder.finish()));
         self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+        if overlay_ts_written {
+            self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+        }
         submit_count += 1;
         self.renderer_2d.set_last_frame_submit_count(submit_count);
     }

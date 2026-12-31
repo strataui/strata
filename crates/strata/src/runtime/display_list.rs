@@ -169,28 +169,195 @@ impl AppRuntime {
             .collect()
     }
 
-    /// Resolves raw compositor [`PortalPaintSlot`]s into tree-path-annotated runtime slots.
-    pub(super) fn bind_portal_paint_slots(
+    /// Fuses resolution of isolated, scroll, portal, and per-node paint slots into a single
+    /// layout-tree traversal (F5) using inline single-entry storage to avoid per-entity `Vec`
+    /// allocations.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn bind_all_paint_slots(
         root: &LayoutNode,
         prefix: &[usize],
-        raw_slots: Vec<strata_render::compositor::PortalPaintSlot>,
-    ) -> Vec<RuntimePortalPaintSlot> {
-        if raw_slots.is_empty() {
-            return Vec::new();
+        raw_iso: Vec<strata_render::compositor::IsolatedPaintSlot>,
+        raw_scroll: Vec<strata_render::compositor::ScrollPaintSlot>,
+        raw_portal: Vec<strata_render::compositor::PortalPaintSlot>,
+        raw_node: Vec<strata_render::compositor::NodePaintSlot>,
+    ) -> (
+        Vec<RuntimeIsolatedPaintSlot>,
+        Vec<RuntimeScrollPaintSlot>,
+        Vec<RuntimePortalPaintSlot>,
+        Vec<RuntimeNodePaintSlot>,
+    ) {
+        #[derive(Clone, Copy)]
+        enum SlotRef {
+            Iso(usize),
+            Scroll(usize),
+            Portal(usize),
+            Node(usize),
         }
-        let resolved = Self::resolve_entity_paths(
+        enum SlotRefList {
+            One(SlotRef),
+            Many(Vec<SlotRef>),
+        }
+        impl SlotRefList {
+            #[inline]
+            fn push(&mut self, r: SlotRef) {
+                match self {
+                    Self::One(first) => {
+                        let prev = *first;
+                        *self = Self::Many(vec![prev, r]);
+                    }
+                    Self::Many(v) => v.push(r),
+                }
+            }
+        }
+
+        let total = raw_iso.len() + raw_scroll.len() + raw_portal.len() + raw_node.len();
+        if total == 0 {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let mut by_eid: std::collections::HashMap<strata_primitives::EntityId, SlotRefList> =
+            std::collections::HashMap::with_capacity(total);
+        let insert_ref = |map: &mut std::collections::HashMap<
+            strata_primitives::EntityId,
+            SlotRefList,
+        >,
+                          eid: strata_primitives::EntityId,
+                          r: SlotRef| {
+            if !eid.is_valid() {
+                return;
+            }
+            match map.entry(eid) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(SlotRefList::One(r));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push(r);
+                }
+            }
+        };
+        for (i, s) in raw_iso.iter().enumerate() {
+            insert_ref(&mut by_eid, s.entity_id, SlotRef::Iso(i));
+        }
+        for (i, s) in raw_scroll.iter().enumerate() {
+            insert_ref(&mut by_eid, s.entity_id, SlotRef::Scroll(i));
+        }
+        for (i, s) in raw_portal.iter().enumerate() {
+            insert_ref(&mut by_eid, s.entity_id, SlotRef::Portal(i));
+        }
+        for (i, s) in raw_node.iter().enumerate() {
+            insert_ref(&mut by_eid, s.entity_id, SlotRef::Node(i));
+        }
+        if by_eid.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+
+        let mut res_iso: Vec<Option<(Vec<usize>, Option<i32>)>> = vec![None; raw_iso.len()];
+        let mut res_scroll: Vec<Option<Vec<usize>>> = vec![None; raw_scroll.len()];
+        let mut res_portal: Vec<Option<Vec<usize>>> = vec![None; raw_portal.len()];
+        let mut res_node: Vec<Option<Vec<usize>>> = vec![None; raw_node.len()];
+        let mut path_buf = prefix.to_vec();
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            node: &LayoutNode,
+            path_buf: &mut Vec<usize>,
+            by_eid: &std::collections::HashMap<strata_primitives::EntityId, SlotRefList>,
+            res_iso: &mut [Option<(Vec<usize>, Option<i32>)>],
+            res_scroll: &mut [Option<Vec<usize>>],
+            res_portal: &mut [Option<Vec<usize>>],
+            res_node: &mut [Option<Vec<usize>>],
+        ) {
+            if node.entity_id.is_valid() {
+                if let Some(refs) = by_eid.get(&node.entity_id) {
+                    let assign = |r: SlotRef,
+                                  path_buf: &Vec<usize>,
+                                  z: Option<i32>,
+                                  res_iso: &mut [Option<(Vec<usize>, Option<i32>)>],
+                                  res_scroll: &mut [Option<Vec<usize>>],
+                                  res_portal: &mut [Option<Vec<usize>>],
+                                  res_node: &mut [Option<Vec<usize>>]| match r {
+                        SlotRef::Iso(idx) => res_iso[idx] = Some((path_buf.clone(), z)),
+                        SlotRef::Scroll(idx) => res_scroll[idx] = Some(path_buf.clone()),
+                        SlotRef::Portal(idx) => res_portal[idx] = Some(path_buf.clone()),
+                        SlotRef::Node(idx) => res_node[idx] = Some(path_buf.clone()),
+                    };
+                    match refs {
+                        SlotRefList::One(r) => assign(
+                            *r,
+                            path_buf,
+                            node.style.z_index,
+                            res_iso,
+                            res_scroll,
+                            res_portal,
+                            res_node,
+                        ),
+                        SlotRefList::Many(v) => {
+                            for r in v {
+                                assign(
+                                    *r,
+                                    path_buf,
+                                    node.style.z_index,
+                                    res_iso,
+                                    res_scroll,
+                                    res_portal,
+                                    res_node,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path_buf.push(i);
+                walk(
+                    child,
+                    path_buf,
+                    by_eid,
+                    res_iso,
+                    res_scroll,
+                    res_portal,
+                    res_node,
+                );
+                path_buf.pop();
+            }
+        }
+
+        walk(
             root,
-            prefix,
-            raw_slots.iter().map(|s| s.entity_id),
-            raw_slots.len(),
+            &mut path_buf,
+            &by_eid,
+            &mut res_iso,
+            &mut res_scroll,
+            &mut res_portal,
+            &mut res_node,
         );
-        raw_slots
+
+        let bound_iso = raw_iso
             .into_iter()
-            .zip(resolved)
-            .filter_map(|(slot, path_opt)| {
-                path_opt.map(|path| RuntimePortalPaintSlot { path, slot })
+            .zip(res_iso)
+            .filter_map(|(slot, info)| {
+                info.map(|(path, z_index)| RuntimeIsolatedPaintSlot {
+                    path,
+                    z_index,
+                    slot,
+                })
             })
-            .collect()
+            .collect();
+        let bound_scroll = raw_scroll
+            .into_iter()
+            .zip(res_scroll)
+            .filter_map(|(slot, p)| p.map(|path| RuntimeScrollPaintSlot { path, slot }))
+            .collect();
+        let bound_portal = raw_portal
+            .into_iter()
+            .zip(res_portal)
+            .filter_map(|(slot, p)| p.map(|path| RuntimePortalPaintSlot { path, slot }))
+            .collect();
+        let bound_node = raw_node
+            .into_iter()
+            .zip(res_node)
+            .filter_map(|(slot, p)| p.map(|path| RuntimeNodePaintSlot { path, slot }))
+            .collect();
+        (bound_iso, bound_scroll, bound_portal, bound_node)
     }
 
     /// Resolves raw compositor [`NodePaintSlot`]s into tree-path-annotated runtime slots (R4).
@@ -597,10 +764,6 @@ impl AppRuntime {
             &scrollbar_overlays,
         );
         self.display_list = display_list;
-        self.isolated_paint_slots =
-            Self::bind_isolated_paint_slots(&self.layout_root, &[], raw_slots);
-        self.scroll_paint_slots =
-            Self::bind_scroll_paint_slots(&self.layout_root, &[], raw_scroll_slots);
         let raw_portal_slots =
             strata_render::compositor::Compositor::append_top_layer_portals_with_all_slots(
                 &self.layout_root,
@@ -610,9 +773,18 @@ impl AppRuntime {
                 &mut raw_canvas2d_slots,
                 &mut raw_node_slots,
             );
-        self.portal_paint_slots =
-            Self::bind_portal_paint_slots(&self.layout_root, &[], raw_portal_slots);
-        self.node_paint_slots = Self::bind_node_paint_slots(&self.layout_root, &[], raw_node_slots);
+        let (iso_slots, scroll_slots, portal_slots, node_slots) = Self::bind_all_paint_slots(
+            &self.layout_root,
+            &[],
+            raw_slots,
+            raw_scroll_slots,
+            raw_portal_slots,
+            raw_node_slots,
+        );
+        self.isolated_paint_slots = iso_slots;
+        self.scroll_paint_slots = scroll_slots;
+        self.portal_paint_slots = portal_slots;
+        self.node_paint_slots = node_slots;
         self.pending_overlay_damage_rects = preserved_damage;
         self.last_repaint_portal_only = false;
         self.last_repaint_2d_paint_only = is_2d_paint_only;

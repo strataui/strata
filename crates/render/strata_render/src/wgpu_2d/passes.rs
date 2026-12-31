@@ -195,6 +195,40 @@ impl Wgpu2DRenderer {
         clear_color: Option<[f32; 4]>,
         damage: Option<Rect>,
     ) {
+        let _ = self.record_batch_slice_to_view_with_timestamps(
+            encoder,
+            frame,
+            item_range,
+            target_view,
+            target_width,
+            target_height,
+            logical_w,
+            logical_h,
+            clear_color,
+            damage,
+            None,
+        );
+    }
+
+    /// Records a contiguous range of `frame.items` (`Batch` items only) directly into `encoder`,
+    /// optionally writing GPU timestamp query indices `(begin_idx, end_idx)` spanning the recorded
+    /// render pass(es). Returns `true` when at least one render pass executed and wrote both
+    /// timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_batch_slice_to_view_with_timestamps(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Hardware2DFrame,
+        item_range: Range<usize>,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        logical_w: f32,
+        logical_h: f32,
+        clear_color: Option<[f32; 4]>,
+        damage: Option<Rect>,
+        timestamp_range: Option<(&wgpu::QuerySet, u32, u32)>,
+    ) -> bool {
         let w = target_width.max(1);
         let h = target_height.max(1);
         self.ensure_stencil_target(w, h);
@@ -204,11 +238,16 @@ impl Wgpu2DRenderer {
             .iter()
             .any(|it| matches!(it, HardwareRenderItem::Batch(_)));
         if !has_batches && clear_color.is_none() {
-            return;
+            return false;
         }
 
         if !has_batches {
             if let Some(c) = clear_color {
+                let ts_writes = timestamp_range.map(|(qs, b, e)| wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: Some(e),
+                });
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("strata_2d_clear_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -225,11 +264,12 @@ impl Wgpu2DRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: ts_writes,
                     occlusion_query_set: None,
                 });
+                return timestamp_range.is_some();
             }
-            return;
+            return false;
         }
 
         // Partition ops into sub-runs that require clearing the hardware stencil buffer
@@ -257,6 +297,7 @@ impl Wgpu2DRenderer {
         let quad_bytes = frame.quads.as_bytes();
         let path_bytes = frame.paths.as_bytes();
         let slug_inst_bytes = frame.text.instance_bytes();
+        let total_passes = pass_slices.len();
 
         for (pass_idx, (s, e)) in pass_slices.into_iter().enumerate() {
             let color_load = if pass_idx == 0 {
@@ -272,6 +313,19 @@ impl Wgpu2DRenderer {
             } else {
                 wgpu::LoadOp::Load
             };
+            let ts_writes = timestamp_range.and_then(|(qs, b, e_idx)| {
+                let beg = (pass_idx == 0).then_some(b);
+                let end = (pass_idx + 1 == total_passes).then_some(e_idx);
+                if beg.is_some() || end.is_some() {
+                    Some(wgpu::RenderPassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: beg,
+                        end_of_pass_write_index: end,
+                    })
+                } else {
+                    None
+                }
+            });
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("strata_2d_batch_pass"),
@@ -294,7 +348,7 @@ impl Wgpu2DRenderer {
                         store: wgpu::StoreOp::Discard,
                     }),
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts_writes,
                 occlusion_query_set: None,
             });
 
@@ -429,6 +483,6 @@ impl Wgpu2DRenderer {
                 }
             }
         }
-
+        timestamp_range.is_some()
     }
 }

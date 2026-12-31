@@ -165,6 +165,7 @@ fn restyle_one_interaction_path(
                 &mut prefix,
                 ctx,
                 stylesheets,
+                None,
                 &mut ancestors_meta,
                 &preceding_sibs,
                 is_last_elem,
@@ -186,6 +187,76 @@ fn restyle_one_interaction_path(
 }
 
 impl AppRuntime {
+    /// Shared R1/R2/R7 single-hit-test pointer-move pipeline used by both live platform input
+    /// (`gtk_input.rs`) and emulated MCP pointer movement (`mcp.rs`).
+    ///
+    /// Performs exactly one visual hit-test, times `hit_test` and `dom_listener`, gates rebuilds
+    /// strictly on actual signal/focus/dynamic-text mutations (never no-op listener presence),
+    /// runs paint-only hover updates, and resolves the post-hover cursor icon.
+    pub(crate) fn process_pointer_move_shared(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> (bool, bool, strata_platform::window::CursorIcon) {
+        let mut needs_rebuild = false;
+        let mut needs_redraw = false;
+
+        let hit_start = std::time::Instant::now();
+        let shared_hit = self.hit_test_visual_path(x, y);
+        self.record_hit_test_time(hit_start.elapsed());
+
+        let signals_before = strata_dom::reactive::has_dirty_signals();
+        let focus_before = strata_dom::has_pending_focus_commands();
+        let is_retained_canvas = self.target_is_retained_canvas3d_with_hit(shared_hit.as_deref());
+        let dom_start = std::time::Instant::now();
+        let action = self.dispatch_pointer_move_action_with_hit(x, y, shared_hit.as_deref());
+        self.record_dom_listener_time(dom_start.elapsed());
+        let signals_changed = !signals_before && strata_dom::reactive::has_dirty_signals();
+        let focus_changed = !focus_before && strata_dom::has_pending_focus_commands();
+        let dynamic_changed = self.sync_dynamic_text();
+        let no_signals = !signals_before && !strata_dom::reactive::has_dirty_signals();
+        let is_dom_invoked = action == PointerMoveAction::DomListenerInvoked;
+        let retained_3d = is_dom_invoked && no_signals && is_retained_canvas;
+        let retained_2d = is_dom_invoked && no_signals && strata_dom::has_canvas2d_dirty();
+        if retained_3d || retained_2d {
+            if retained_3d {
+                self.mark_viewport_3d_dirty();
+            }
+            if retained_2d {
+                self.mark_canvas2d_dirty();
+            }
+        } else if is_dom_invoked {
+            // R1: Only rebuild when reactive signals, focus/caret, or dynamic text
+            // actually mutated inside the listener — never merely because a no-op
+            // onmousemove/onpointermove handler existed and returned.
+            if signals_changed || focus_changed || dynamic_changed {
+                needs_rebuild = true;
+            } else if self.poll_retained_3d_dirty() {
+                self.mark_viewport_3d_dirty();
+            }
+        } else if action.needs_rebuild() {
+            needs_rebuild = true;
+        } else if action.needs_redraw() {
+            needs_redraw = true;
+        }
+
+        let hover_changed = self.update_hover_with_hit(x, y, shared_hit.clone());
+        if strata_dom::reactive::has_dirty_signals() {
+            needs_rebuild = true;
+            needs_redraw = true;
+        } else if hover_changed {
+            if self.hover_is_paint_only() {
+                needs_redraw = true;
+            } else {
+                needs_rebuild = true;
+            }
+        }
+
+        let cursor = self.resolved_cursor_at_with_hit(x, y, shared_hit.as_deref());
+        self.current_cursor = cursor;
+        (needs_rebuild, needs_redraw, cursor)
+    }
+
     /// Dispatches W3C boundary events (`mouseout`, `mouseleave`, `mouseover`, `mouseenter`)
     /// between the previous hover path and the newly active hover path.
     pub fn dispatch_boundary_events(
@@ -420,10 +491,18 @@ impl AppRuntime {
             self.frame_profile.hover_restyle += restyle_start.elapsed();
             true
         } else if tooltip_changed {
-            self.hover_paint_only = true;
-            self.compile_display_list_preserving_damage(None, true);
-            self.frame_profile.hover_restyle += restyle_start.elapsed();
-            true
+            if !self.hover_tooltip_visible && self.last_hover_tooltip_bounds.is_none() {
+                self.hover_paint_only = false;
+                self.frame_profile.hover_restyle += restyle_start.elapsed();
+                false
+            } else {
+                self.hover_paint_only = true;
+                if !self.refresh_display_list_overlay_tail_and_bump() {
+                    self.compile_display_list_preserving_damage(None, true);
+                }
+                self.frame_profile.hover_restyle += restyle_start.elapsed();
+                true
+            }
         } else {
             self.hover_paint_only = false;
             false

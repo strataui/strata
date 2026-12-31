@@ -14,6 +14,8 @@ impl AppRuntime {
     ) -> LayoutNode {
         let mut path_buf = Vec::new();
         let stylesheets = Self::collect_stylesheets_from_blueprint(blueprint);
+        let sheet_index =
+            (!stylesheets.is_empty()).then(|| StylesheetSelectorIndex::from_stylesheets(&stylesheets));
         let doc_inherited = if !stylesheets.is_empty() {
             Some(Self::resolve_document_root_inherited_style(
                 blueprint,
@@ -30,6 +32,7 @@ impl AppRuntime {
             &mut path_buf,
             ctx,
             &stylesheets,
+            sheet_index.as_ref(),
             &mut ancestors,
             &[],
             true,
@@ -91,6 +94,8 @@ impl AppRuntime {
         ctx: &InteractionContext,
     ) -> LayoutNode {
         let stylesheets = Self::collect_stylesheets_from_blueprint(blueprint);
+        let sheet_index =
+            (!stylesheets.is_empty()).then(|| StylesheetSelectorIndex::from_stylesheets(&stylesheets));
         let doc_inherited = if parent_style.is_none() && !stylesheets.is_empty() {
             Some(Self::resolve_document_root_inherited_style(
                 blueprint,
@@ -107,6 +112,7 @@ impl AppRuntime {
             current_path,
             ctx,
             &stylesheets,
+            sheet_index.as_ref(),
             &mut ancestors,
             &[],
             true,
@@ -121,6 +127,7 @@ impl AppRuntime {
         current_path: &mut Vec<usize>,
         ctx: &InteractionContext,
         stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+        sheet_index: Option<&StylesheetSelectorIndex>,
         ancestors: &mut Vec<CascadeElementMeta>,
         preceding_siblings: &[CascadeElementMeta],
         is_last_element_child: bool,
@@ -176,6 +183,8 @@ impl AppRuntime {
                     attributes,
                     &style,
                     stylesheets,
+                    sheet_index,
+                    current_meta_opt.as_ref(),
                 );
 
                 // 1. Vector SVG handling (runs AFTER full cascade so inherited `color`, `w-*`/`h-*`,
@@ -269,6 +278,7 @@ impl AppRuntime {
                     current_path,
                     ctx,
                     stylesheets,
+                    sheet_index,
                     ancestors,
                     child_group_state,
                 );
@@ -319,6 +329,7 @@ impl AppRuntime {
                     current_path,
                     ctx,
                     stylesheets,
+                    sheet_index,
                     ancestors,
                     group_state,
                 );
@@ -369,6 +380,7 @@ impl AppRuntime {
         parent_path: &mut Vec<usize>,
         ctx: &InteractionContext,
         stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+        sheet_index: Option<&StylesheetSelectorIndex>,
         ancestors: &mut Vec<CascadeElementMeta>,
         group_state: (bool, bool, bool),
     ) -> Vec<LayoutNode> {
@@ -400,6 +412,7 @@ impl AppRuntime {
                 parent_path,
                 ctx,
                 stylesheets,
+                sheet_index,
                 ancestors,
                 &preceding_siblings,
                 is_last_elem,

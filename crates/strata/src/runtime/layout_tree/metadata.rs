@@ -5,12 +5,15 @@ impl AppRuntime {
     /// `classes`, `attributes`, `style`, and `stylesheets` during layout tree construction so
     /// hover, active, cursor, and per-node paint slot checks never re-tokenize class strings on
     /// `MouseMove`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_element_interaction_flags(
         tag: &Tag,
         classes: &strata_dom::ClassList,
         attributes: &[strata_dom::Attribute],
         style: &ComputedStyle,
         stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+        sheet_index: Option<&StylesheetSelectorIndex>,
+        current_meta: Option<&CascadeElementMeta>,
     ) -> u16 {
         let mut flags: u16 = strata_layout::NODE_INTERACTION_FLAGS_VALID;
 
@@ -95,13 +98,15 @@ impl AppRuntime {
             }
         }
 
-        // Check mounted `<style>` rules for `:hover` / `:active` only when stylesheets exist.
+        // Check pre-indexed `<style>` `:hover` / `:active` rules only when stylesheets have any.
         if !stylesheets.is_empty() && !Self::is_style_tag(tag) {
             Self::apply_stylesheet_interaction_flags(
                 tag,
                 classes,
                 attributes,
                 stylesheets,
+                sheet_index,
+                current_meta,
                 &mut flags,
             );
         }
@@ -114,134 +119,167 @@ impl AppRuntime {
         classes: &strata_dom::ClassList,
         attributes: &[strata_dom::Attribute],
         stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+        sheet_index_opt: Option<&StylesheetSelectorIndex>,
+        current_meta: Option<&CascadeElementMeta>,
         flags: &mut u16,
     ) {
-        let any_sheet_interactive = stylesheets.iter().any(|sheet| {
-            sheet.rules.iter().any(|rule| {
-                rule.selectors.iter().any(|sel| {
-                    sel.has_any_hover_pseudo()
-                        || sel.target.parts.iter().any(|p| {
-                            matches!(
-                                p,
-                                strata_style::selector::SelectorPart::PseudoClass(n)
-                                    if n.eq_ignore_ascii_case("active")
-                            )
-                        })
-                        || sel.steps.iter().any(|(_, c)| {
-                            c.parts.iter().any(|p| {
-                                matches!(
-                                    p,
-                                    strata_style::selector::SelectorPart::PseudoClass(n)
-                                        if n.eq_ignore_ascii_case("active")
-                                )
-                            })
-                        })
-                })
-            })
-        });
-        if any_sheet_interactive {
-            let tag_str = Self::tag_as_str(tag);
-            let (class_vec, id_val, attr_vec) =
-                Self::extract_element_selector_meta(classes, attributes);
-            let probe_hover = strata_style::selector::PseudoState {
-                is_hovered: true,
-                ..Default::default()
+        let owned_index;
+        let index = match sheet_index_opt {
+            Some(idx) => idx,
+            None => {
+                owned_index = StylesheetSelectorIndex::from_stylesheets(stylesheets);
+                &owned_index
+            }
+        };
+        if !index.has_any_hover_or_active_rule {
+            return;
+        }
+
+        let tag_str = Self::tag_as_str(tag);
+        let owned_meta;
+        let (class_vec, id_val, attr_vec) = match current_meta {
+            Some(m) => (m.classes.as_slice(), m.id.as_deref(), m.attributes.as_slice()),
+            None => {
+                owned_meta = Self::extract_element_selector_meta(classes, attributes);
+                (
+                    owned_meta.0.as_slice(),
+                    owned_meta.1.as_deref(),
+                    owned_meta.2.as_slice(),
+                )
+            }
+        };
+
+        let filter_matches = |cf: &InteractiveCompoundFilter| -> bool {
+            if let Some(ref req_t) = cf.required_tag {
+                if !tag_str.eq_ignore_ascii_case(req_t) {
+                    return false;
+                }
+            }
+            if let Some(ref req_id) = cf.required_id {
+                if !id_val.is_some_and(|id| id.eq_ignore_ascii_case(req_id)) {
+                    return false;
+                }
+            }
+            if let Some(ref req_c) = cf.required_class {
+                if !class_vec.iter().any(|c| c.eq_ignore_ascii_case(req_c)) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let probe_hover = strata_style::selector::PseudoState {
+            is_hovered: true,
+            ..Default::default()
+        };
+        let probe_hover_dark = strata_style::selector::PseudoState {
+            is_hovered: true,
+            is_dark: true,
+            ..Default::default()
+        };
+        let probe_active = strata_style::selector::PseudoState {
+            is_hovered: true,
+            is_active: true,
+            ..Default::default()
+        };
+        let probe_active_dark = strata_style::selector::PseudoState {
+            is_hovered: true,
+            is_active: true,
+            is_dark: true,
+            ..Default::default()
+        };
+        let matches_any_mode = |comp: &strata_style::selector::CompoundSelector,
+                                st_light: &strata_style::selector::PseudoState,
+                                st_dark: &strata_style::selector::PseudoState| {
+            comp.matches_with_context(
+                tag_str,
+                class_vec,
+                id_val,
+                attr_vec,
+                st_light,
+                &[],
+                Some(true),
+                Some(true),
+                &[],
+            ) || comp.matches_with_context(
+                tag_str,
+                class_vec,
+                id_val,
+                attr_vec,
+                st_dark,
+                &[],
+                Some(true),
+                Some(true),
+                &[],
+            )
+        };
+
+        for entry in &index.hover_rule_entries {
+            let Some(rule) = stylesheets
+                .get(entry.sheet_idx)
+                .and_then(|s| s.rules.get(entry.rule_idx))
+            else {
+                continue;
             };
-            let probe_hover_dark = strata_style::selector::PseudoState {
-                is_hovered: true,
-                is_dark: true,
-                ..Default::default()
-            };
-            let probe_active = strata_style::selector::PseudoState {
-                is_hovered: true,
-                is_active: true,
-                ..Default::default()
-            };
-            let probe_active_dark = strata_style::selector::PseudoState {
-                is_hovered: true,
-                is_active: true,
-                is_dark: true,
-                ..Default::default()
-            };
-            let compound_has_pseudo = |comp: &strata_style::selector::CompoundSelector,
-                                       needle: &str| {
-                comp.parts.iter().any(|p| match p {
-                    strata_style::selector::SelectorPart::PseudoClass(name) => {
-                        let n = name.trim().to_ascii_lowercase();
-                        n == needle || n.contains(&format!(":{needle}"))
-                    }
-                    _ => false,
-                })
-            };
-            let matches_any_mode =
-                |comp: &strata_style::selector::CompoundSelector,
-                 st_light: &strata_style::selector::PseudoState,
-                 st_dark: &strata_style::selector::PseudoState| {
-                    comp.matches_with_context(
-                        tag_str,
-                        &class_vec,
-                        id_val.as_deref(),
-                        &attr_vec,
-                        st_light,
-                        &[],
-                        Some(true),
-                        Some(true),
-                        &[],
-                    ) || comp.matches_with_context(
-                        tag_str,
-                        &class_vec,
-                        id_val.as_deref(),
-                        &attr_vec,
-                        st_dark,
-                        &[],
-                        Some(true),
-                        Some(true),
-                        &[],
-                    )
+            let mut matched = false;
+            for cf in &entry.compounds {
+                if !filter_matches(cf) {
+                    continue;
+                }
+                let Some(sel) = rule.selectors.get(cf.sel_idx) else {
+                    continue;
                 };
-            for sheet in stylesheets {
-                for rule in &sheet.rules {
-                    let mut matched_hover_rule = false;
-                    let mut matched_active_rule = false;
-                    for sel in &rule.selectors {
-                        if !matched_hover_rule && sel.has_any_hover_pseudo() {
-                            let hit_target = compound_has_pseudo(&sel.target, "hover")
-                                && matches_any_mode(&sel.target, &probe_hover, &probe_hover_dark);
-                            let hit_step = !hit_target
-                                && sel.steps.iter().any(|(_, c)| {
-                                    compound_has_pseudo(c, "hover")
-                                        && matches_any_mode(c, &probe_hover, &probe_hover_dark)
-                                });
-                            if hit_target || hit_step {
-                                matched_hover_rule = true;
-                            }
-                        }
-                        if !matched_active_rule {
-                            let hit_target = compound_has_pseudo(&sel.target, "active")
-                                && matches_any_mode(&sel.target, &probe_active, &probe_active_dark);
-                            let hit_step = !hit_target
-                                && sel.steps.iter().any(|(_, c)| {
-                                    compound_has_pseudo(c, "active")
-                                        && matches_any_mode(c, &probe_active, &probe_active_dark)
-                                });
-                            if hit_target || hit_step {
-                                matched_active_rule = true;
-                            }
-                        }
+                let comp = match cf.step_idx {
+                    None => &sel.target,
+                    Some(si) => match sel.steps.get(si) {
+                        Some((_, c)) => c,
+                        None => continue,
+                    },
+                };
+                if matches_any_mode(comp, &probe_hover, &probe_hover_dark) {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                *flags |= strata_layout::NODE_HAS_HOVER_EFFECT;
+                if entry.affects_layout {
+                    *flags |= strata_layout::NODE_HOVER_AFFECTS_LAYOUT;
+                }
+            }
+        }
+
+        if (*flags & strata_layout::NODE_HAS_ACTIVE_EFFECT) == 0 {
+            for entry in &index.active_rule_entries {
+                let Some(rule) = stylesheets
+                    .get(entry.sheet_idx)
+                    .and_then(|s| s.rules.get(entry.rule_idx))
+                else {
+                    continue;
+                };
+                let mut matched = false;
+                for cf in &entry.compounds {
+                    if !filter_matches(cf) {
+                        continue;
                     }
-                    if matched_hover_rule {
-                        *flags |= strata_layout::NODE_HAS_HOVER_EFFECT;
-                        if rule
-                            .declarations
-                            .iter()
-                            .any(|d| !Self::css_declaration_is_paint_only(&d.property))
-                        {
-                            *flags |= strata_layout::NODE_HOVER_AFFECTS_LAYOUT;
-                        }
+                    let Some(sel) = rule.selectors.get(cf.sel_idx) else {
+                        continue;
+                    };
+                    let comp = match cf.step_idx {
+                        None => &sel.target,
+                        Some(si) => match sel.steps.get(si) {
+                            Some((_, c)) => c,
+                            None => continue,
+                        },
+                    };
+                    if matches_any_mode(comp, &probe_active, &probe_active_dark) {
+                        matched = true;
+                        break;
                     }
-                    if matched_active_rule {
-                        *flags |= strata_layout::NODE_HAS_ACTIVE_EFFECT;
-                    }
+                }
+                if matched {
+                    *flags |= strata_layout::NODE_HAS_ACTIVE_EFFECT;
+                    break;
                 }
             }
         }

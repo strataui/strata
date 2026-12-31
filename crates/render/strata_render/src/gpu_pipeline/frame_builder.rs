@@ -386,7 +386,11 @@ impl<'a> HardwareFrameBuilder<'a> {
                 }
             }
 
-            let root_polys = self.poly_clip_stack.clone();
+            let root_polys = if self.poly_clip_stack.is_empty() {
+                Vec::new()
+            } else {
+                self.poly_clip_stack.clone()
+            };
             let root_mask = self.poly_mask_id;
             match cmd {
                 DrawCommand::DrawLinearGradient {
@@ -533,6 +537,29 @@ impl<'a> HardwareFrameBuilder<'a> {
                     is_monospace,
                     font_family,
                 } => {
+                    let clip_r = current_clip.x + current_clip.width;
+                    let clip_b = current_clip.y + current_clip.height;
+                    let line_h = crate::compositor::effective_draw_text_line_height(
+                        *font_size,
+                        *line_height,
+                    );
+                    if let (Some(bw), Some(bh)) = (*bounds_width, *bounds_height) {
+                        let est = Rect::new(origin.0 - 4.0, origin.1 - 4.0, bw + 8.0, bh + 8.0);
+                        if self.transform_rect(est).intersect(current_clip).is_none() {
+                            continue;
+                        }
+                    } else if *text_align == strata_style::TextAlign::Left
+                        && self.transform_stack.last().is_none_or(|m| m.is_identity())
+                    {
+                        if origin.0 > clip_r + 4.0
+                            || origin.1 > clip_b + 4.0
+                            || (!text.contains('\n')
+                                && bounds_width.is_none()
+                                && origin.1 + line_h < current_clip.y - 4.0)
+                        {
+                            continue;
+                        }
+                    }
                     let face = SlugFaceKey::from_style(*font_family, *font_weight, *is_monospace);
                     let col = apply_color_opacity(*color, self.cur_alpha);
                     let start = self.frame.text.buffer.instances.len();
@@ -562,6 +589,19 @@ impl<'a> HardwareFrameBuilder<'a> {
                 }
                 DrawCommand::DrawTextFragments { fragments } => {
                     for frag in fragments {
+                        let frag_padded = Rect::new(
+                            frag.bounds.x - 4.0,
+                            frag.bounds.y - 4.0,
+                            frag.bounds.width + 8.0,
+                            frag.bounds.height + 8.0,
+                        );
+                        if self
+                            .transform_rect(frag_padded)
+                            .intersect(current_clip)
+                            .is_none()
+                        {
+                            continue;
+                        }
                         let face = SlugFaceKey::from_style(
                             frag.style.font_family,
                             frag.style.font_weight,
@@ -646,6 +686,20 @@ impl<'a> HardwareFrameBuilder<'a> {
                     fill_rule,
                     view_box,
                 } => {
+                    let pad = (*stroke_width).max(1.0);
+                    let svg_est = Rect::new(
+                        bounds.x - pad,
+                        bounds.y - pad,
+                        bounds.width + pad * 2.0,
+                        bounds.height + pad * 2.0,
+                    );
+                    if self
+                        .transform_rect(svg_est)
+                        .intersect(current_clip)
+                        .is_none()
+                    {
+                        continue;
+                    }
                     let sx = if view_box.0 > 0.0 {
                         bounds.width / view_box.0
                     } else {

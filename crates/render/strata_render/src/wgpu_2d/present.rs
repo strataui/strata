@@ -12,6 +12,17 @@ impl Wgpu2DRenderer {
         src_bg: &wgpu::BindGroup,
         target_view: &wgpu::TextureView,
     ) {
+        self.record_blit_texture_to_view_with_ts(encoder, src_bg, target_view, None);
+    }
+
+    /// Records a fullscreen texture blit into `encoder` with optional GPU render-pass timestamps.
+    pub fn record_blit_texture_to_view_with_ts(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_bg: &wgpu::BindGroup,
+        target_view: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("strata_2d_backdrop_blit_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -23,7 +34,7 @@ impl Wgpu2DRenderer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.backdrop_blit_pipeline);

@@ -19,55 +19,31 @@ impl AppRuntime {
     /// Paint-only hover transitions and cursor-only motion return `(false, true)` so automation
     /// benchmarks exercise the real fast hover path instead of forcing full DOM rebuilds.
     pub fn mcp_move_pointer_outcome(&mut self, x: f32, y: f32, smooth: bool) -> (bool, bool) {
-        let cursor_icon = self.resolved_cursor_at(x, y);
+        let prev_cursor = self.current_cursor;
+        self.last_mouse_pos = (x, y);
+        self.mark_pending_click_dragged_if_moved(x, y);
+
+        let (needs_rebuild, mut needs_redraw, post_cursor_icon) =
+            self.process_pointer_move_shared(x, y);
+        if prev_cursor != post_cursor_icon {
+            needs_redraw = true;
+        }
+
         let cursor = self.ensure_mcp_cursor();
         let cursor_moved = (cursor.target_x - x).abs() > 0.01
             || (cursor.target_y - y).abs() > 0.01
             || (cursor.current_x - x).abs() > 0.01
             || (cursor.current_y - y).abs() > 0.01
-            || cursor.cursor_icon != cursor_icon;
+            || cursor.cursor_icon != post_cursor_icon;
         cursor.move_to(x, y, smooth);
-        cursor.cursor_icon = cursor_icon;
-
-        self.last_mouse_pos = (x, y);
-        self.mark_pending_click_dragged_if_moved(x, y);
-        let mut needs_rebuild = false;
-        let mut needs_redraw = cursor_moved;
-
-        let signals_before = strata_dom::reactive::has_dirty_signals();
-        if self.dispatch_pointer_move(x, y) {
-            let retained_only = !signals_before
-                && !strata_dom::reactive::has_dirty_signals()
-                && self.target_is_retained_canvas3d(x, y);
-            if retained_only {
-                self.mark_viewport_3d_dirty();
-            } else {
-                needs_rebuild = true;
-            }
-        }
-        if self.update_hover(x, y) {
-            if self.hover_is_paint_only() {
-                needs_redraw = true;
-            } else {
-                needs_rebuild = true;
-            }
-        }
-        let post_cursor_icon = self.resolved_cursor_at(x, y);
-        if self.current_cursor != post_cursor_icon {
-            self.current_cursor = post_cursor_icon;
+        cursor.cursor_icon = post_cursor_icon;
+        if cursor_moved {
             needs_redraw = true;
         }
-        if let Some(ref mut c) = self.mcp_cursor {
-            if c.cursor_icon != post_cursor_icon {
-                c.cursor_icon = post_cursor_icon;
-                needs_redraw = true;
-            }
-        }
-        if strata_dom::reactive::has_dirty_signals() {
-            needs_rebuild = true;
-            needs_redraw = true;
-        }
-        if needs_redraw {
+
+        // Preserve in-place hover patches (`paint_dirty == false`) and avoid forcing FullCompile
+        // on virtual cursor-only motion; only mark dirty when a rebuild is genuinely required.
+        if needs_rebuild {
             self.mark_paint_dirty();
         }
 

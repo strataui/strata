@@ -237,20 +237,6 @@ impl AppRuntime {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn sync_entity_ids_recursive(new_bp: &NodeBlueprint, layout_node: &mut LayoutNode) -> u32 {
-        if let Some(eid) = new_bp.entity_id() {
-            layout_node.entity_id = eid;
-        }
-        let mut count = 1u32;
-        if let NodeBlueprint::Element { children, .. } = new_bp {
-            for (c_bp, c_lo) in children.iter().zip(layout_node.children.iter_mut()) {
-                count += Self::sync_entity_ids_recursive(c_bp, c_lo);
-            }
-        }
-        count
-    }
-
     /// Rebuilds the shallow style/metadata of an element node while retaining its existing children.
     #[allow(clippy::too_many_arguments)]
     fn rebuild_shallow_element_node<'a>(
@@ -305,6 +291,7 @@ impl AppRuntime {
             path_buf,
             ctx,
             stylesheets,
+            Some(sheet_index),
             &mut ancestors_meta,
             &preceding_sibs,
             is_last_element_child,
@@ -440,6 +427,7 @@ impl AppRuntime {
                         path_buf,
                         ctx,
                         stylesheets,
+                        Some(sheet_index),
                         &mut ancestors_meta,
                         &preceding_sibs,
                         is_last_child,
@@ -492,6 +480,7 @@ impl AppRuntime {
                     path_buf,
                     ctx,
                     stylesheets,
+                    Some(sheet_index),
                     &mut ancestors_meta,
                     &preceding_sibs,
                     is_last_child,
@@ -737,19 +726,6 @@ impl AppRuntime {
                     }
                 }
                 let self_props_changed = cls1 != cls2 || !Self::attributes_visually_equal(a1, a2);
-                if !self_props_changed
-                    && !parent_inherited_changed
-                    && !ancestor_selector_changed
-                    && !force_restyle_self
-                    && !active_state_changed
-                    && hover_unchanged_here
-                    && focus_unchanged_here
-                    && c1.len() == c2.len()
-                    && Self::blueprint_visually_equal(old_bp, new_bp)
-                {
-                    stats.reused_subtrees += Self::sync_entity_ids_recursive(new_bp, layout_node);
-                    return Some(ReconcileOutcome::Unchanged);
-                }
                 let single_text_changed = c1.len() == 1
                     && c2.len() == 1
                     && matches!(
@@ -790,7 +766,19 @@ impl AppRuntime {
                     (false, false)
                 };
 
-                let child_group_state = if Self::classes_have_group_marker(cls2) {
+                let (new_group_marker, group_marker_changed) = if !self_props_changed
+                    && (layout_node.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID)
+                        != 0
+                {
+                    let has_g =
+                        (layout_node.interaction_flags & strata_layout::NODE_HAS_GROUP_MARKER) != 0;
+                    (has_g, false)
+                } else {
+                    let old_g = Self::classes_have_group_marker(cls1);
+                    let new_g = Self::classes_have_group_marker(cls2);
+                    (new_g, old_g != new_g)
+                };
+                let child_group_state = if new_group_marker {
                     let self_hovered = ctx.hovered_path.is_some_and(|h| h.starts_with(path_buf));
                     let self_focused = ctx.focused_path.is_some_and(|f| f.starts_with(path_buf));
                     let self_active = self_hovered && ctx.is_mouse_down;
@@ -802,9 +790,6 @@ impl AppRuntime {
                 } else {
                     group_state
                 };
-                let old_group_marker = Self::classes_have_group_marker(cls1);
-                let group_marker_changed =
-                    old_group_marker != Self::classes_have_group_marker(cls2);
                 let next_ancestor_selector_changed = ancestor_selector_changed
                     || group_marker_changed
                     || (self_props_changed && sheet_index.has_descendant_combinator_rules);

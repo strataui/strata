@@ -415,6 +415,35 @@ impl Wgpu3DRenderer {
             .unwrap_or_default()
     }
 
+    /// Acquires an idle timestamp query slot dedicated to 2D overlay/blit timing (`queries [4..6]`).
+    pub fn acquire_overlay_timestamp_slot(&mut self) -> Option<usize> {
+        self.timestamp_profiler
+            .as_mut()
+            .and_then(|p| p.acquire_idle_slot(&self.device))
+    }
+
+    /// Returns the [`wgpu::QuerySet`] backing `slot_idx`, if timestamp queries are active.
+    pub fn timestamp_query_set(&self, slot_idx: usize) -> Option<&wgpu::QuerySet> {
+        self.timestamp_profiler
+            .as_ref()
+            .and_then(|p| p.slots.get(slot_idx).map(|s| &s.query_set))
+    }
+
+    /// Marks `slot_idx` as having recorded overlay timestamps (`[4..6]`) and emits resolve/copy
+    /// commands strictly for those two indices into `encoder`.
+    pub fn resolve_overlay_timestamp_slot(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot_idx: usize,
+    ) {
+        if let Some(ref mut profiler) = self.timestamp_profiler {
+            if let Some(slot) = profiler.slots.get_mut(slot_idx) {
+                slot.wrote_overlay = true;
+            }
+            profiler.resolve_overlay_only(slot_idx, encoder);
+        }
+    }
+
     /// Total GPU buffer, texture atlas, and render-target memory allocated by this 3D renderer.
     pub fn gpu_memory_bytes(&self) -> u64 {
         let mut bytes = self.camera_buffer.size()

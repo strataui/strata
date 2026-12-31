@@ -186,6 +186,25 @@ impl GpuTimestampProfiler {
         }
     }
 
+    pub(super) fn resolve_overlay_only(&self, slot_idx: usize, encoder: &mut wgpu::CommandEncoder) {
+        let slot = &self.slots[slot_idx];
+        if slot.wrote_overlay {
+            encoder.resolve_query_set(
+                &slot.query_set,
+                4..6,
+                &slot.resolve_buffer,
+                GPU_TS_RESOLVE_STRIDE * 2,
+            );
+            encoder.copy_buffer_to_buffer(
+                &slot.resolve_buffer,
+                GPU_TS_RESOLVE_STRIDE * 2,
+                &slot.readback_buffer,
+                32,
+                16,
+            );
+        }
+    }
+
     pub(super) fn begin_async_map(&mut self, slot_idx: usize) {
         let slot = &mut self.slots[slot_idx];
         if !slot.wrote_shadow && !slot.wrote_main && !slot.wrote_overlay {

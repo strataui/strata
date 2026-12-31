@@ -117,6 +117,7 @@ impl Compositor {
             scrollbars,
             0,
             None,
+            false,
         );
         list.coalesce_redundant_clips_inner(&mut [], &mut [], &mut [], &mut [], scrollbars);
         list
@@ -208,6 +209,7 @@ impl Compositor {
             scrollbars,
             0,
             Some(&mut recorder),
+            false,
         );
         list.coalesce_redundant_clips_inner(
             &mut isolated,
@@ -277,6 +279,7 @@ impl Compositor {
             scrollbars,
             slot.depth,
             Some(&mut recorder),
+            false,
         );
         (list, child_slots, child_scroll, child_canvas2d, child_nodes)
     }
@@ -345,6 +348,7 @@ impl Compositor {
                 scrollbars,
                 slot.depth,
                 Some(&mut recorder),
+                false,
             );
         } else {
             Self::paint_node_content_inner(
@@ -355,6 +359,7 @@ impl Compositor {
                 scrollbars,
                 slot.depth,
                 Some(&mut recorder),
+                false,
             );
         }
         (list, isolated, scroll, canvas2d, nodes)
@@ -396,6 +401,7 @@ impl Compositor {
                 scrollbars,
                 slot.depth,
                 Some(&mut recorder),
+                false,
             );
         } else {
             Self::paint_node_content_inner(
@@ -406,6 +412,7 @@ impl Compositor {
                 scrollbars,
                 slot.depth,
                 Some(&mut recorder),
+                false,
             );
         }
         list.coalesce_redundant_clips_inner(
@@ -561,6 +568,7 @@ impl Compositor {
             scrollbars,
             1,
             Some(&mut recorder),
+            false,
         );
         list.coalesce_redundant_clips_inner(
             &mut isolated,

@@ -255,8 +255,8 @@ impl GpuBatchCollector {
             total_draw_calls: draw_calls,
         };
 
-        // Keep legacy collector state in sync without cloning large vector buffers.
-        self.text_pipeline.glyph_cache = frame.text.glyph_cache.clone();
+        // Move the standard ASCII glyph cache back without cloning the entire map per frame.
+        self.text_pipeline.glyph_cache = std::mem::take(&mut frame.text.glyph_cache);
         self.summary = frame.summary;
         frame
     }

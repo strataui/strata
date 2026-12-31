@@ -607,9 +607,26 @@ impl Wgpu3DRenderer {
                         AlphaMode3D::Mask => 1,
                         AlphaMode3D::Blend => 2,
                     };
+                    let is_standard_opaque_pbr = !inst.unlit
+                        && inst.alpha_mode == AlphaMode3D::Opaque
+                        && inst.clearcoat <= 1e-4
+                        && inst.anisotropy.abs() <= 1e-3
+                        && inst.sheen_color == [0.0, 0.0, 0.0]
+                        && inst.iridescence <= 1e-3
+                        && inst.transmission <= 1e-4
+                        && inst.subsurface <= 1e-3
+                        && inst.height_scale <= 1e-4
+                        && inst.uv_rotation_rad.abs() <= 1e-6
+                        && (inst.ior - 1.5).abs() <= 1e-4
+                        && (inst.specular_factor - 1.0).abs() <= 1e-4
+                        && (inst.specular_color[0] - 1.0).abs() <= 1e-4
+                        && (inst.specular_color[1] - 1.0).abs() <= 1e-4
+                        && (inst.specular_color[2] - 1.0).abs() <= 1e-4
+                        && (flags & ((1 << 1) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9))) == 0;
                     let mode_bits = alpha_mode_bits
                         | if inst.unlit { 4 } else { 0 }
-                        | if self.color_format.is_srgb() { 8 } else { 0 };
+                        | if self.color_format.is_srgb() { 8 } else { 0 }
+                        | if is_standard_opaque_pbr { 16 } else { 0 };
 
                     let eff_emissive = if emissive_tid.is_some()
                         && inst.emissive_rgb[0] == 0.0

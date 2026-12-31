@@ -473,6 +473,25 @@ pub struct ActiveDomDrag {
     pub data_transfer: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
 }
 
+/// Precomputed match filter for a single interactive (`:hover` / `:active`) compound selector.
+#[derive(Debug, Clone)]
+pub(crate) struct InteractiveCompoundFilter {
+    pub sel_idx: usize,
+    pub step_idx: Option<usize>,
+    pub required_tag: Option<String>,
+    pub required_id: Option<String>,
+    pub required_class: Option<String>,
+}
+
+/// Precomputed entry for a stylesheet rule containing `:hover` or `:active` selectors (F5).
+#[derive(Debug, Clone)]
+pub(crate) struct InteractiveRuleEntry {
+    pub sheet_idx: usize,
+    pub rule_idx: usize,
+    pub affects_layout: bool,
+    pub compounds: Vec<InteractiveCompoundFilter>,
+}
+
 /// Precomputed stylesheet selector dependency index using 64-bit Bloom filters and
 /// exact tag/class/id sets so static `<style>` sheets do not disable incremental
 /// layout reconciliation or fast paint-only hover restyling across unrelated subtrees.
@@ -487,12 +506,16 @@ pub(crate) struct StylesheetSelectorIndex {
     pub focus_classes: std::collections::HashSet<String>,
     pub focus_ids: std::collections::HashSet<String>,
     pub has_any_hover_rule: bool,
+    pub has_any_active_rule: bool,
+    pub has_any_hover_or_active_rule: bool,
     pub has_any_focus_rule: bool,
     pub has_unbounded_hover_rule: bool,
     pub has_unbounded_focus_rule: bool,
     pub has_sibling_hover_rule: bool,
     pub has_sibling_combinator_or_positional_rules: bool,
     pub has_descendant_combinator_rules: bool,
+    pub hover_rule_entries: Vec<InteractiveRuleEntry>,
+    pub active_rule_entries: Vec<InteractiveRuleEntry>,
 }
 
 impl StylesheetSelectorIndex {
@@ -509,14 +532,67 @@ impl StylesheetSelectorIndex {
         (1u64 << (h1 & 63)) | (1u64 << ((h2 >> 16) & 63))
     }
 
-    fn compound_has_pseudo(comp: &strata_style::selector::CompoundSelector, target: &str) -> bool {
+    #[inline]
+    pub(crate) fn pseudo_name_matches_ci(raw: &str, target: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        let tb = trimmed.as_bytes();
+        let nb = target.as_bytes();
+        if tb.len() <= nb.len() {
+            return false;
+        }
+        for i in 0..=(tb.len() - nb.len() - 1) {
+            if tb[i] == b':' && tb[i + 1..i + 1 + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn compound_has_pseudo(
+        comp: &strata_style::selector::CompoundSelector,
+        target: &str,
+    ) -> bool {
         comp.parts.iter().any(|p| match p {
             strata_style::selector::SelectorPart::PseudoClass(name) => {
-                let n = name.trim().to_ascii_lowercase();
-                n == target || n.contains(&format!(":{target}"))
+                Self::pseudo_name_matches_ci(name, target)
             }
             _ => false,
         })
+    }
+
+    fn build_compound_filter(
+        comp: &strata_style::selector::CompoundSelector,
+        sel_idx: usize,
+        step_idx: Option<usize>,
+    ) -> InteractiveCompoundFilter {
+        let mut required_tag = None;
+        let mut required_id = None;
+        let mut required_class = None;
+        for part in &comp.parts {
+            match part {
+                strata_style::selector::SelectorPart::Tag(t) if required_tag.is_none() => {
+                    required_tag = Some(t.to_ascii_lowercase());
+                }
+                strata_style::selector::SelectorPart::Id(id) if required_id.is_none() => {
+                    required_id = Some(id.to_ascii_lowercase());
+                }
+                strata_style::selector::SelectorPart::Class(c) if required_class.is_none() => {
+                    required_class = Some(c.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        InteractiveCompoundFilter {
+            sel_idx,
+            step_idx,
+            required_tag,
+            required_id,
+            required_class,
+        }
     }
 
     fn compound_has_positional_pseudo(comp: &strata_style::selector::CompoundSelector) -> bool {
@@ -575,9 +651,11 @@ impl StylesheetSelectorIndex {
 
     pub fn from_stylesheets(sheets: &[std::sync::Arc<strata_style::StyleSheet>]) -> Self {
         let mut idx = Self::default();
-        for sheet in sheets {
-            for rule in &sheet.rules {
-                for sel in &rule.selectors {
+        for (sheet_idx, sheet) in sheets.iter().enumerate() {
+            for (rule_idx, rule) in sheet.rules.iter().enumerate() {
+                let mut rule_hover_compounds = Vec::new();
+                let mut rule_active_compounds = Vec::new();
+                for (sel_idx, sel) in rule.selectors.iter().enumerate() {
                     if !sel.steps.is_empty() {
                         idx.has_descendant_combinator_rules = true;
                     }
@@ -603,6 +681,11 @@ impl StylesheetSelectorIndex {
                             idx.has_sibling_hover_rule = true;
                         }
                         if Self::compound_has_pseudo(&sel.target, "hover") {
+                            rule_hover_compounds.push(Self::build_compound_filter(
+                                &sel.target,
+                                sel_idx,
+                                None,
+                            ));
                             Self::index_compound_keys(
                                 &sel.target,
                                 &mut idx.hover_bloom,
@@ -612,8 +695,13 @@ impl StylesheetSelectorIndex {
                                 &mut idx.has_unbounded_hover_rule,
                             );
                         }
-                        for (_, step_comp) in &sel.steps {
+                        for (step_idx, (_, step_comp)) in sel.steps.iter().enumerate() {
                             if Self::compound_has_pseudo(step_comp, "hover") {
+                                rule_hover_compounds.push(Self::build_compound_filter(
+                                    step_comp,
+                                    sel_idx,
+                                    Some(step_idx),
+                                ));
                                 Self::index_compound_keys(
                                     step_comp,
                                     &mut idx.hover_bloom,
@@ -623,6 +711,25 @@ impl StylesheetSelectorIndex {
                                     &mut idx.has_unbounded_hover_rule,
                                 );
                             }
+                        }
+                    }
+
+                    if Self::compound_has_pseudo(&sel.target, "active") {
+                        idx.has_any_active_rule = true;
+                        rule_active_compounds.push(Self::build_compound_filter(
+                            &sel.target,
+                            sel_idx,
+                            None,
+                        ));
+                    }
+                    for (step_idx, (_, step_comp)) in sel.steps.iter().enumerate() {
+                        if Self::compound_has_pseudo(step_comp, "active") {
+                            idx.has_any_active_rule = true;
+                            rule_active_compounds.push(Self::build_compound_filter(
+                                step_comp,
+                                sel_idx,
+                                Some(step_idx),
+                            ));
                         }
                     }
 
@@ -663,8 +770,29 @@ impl StylesheetSelectorIndex {
                         }
                     }
                 }
+                if !rule_hover_compounds.is_empty() {
+                    let affects_layout = rule
+                        .declarations
+                        .iter()
+                        .any(|d| !crate::runtime::AppRuntime::css_declaration_is_paint_only(&d.property));
+                    idx.hover_rule_entries.push(InteractiveRuleEntry {
+                        sheet_idx,
+                        rule_idx,
+                        affects_layout,
+                        compounds: rule_hover_compounds,
+                    });
+                }
+                if !rule_active_compounds.is_empty() {
+                    idx.active_rule_entries.push(InteractiveRuleEntry {
+                        sheet_idx,
+                        rule_idx,
+                        affects_layout: false,
+                        compounds: rule_active_compounds,
+                    });
+                }
             }
         }
+        idx.has_any_hover_or_active_rule = idx.has_any_hover_rule || idx.has_any_active_rule;
         idx
     }
 

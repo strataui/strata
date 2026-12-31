@@ -88,6 +88,30 @@ fn resolve_ttf_analytic_glyph(
     face: SlugFaceKey,
     ch: char,
 ) -> Option<std::sync::Arc<strata_gpu_path::AnalyticGlyph>> {
+    if ch.is_ascii() {
+        thread_local! {
+            static ASCII_SLUG_CACHE: std::cell::RefCell<
+                [[Option<Option<std::sync::Arc<strata_gpu_path::AnalyticGlyph>>>; 128]; 6]
+            > = std::cell::RefCell::new(std::array::from_fn(|_| std::array::from_fn(|_| None)));
+        }
+        let f_idx = face as usize;
+        let c_idx = ch as usize;
+        if let Some(hit) = ASCII_SLUG_CACHE.with(|c| c.borrow()[f_idx][c_idx].clone()) {
+            return hit;
+        }
+        let resolved = resolve_ttf_analytic_glyph_slow(face, ch);
+        ASCII_SLUG_CACHE.with(|c| {
+            c.borrow_mut()[f_idx][c_idx] = Some(resolved.clone());
+        });
+        return resolved;
+    }
+    resolve_ttf_analytic_glyph_slow(face, ch)
+}
+
+fn resolve_ttf_analytic_glyph_slow(
+    face: SlugFaceKey,
+    ch: char,
+) -> Option<std::sync::Arc<strata_gpu_path::AnalyticGlyph>> {
     let cache =
         GLOBAL_SLUG_TTF_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     if let Ok(read) = cache.read() {
