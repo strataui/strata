@@ -577,7 +577,38 @@ impl AppRuntime {
             return strata_platform::window::CursorIcon::Default;
         }
 
-        let mut cached_hit: Option<Option<Vec<usize>>> = None;
+        let visual_hit = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, x, y);
+        self.resolved_cursor_at_with_hit(x, y, visual_hit.as_deref())
+    }
+
+    /// Shared-hit variant of [`Self::resolved_cursor_at`] that reuses a precomputed visual
+    /// hit-test path so `MouseMove` performs only a single DOM hit-test per pointer sample (R2).
+    pub fn resolved_cursor_at_with_hit(
+        &self,
+        x: f32,
+        y: f32,
+        shared_hit: Option<&[usize]>,
+    ) -> strata_platform::window::CursorIcon {
+        let dom_override = strata_dom::hooks::current_cursor();
+        if dom_override != strata_dom::hooks::CursorIcon::Default {
+            return Self::map_dom_cursor_to_platform(dom_override);
+        }
+
+        if let Some(ref cap) = self.pointer_capture_target {
+            if let CaptureResolution::Resolved(cap_path) = self.resolve_pointer_capture(cap) {
+                return Self::resolve_cursor_for_path(
+                    &self.root_blueprint,
+                    &self.layout_root,
+                    &cap_path,
+                );
+            }
+        }
+
+        if self.scrollbar_drag.is_some() {
+            return strata_platform::window::CursorIcon::Default;
+        }
+
+        let mut cached_hit: Option<Option<Vec<usize>>> = Some(shared_hit.map(|p| p.to_vec()));
         let is_over_scrollbar = self.active_scrollbars.iter().rev().any(|bar| {
             bar.max_scroll_y > 1.0
                 && bar.clip_bounds.contains_point(x, y)
@@ -589,8 +620,10 @@ impl AppRuntime {
         });
         if is_over_scrollbar {
             strata_platform::window::CursorIcon::Default
+        } else if let Some(path) = shared_hit {
+            Self::resolve_cursor_for_path(&self.root_blueprint, &self.layout_root, path)
         } else {
-            Self::hit_test_cursor(&self.root_blueprint, &self.layout_root, x, y)
+            strata_platform::window::CursorIcon::Default
         }
     }
 

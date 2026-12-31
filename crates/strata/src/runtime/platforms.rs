@@ -10,6 +10,15 @@ pub(crate) fn resolved_cursor_at(
     runtime.resolved_cursor_at(x, y)
 }
 
+pub(crate) fn resolved_cursor_at_with_hit(
+    runtime: &AppRuntime,
+    x: f32,
+    y: f32,
+    shared_hit: Option<&[usize]>,
+) -> strata_platform::window::CursorIcon {
+    runtime.resolved_cursor_at_with_hit(x, y, shared_hit)
+}
+
 #[inline]
 fn try_retained_canvas3d_redraw_only(
     runtime: &mut AppRuntime,
@@ -145,7 +154,6 @@ where
             }
         }
         strata_platform::PlatformEvent::DoubleClick { button, x, y } => {
-            runtime.cancel_pending_click();
             let _btn_idx = button.to_button_index();
             if *button == strata_platform::MouseButton::Left {
                 let region = AppRuntime::hit_test_property(
@@ -156,10 +164,12 @@ where
                     "data-app-region",
                 );
                 if region.as_deref() == Some("drag") {
+                    runtime.cancel_pending_click();
                     needs_rebuild = true;
                 }
             }
             if runtime.dispatch_dblclick(*x, *y) {
+                runtime.cancel_pending_click();
                 needs_rebuild = true;
             }
         }
@@ -286,26 +296,51 @@ where
                 if runtime.poll_window_drag(*x, *y) {
                     needs_rebuild = true;
                 }
-                let action = runtime.dispatch_pointer_move_action(*x, *y);
-                if action.needs_rebuild() {
-                    try_retained_canvas3d_redraw_only(
-                        runtime,
-                        *x,
-                        *y,
-                        &mut needs_rebuild,
-                        &mut needs_redraw,
-                    );
+                let hit_start = std::time::Instant::now();
+                let shared_hit = runtime.hit_test_visual_path(*x, *y);
+                runtime.record_hit_test_time(hit_start.elapsed());
+                let is_retained_canvas =
+                    runtime.target_is_retained_canvas3d_with_hit(shared_hit.as_deref());
+                let signals_before = strata_dom::reactive::has_dirty_signals();
+                let focus_before = strata_dom::has_pending_focus_commands();
+                let dom_start = std::time::Instant::now();
+                let action =
+                    runtime.dispatch_pointer_move_action_with_hit(*x, *y, shared_hit.as_deref());
+                runtime.record_dom_listener_time(dom_start.elapsed());
+                let signals_changed = !signals_before && strata_dom::reactive::has_dirty_signals();
+                let focus_changed = !focus_before && strata_dom::has_pending_focus_commands();
+                let dynamic_changed = runtime.sync_dynamic_text();
+                let is_dom_invoked = action == PointerMoveAction::DomListenerInvoked;
+                if is_dom_invoked {
+                    if !signals_changed && is_retained_canvas {
+                        runtime.mark_viewport_3d_dirty();
+                        needs_redraw = true;
+                    } else if !signals_changed && strata_dom::has_canvas2d_dirty() {
+                        runtime.mark_canvas2d_dirty();
+                        needs_redraw = true;
+                    } else if signals_changed || focus_changed || dynamic_changed {
+                        needs_rebuild = true;
+                    } else if runtime.poll_retained_3d_dirty() {
+                        runtime.mark_viewport_3d_dirty();
+                        needs_redraw = true;
+                    }
+                } else if action.needs_rebuild() {
+                    needs_rebuild = true;
                 } else if action.needs_redraw() {
                     needs_redraw = true;
                 }
-                if runtime.update_hover(*x, *y) {
-                    if runtime.hover_is_paint_only() {
+                if runtime.update_hover_with_hit(*x, *y, shared_hit.clone()) {
+                    if strata_dom::reactive::has_dirty_signals() {
+                        needs_rebuild = true;
+                        needs_redraw = true;
+                    } else if runtime.hover_is_paint_only() {
                         needs_redraw = true;
                     } else {
                         needs_rebuild = true;
                     }
                 }
-                runtime.current_cursor = resolved_cursor_at(runtime, *x, *y);
+                runtime.current_cursor =
+                    resolved_cursor_at_with_hit(runtime, *x, *y, shared_hit.as_deref());
             }
         }
         strata_platform::PlatformEvent::CursorLeft => {
@@ -1127,7 +1162,6 @@ where
                 }
 
                 if let strata_platform::PlatformEvent::DoubleClick { button, x, y } = event {
-                    runtime.cancel_pending_click();
                     if button == strata_platform::MouseButton::Left {
                         let region = AppRuntime::hit_test_property(
                             &runtime.root_blueprint,
@@ -1144,6 +1178,7 @@ where
                                 y,
                             ) == strata_platform::CsdHitZone::Titlebar;
                         if is_drag {
+                            runtime.cancel_pending_click();
                             let is_max = win.toggle_maximize();
                             win.push_event(strata_platform::PlatformEvent::WindowMaximized(is_max));
                             needs_rebuild = true;

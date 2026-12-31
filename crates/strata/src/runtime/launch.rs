@@ -1002,6 +1002,19 @@ where
         #[cfg(not(feature = "mcp"))]
         let mcp_overlay_active = false;
         let overlay_dirty = dl_changed || resize_fired || mcp_overlay_active;
+        let overlay_damage = if overlay_dirty {
+            rt.take_pending_overlay_damage_rects()
+        } else {
+            None
+        };
+        let retained_3d_changed = rt.poll_retained_3d_dirty();
+        let overlay_only_reuse_3d = overlay_dirty
+            && !resize_fired
+            && !retained_3d_changed
+            && (rt.last_repaint_was_2d_paint_only()
+                || rt.last_repaint_was_portal_only()
+                || (!dl_changed && mcp_overlay_active));
+        rt.set_last_overlay_only_reuse_3d(overlay_only_reuse_3d);
 
         #[cfg(feature = "mcp")]
         let (cursor_tuple, theme_ref) = {
@@ -1025,14 +1038,20 @@ where
             };
             #[cfg(not(feature = "mcp"))]
             let cursor_pair: strata_platform::CursorOverlay<'_> = None;
-            strata_platform::try_present_display_list_gpu_timed(
+            strata_platform::gtk_set_pending_overlay_damage(
+                overlay_damage,
+                overlay_only_reuse_3d,
+            );
+            let timings = strata_platform::try_present_display_list_gpu_timed(
                 &rt.display_list,
                 width,
                 height,
                 overlay_dirty,
                 transparent_bg,
                 cursor_pair,
-            )
+            );
+            strata_platform::gtk_set_pending_overlay_damage(None, false);
+            timings
         } else {
             strata_platform::GpuPresentTimings::default()
         };
@@ -1340,7 +1359,6 @@ where
                 }
             }
             if let strata_platform::PlatformEvent::DoubleClick { button, x, y } = event {
-                rt.cancel_pending_click();
                 let _btn_idx = button.to_button_index();
                 if *button == strata_platform::MouseButton::Left && allow_maximize {
                     let region = AppRuntime::hit_test_property(
@@ -1351,6 +1369,7 @@ where
                         "data-app-region",
                     );
                     if region.as_deref() == Some("drag") {
+                        rt.cancel_pending_click();
                         #[cfg(target_os = "linux")]
                         {
                             let new_max = strata_platform::gtk_toggle_maximize();
@@ -1364,6 +1383,7 @@ where
                     }
                 }
                 if rt.dispatch_dblclick(*x, *y) {
+                    rt.cancel_pending_click();
                     needs_rebuild = true;
                 }
             }
@@ -1510,9 +1530,26 @@ where
                         }
                         needs_rebuild = true;
                     }
+                    // R2: Perform a single shared visual hit-test per MouseMove and share it
+                    // across retained-3D checks, PointerMove/MouseMove listeners, hover updates,
+                    // and cursor resolution.
+                    let hit_start = std::time::Instant::now();
+                    let shared_hit = rt.hit_test_visual_path(*x, *y);
+                    rt.record_hit_test_time(hit_start.elapsed());
+
                     let signals_before = strata_dom::reactive::has_dirty_signals();
-                    let is_retained_canvas = rt.target_is_retained_canvas3d(*x, *y);
-                    let action = rt.dispatch_pointer_move_action(*x, *y);
+                    let focus_before = strata_dom::has_pending_focus_commands();
+                    let is_retained_canvas =
+                        rt.target_is_retained_canvas3d_with_hit(shared_hit.as_deref());
+                    let dom_start = std::time::Instant::now();
+                    let action =
+                        rt.dispatch_pointer_move_action_with_hit(*x, *y, shared_hit.as_deref());
+                    rt.record_dom_listener_time(dom_start.elapsed());
+                    let signals_changed =
+                        !signals_before && strata_dom::reactive::has_dirty_signals();
+                    let focus_changed =
+                        !focus_before && strata_dom::has_pending_focus_commands();
+                    let dynamic_changed = rt.sync_dynamic_text();
                     let no_signals =
                         !signals_before && !strata_dom::reactive::has_dirty_signals();
                     let is_dom_invoked = action == PointerMoveAction::DomListenerInvoked;
@@ -1526,12 +1563,21 @@ where
                         if retained_2d {
                             rt.mark_canvas2d_dirty();
                         }
+                    } else if is_dom_invoked {
+                        // R1: Only rebuild when reactive signals, focus/caret, or dynamic text
+                        // actually mutated inside the listener — never merely because a no-op
+                        // onmousemove/onpointermove handler existed and returned.
+                        if signals_changed || focus_changed || dynamic_changed {
+                            needs_rebuild = true;
+                        } else if rt.poll_retained_3d_dirty() {
+                            rt.mark_viewport_3d_dirty();
+                        }
                     } else if action.needs_rebuild() {
                         needs_rebuild = true;
                     } else if action.needs_redraw() {
                         needs_redraw = true;
                     }
-                    let hover_changed = rt.update_hover(*x, *y);
+                    let hover_changed = rt.update_hover_with_hit(*x, *y, shared_hit.clone());
                     if strata_dom::reactive::has_dirty_signals() {
                         needs_rebuild = true;
                         needs_redraw = true;
@@ -1542,7 +1588,12 @@ where
                             needs_rebuild = true;
                         }
                     }
-                    let cur = super::platforms::resolved_cursor_at(&rt, *x, *y);
+                    let cur = super::platforms::resolved_cursor_at_with_hit(
+                        &rt,
+                        *x,
+                        *y,
+                        shared_hit.as_deref(),
+                    );
                     rt.current_cursor = cur;
                     strata_platform::gtk_set_cursor(cur);
                 }
@@ -1933,10 +1984,18 @@ where
                 } else {
                     None
                 };
-                let portal_only = overlay_dirty
-                    && !dl_recompiled
-                    && rt.last_repaint_was_portal_only()
-                    && !mcp_active;
+                // R3: Reuse cached offscreen 3D scene textures for ALL pure 2D paint-only updates
+                // (portals, Explorer/Inspector/Toolbar hover, CSS color transitions, 2D scrolls,
+                // Canvas2D in-place updates, and MCP cursor overlay motion) whenever no 3D
+                // viewport's retained generation or camera mutated.
+                let retained_3d_changed = rt.poll_retained_3d_dirty();
+                let overlay_only_reuse_3d = overlay_dirty
+                    && !rebuild_done
+                    && !retained_3d_changed
+                    && (rt.last_repaint_was_2d_paint_only()
+                        || rt.last_repaint_was_portal_only()
+                        || (!dl_changed && mcp_active));
+                rt.set_last_overlay_only_reuse_3d(overlay_only_reuse_3d);
                 let (w, h) = (rt.viewport_width, rt.viewport_height);
                 #[cfg(feature = "mcp")]
                 let cursor_pair = {
@@ -1960,7 +2019,7 @@ where
                 });
                 strata_platform::gtk_set_pending_overlay_damage(
                     overlay_damage.clone(),
-                    portal_only,
+                    overlay_only_reuse_3d,
                 );
                 let gpu_timings = strata_platform::try_present_display_list_gpu_timed(
                     &rt.display_list,

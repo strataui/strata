@@ -1,12 +1,57 @@
 //! Analytical Signed Distance Field (SDF) 2D Rasterizer & Headless Software FrameBuffer.
 
 use crate::compositor::{DisplayList, DrawCommand};
+use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
 use strata_layout::Rect;
 use strata_style::effects::ClipPath;
 use strata_style::types::{BlendMode, BoxShadow, Color, ColorStop};
+
+const SVG_MASK_CACHE_MAX_ENTRIES: usize = 512;
+const SVG_MASK_CACHE_MAX_DIM: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SvgMaskCacheKey {
+    path_hash: u64,
+    width_q: u32,
+    height_q: u32,
+    vb_w_bits: u32,
+    vb_h_bits: u32,
+    is_stroke: bool,
+    stroke_w_bits: u32,
+    linecap: u8,
+    linejoin: u8,
+    dash_hash: u64,
+    fill_rule: u8,
+    frac_x_bucket: u8,
+    frac_y_bucket: u8,
+}
+
+#[derive(Debug, Clone)]
+struct SvgRasterizedMask {
+    offset_x: i32,
+    offset_y: i32,
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+}
+
+fn hash_bytes_fnv(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn hash_f32_slice(vals: &[f32]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for &v in vals {
+        v.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
 
 /// Analytical Signed Distance Field for a rounded rectangle.
 ///
@@ -52,13 +97,248 @@ pub fn linear_to_srgb(l: f32) -> u8 {
 /// Authentic analytical software rasterizer alias matching FrameBuffer.
 pub type Rasterizer = FrameBuffer;
 
+/// Computes 3 box-blur half-radii approximating a Gaussian with standard deviation `sigma`.
+fn fill_gaussian_kernel(kernel: &mut Vec<f32>, radius: f32) -> isize {
+    let radius_clamped = radius.min(64.0);
+    let sigma = (radius_clamped * 0.5).max(0.5);
+    let n = 3.0f32;
+    let w_ideal = ((12.0 * sigma * sigma / n) + 1.0).sqrt();
+    let mut wl = (w_ideal.floor() as usize).max(1);
+    if wl % 2 == 0 {
+        wl = wl.saturating_sub(1).max(1);
+    }
+    let wu = wl + 2;
+    let m_ideal =
+        (12.0 * sigma * sigma - n * (wl * wl) as f32 - 4.0 * n * wl as f32 - 3.0 * n)
+            / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, n) as usize;
+    let r0 = (if 0 < m { wl } else { wu } / 2) as f32;
+    let r1 = (if 1 < m { wl } else { wu } / 2) as f32;
+    let r2 = (if 2 < m { wl } else { wu } / 2) as f32;
+    kernel.clear();
+    if kernel.capacity() < 3 {
+        kernel.reserve(3 - kernel.capacity());
+    }
+    kernel.push(r0);
+    kernel.push(r1);
+    kernel.push(r2);
+    r2.max(1.0) as isize
+}
+
+/// Runs a single O(rw * rh) horizontal sliding-window box blur (`src -> dst`) with edge clamping.
+#[inline]
+fn box_blur_h_rgba(src: &[f32], dst: &mut [f32], rw: usize, rh: usize, radius: usize) {
+    if radius == 0 || rw == 0 || rh == 0 {
+        dst[..rw * rh * 4].copy_from_slice(&src[..rw * rh * 4]);
+        return;
+    }
+    let r = radius.min(rw.saturating_sub(1).max(1));
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let max_x = rw - 1;
+    for y in 0..rh {
+        let row = y * rw * 4;
+        let first_i = row;
+        let last_i = row + max_x * 4;
+        let mut acc0 = src[first_i] * (r + 1) as f32;
+        let mut acc1 = src[first_i + 1] * (r + 1) as f32;
+        let mut acc2 = src[first_i + 2] * (r + 1) as f32;
+        let mut acc3 = src[first_i + 3] * (r + 1) as f32;
+        for j in 1..=r {
+            let si = row + j.min(max_x) * 4;
+            acc0 += src[si];
+            acc1 += src[si + 1];
+            acc2 += src[si + 2];
+            acc3 += src[si + 3];
+        }
+        for x in 0..rw {
+            let di = row + x * 4;
+            dst[di] = acc0 * inv;
+            dst[di + 1] = acc1 * inv;
+            dst[di + 2] = acc2 * inv;
+            dst[di + 3] = acc3 * inv;
+
+            let rem_i = if x >= r { row + (x - r) * 4 } else { first_i };
+            let add_x = x + r + 1;
+            let add_i = if add_x <= max_x {
+                row + add_x * 4
+            } else {
+                last_i
+            };
+            acc0 += src[add_i] - src[rem_i];
+            acc1 += src[add_i + 1] - src[rem_i + 1];
+            acc2 += src[add_i + 2] - src[rem_i + 2];
+            acc3 += src[add_i + 3] - src[rem_i + 3];
+        }
+    }
+}
+
+/// Runs a single O(rw * rh) vertical sliding-window box blur (`src -> dst`) with edge clamping.
+#[inline]
+fn box_blur_v_rgba(src: &[f32], dst: &mut [f32], rw: usize, rh: usize, radius: usize) {
+    if radius == 0 || rw == 0 || rh == 0 {
+        dst[..rw * rh * 4].copy_from_slice(&src[..rw * rh * 4]);
+        return;
+    }
+    let r = radius.min(rh.saturating_sub(1).max(1));
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let stride = rw * 4;
+    let max_y = rh - 1;
+    for x in 0..rw {
+        let col = x * 4;
+        let first_i = col;
+        let last_i = max_y * stride + col;
+        let mut acc0 = src[first_i] * (r + 1) as f32;
+        let mut acc1 = src[first_i + 1] * (r + 1) as f32;
+        let mut acc2 = src[first_i + 2] * (r + 1) as f32;
+        let mut acc3 = src[first_i + 3] * (r + 1) as f32;
+        for j in 1..=r {
+            let si = j.min(max_y) * stride + col;
+            acc0 += src[si];
+            acc1 += src[si + 1];
+            acc2 += src[si + 2];
+            acc3 += src[si + 3];
+        }
+        for y in 0..rh {
+            let di = y * stride + col;
+            dst[di] = acc0 * inv;
+            dst[di + 1] = acc1 * inv;
+            dst[di + 2] = acc2 * inv;
+            dst[di + 3] = acc3 * inv;
+
+            let rem_i = if y >= r {
+                (y - r) * stride + col
+            } else {
+                first_i
+            };
+            let add_y = y + r + 1;
+            let add_i = if add_y <= max_y {
+                add_y * stride + col
+            } else {
+                last_i
+            };
+            acc0 += src[add_i] - src[rem_i];
+            acc1 += src[add_i + 1] - src[rem_i + 1];
+            acc2 += src[add_i + 2] - src[rem_i + 2];
+            acc3 += src[add_i + 3] - src[rem_i + 3];
+        }
+    }
+}
+
+/// Runs an O(rw * rh) 3-pass sliding-window box blur approximating a Gaussian in-place on `work`
+/// (`rw * rh * 4` floats), reusing `temp` with zero per-call heap allocations.
+/// For large radii (`r >= 8.0 && rw >= 32 && rh >= 32`), downsamples 2x into `temp` and upsamples
+/// back into `work` for 4x lower CPU cost.
+fn separable_gaussian_blur_rgba(
+    work: &mut [f32],
+    temp: &mut Vec<f32>,
+    kernel: &[f32],
+    _half_k: isize,
+    rw: usize,
+    rh: usize,
+) {
+    let needed = rw * rh * 4;
+    if temp.len() < needed {
+        temp.resize(needed, 0.0);
+    }
+    let r0 = kernel.first().copied().unwrap_or(1.0).max(0.0);
+    let r1 = kernel.get(1).copied().unwrap_or(r0).max(0.0);
+    let r2 = kernel.get(2).copied().unwrap_or(r1).max(0.0);
+
+    // 2x downsample path fits comfortably inside `temp` (2 * dw * dh <= rw * rh / 2 <= rw * rh).
+    if r2 >= 4.0 && rw >= 32 && rh >= 32 {
+        let dw = (rw / 2).max(1);
+        let dh = (rh / 2).max(1);
+        let dlen = dw * dh * 4;
+        let (da, db) = temp[..dlen * 2].split_at_mut(dlen);
+        for dy in 0..dh {
+            let sy0 = (dy * 2).min(rh - 1);
+            let sy1 = (dy * 2 + 1).min(rh - 1);
+            for dx in 0..dw {
+                let sx0 = (dx * 2).min(rw - 1);
+                let sx1 = (dx * 2 + 1).min(rw - 1);
+                let i00 = (sy0 * rw + sx0) * 4;
+                let i10 = (sy0 * rw + sx1) * 4;
+                let i01 = (sy1 * rw + sx0) * 4;
+                let i11 = (sy1 * rw + sx1) * 4;
+                let di = (dy * dw + dx) * 4;
+                for c in 0..4 {
+                    da[di + c] =
+                        0.25 * (work[i00 + c] + work[i10 + c] + work[i01 + c] + work[i11 + c]);
+                }
+            }
+        }
+        for r in [
+            (r0 * 0.5).round() as usize,
+            (r1 * 0.5).round() as usize,
+            (r2 * 0.5).round() as usize,
+        ] {
+            if r > 0 {
+                box_blur_h_rgba(da, db, dw, dh, r);
+                box_blur_v_rgba(db, da, dw, dh, r);
+            }
+        }
+        // Bilinear upsample `da` back into `work`.
+        let max_dx = (dw - 1) as f32;
+        let max_dy = (dh - 1) as f32;
+        let sx_scale = dw as f32 / rw as f32;
+        let sy_scale = dh as f32 / rh as f32;
+        for y in 0..rh {
+            let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_dy);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(dh - 1);
+            let ty = fy - y0 as f32;
+            let ity = 1.0 - ty;
+            for x in 0..rw {
+                let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_dx);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(dw - 1);
+                let tx = fx - x0 as f32;
+                let itx = 1.0 - tx;
+                let i00 = (y0 * dw + x0) * 4;
+                let i10 = (y0 * dw + x1) * 4;
+                let i01 = (y1 * dw + x0) * 4;
+                let i11 = (y1 * dw + x1) * 4;
+                let wi = (y * rw + x) * 4;
+                for c in 0..4 {
+                    let top = da[i00 + c] * itx + da[i10 + c] * tx;
+                    let bot = da[i01 + c] * itx + da[i11 + c] * tx;
+                    work[wi + c] = top * ity + bot * ty;
+                }
+            }
+        }
+        return;
+    }
+
+    let tmp = &mut temp[..needed];
+    let src = &mut work[..needed];
+    for r in [r0.round() as usize, r1.round() as usize, r2.round() as usize] {
+        if r > 0 {
+            box_blur_h_rgba(src, tmp, rw, rh, r);
+            box_blur_v_rgba(tmp, src, rw, rh, r);
+        }
+    }
+}
+
 /// Headless in-memory RGBA pixel canvas for software rasterization and automated testing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct FrameBuffer {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>, // 4 bytes per pixel: [R, G, B, A]
     pub clip_mask_stack: Vec<Vec<u8>>,
+    blur_work: Vec<f32>,
+    blur_temp: Vec<f32>,
+    blur_kernel: Vec<f32>,
+    svg_mask_cache: HashMap<SvgMaskCacheKey, SvgRasterizedMask>,
+}
+
+impl PartialEq for FrameBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.pixels == other.pixels
+            && self.clip_mask_stack == other.clip_mask_stack
+    }
 }
 
 impl FrameBuffer {
@@ -69,7 +349,25 @@ impl FrameBuffer {
             height,
             pixels: vec![0; width * height * 4],
             clip_mask_stack: Vec::new(),
+            blur_work: Vec::new(),
+            blur_temp: Vec::new(),
+            blur_kernel: Vec::new(),
+            svg_mask_cache: HashMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn svg_mask_cache_len(&self) -> usize {
+        self.svg_mask_cache.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blur_scratch_capacities(&self) -> (usize, usize, usize) {
+        (
+            self.blur_work.capacity(),
+            self.blur_temp.capacity(),
+            self.blur_kernel.capacity(),
+        )
     }
 
     /// Clears the entire buffer with a solid color.
@@ -299,12 +597,20 @@ impl FrameBuffer {
         );
 
         let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(shadow_bounds, clip);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
         let center_x = bounds.x + shadow.offset_x + bounds.width * 0.5;
         let center_y = bounds.y + shadow.offset_y + bounds.height * 0.5;
         let half_w = bounds.width * 0.5 + shadow.spread_radius;
         let half_h = bounds.height * 0.5 + shadow.spread_radius;
 
         let blur = shadow.blur_radius.max(1.0);
+        let inv_neg_blur = -1.0 / blur;
+        let sr = (shadow.color.r() * 255.0) as u8;
+        let sg = (shadow.color.g() * 255.0) as u8;
+        let sb = (shadow.color.b() * 255.0) as u8;
+        let sa = shadow.color.a();
 
         for y in min_y..max_y {
             let py = y as f32 + 0.5 - center_y;
@@ -313,22 +619,17 @@ impl FrameBuffer {
 
                 let d = sd_rounded_rect(px, py, half_w, half_h, 0.0);
                 // Gaussian blur roll-off approximation:
-                let alpha = (-d / blur).exp().clamp(0.0, 1.0) * shadow.color.a();
+                let alpha = (d * inv_neg_blur).exp().clamp(0.0, 1.0) * sa;
 
                 if alpha > 0.005 {
-                    let c = Color::rgba(
-                        (shadow.color.r() * 255.0) as u8,
-                        (shadow.color.g() * 255.0) as u8,
-                        (shadow.color.b() * 255.0) as u8,
-                        (alpha * 255.0) as u8,
-                    );
+                    let c = Color::rgba(sr, sg, sb, (alpha * 255.0) as u8);
                     self.set_pixel(x, y, c);
                 }
             }
         }
     }
 
-    /// Renders text using the embedded 8x16 bitmap font.
+    /// Renders text using the embedded 8x16 bitmap font with proportional horizontal metrics.
     pub fn draw_text(
         &mut self,
         origin: (f32, f32),
@@ -336,6 +637,19 @@ impl FrameBuffer {
         font_size: f32,
         color: Color,
         clip: Option<Rect>,
+    ) {
+        self.draw_text_with_spacing(origin, text, font_size, color, clip, false);
+    }
+
+    /// Renders text using either proportional metrics (`monospace == false`) or fixed 8px cell spacing.
+    pub fn draw_text_with_spacing(
+        &mut self,
+        origin: (f32, f32),
+        text: &str,
+        font_size: f32,
+        color: Color,
+        clip: Option<Rect>,
+        monospace: bool,
     ) {
         if color.a() <= 0.001 {
             return;
@@ -356,11 +670,20 @@ impl FrameBuffer {
             }
 
             let glyph = crate::font::get_glyph_or_fallback(ch);
+            let (advance, draw_x) = if monospace {
+                (char_w, cursor_x)
+            } else {
+                let adv = crate::font::proportional_glyph_advance(ch, scale);
+                let lsb = crate::font::glyph_ink_x_range_for_char(ch)
+                    .map(|(min_c, _)| min_c as f32)
+                    .unwrap_or(0.0);
+                (adv, cursor_x - lsb * scale + 0.5 * scale)
+            };
             if (scale - 1.0).abs() < 1e-4
-                && cursor_x.fract().abs() < 1e-4
+                && draw_x.fract().abs() < 1e-4
                 && cursor_y.fract().abs() < 1e-4
             {
-                let base_x = cursor_x.round() as usize;
+                let base_x = draw_x.round() as isize;
                 let base_y = cursor_y.round() as usize;
                 for (row_idx, &row) in glyph.iter().enumerate() {
                     if row == 0 {
@@ -372,10 +695,11 @@ impl FrameBuffer {
                     }
                     for col_idx in 0..8 {
                         if (row & (1 << (7 - col_idx))) != 0 {
-                            let x = base_x + col_idx;
-                            if x >= self.width {
+                            let xi = base_x + col_idx as isize;
+                            if xi < 0 || xi >= self.width as isize {
                                 continue;
                             }
+                            let x = xi as usize;
                             if let Some(c) = clip {
                                 if !c.contains_point(x as f32 + 0.5, y as f32 + 0.5) {
                                     continue;
@@ -386,8 +710,8 @@ impl FrameBuffer {
                     }
                 }
             } else {
-                let min_x = (cursor_x.floor() as isize).max(0).min(self.width as isize) as usize;
-                let max_x = ((cursor_x + char_w).ceil() as isize)
+                let min_x = (draw_x.floor() as isize).max(0).min(self.width as isize) as usize;
+                let max_x = ((draw_x + char_w).ceil() as isize)
                     .max(0)
                     .min(self.width as isize) as usize;
                 let min_y = (cursor_y.floor() as isize).max(0).min(self.height as isize) as usize;
@@ -408,7 +732,7 @@ impl FrameBuffer {
 
                     for x in min_x..max_x {
                         let px = x as f32 + 0.5;
-                        let gx = (px - cursor_x) / scale;
+                        let gx = (px - draw_x) / scale;
                         if gx < 0.0 || gx >= 8.0 {
                             continue;
                         }
@@ -454,7 +778,7 @@ impl FrameBuffer {
                     }
                 }
             }
-            cursor_x += char_w;
+            cursor_x += advance;
         }
     }
 
@@ -572,6 +896,51 @@ impl FrameBuffer {
                         }
                     }
                 }
+                strata_style::effects::FilterOp::Blur(r) if r.is_finite() && r > 0.01 => {
+                    let rw = max_x - min_x;
+                    let rh = max_y - min_y;
+                    let needed = rw * rh * 4;
+                    if self.blur_work.len() < needed {
+                        self.blur_work.resize(needed, 0.0);
+                    }
+                    let work = &mut self.blur_work[..needed];
+                    for y in 0..rh {
+                        let dst_row = y * rw * 4;
+                        let src_row = ((min_y + y) * self.width + min_x) * 4;
+                        for x in 0..rw {
+                            let s = src_row + x * 4;
+                            let d = dst_row + x * 4;
+                            work[d] = self.pixels[s] as f32 / 255.0;
+                            work[d + 1] = self.pixels[s + 1] as f32 / 255.0;
+                            work[d + 2] = self.pixels[s + 2] as f32 / 255.0;
+                            work[d + 3] = self.pixels[s + 3] as f32 / 255.0;
+                        }
+                    }
+                    let half_k = fill_gaussian_kernel(&mut self.blur_kernel, r);
+                    separable_gaussian_blur_rgba(
+                        work,
+                        &mut self.blur_temp,
+                        &self.blur_kernel,
+                        half_k,
+                        rw,
+                        rh,
+                    );
+                    for y in 0..rh {
+                        let src_row = y * rw * 4;
+                        let dst_row = ((min_y + y) * self.width + min_x) * 4;
+                        for x in 0..rw {
+                            let s = src_row + x * 4;
+                            let d = dst_row + x * 4;
+                            self.pixels[d] = (work[s] * 255.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[d + 1] =
+                                (work[s + 1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[d + 2] =
+                                (work[s + 2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                            self.pixels[d + 3] =
+                                (work[s + 3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -616,8 +985,13 @@ impl FrameBuffer {
             return;
         }
 
-        // Extract working RGBA f32 buffer [0.0..=1.0] for the padded backdrop region.
-        let mut work = vec![0.0f32; rw * rh * 4];
+        // Extract working RGBA f32 buffer [0.0..=1.0] for the padded backdrop region,
+        // reusing persistent scratch capacity across calls.
+        let needed = rw * rh * 4;
+        if self.blur_work.len() < needed {
+            self.blur_work.resize(needed, 0.0);
+        }
+        let work = &mut self.blur_work[..needed];
         for y in 0..rh {
             let sy = src_min_y + y;
             let dst_row = y * rw * 4;
@@ -636,60 +1010,15 @@ impl FrameBuffer {
         for op in &filter.operations {
             match *op {
                 strata_style::effects::FilterOp::Blur(r) if r.is_finite() && r > 0.01 => {
-                    let radius_clamped = r.min(64.0);
-                    let sigma = (radius_clamped * 0.5).max(0.5);
-                    let half_k = (radius_clamped * 1.5).ceil().clamp(1.0, 64.0) as isize;
-                    let two_sigma_sq = 2.0 * sigma * sigma;
-                    let mut kernel = Vec::with_capacity((half_k * 2 + 1) as usize);
-                    let mut sum = 0.0f32;
-                    for i in -half_k..=half_k {
-                        let w = (-((i * i) as f32) / two_sigma_sq).exp();
-                        kernel.push(w);
-                        sum += w;
-                    }
-                    let inv_sum = 1.0 / sum.max(1e-6);
-                    for w in &mut kernel {
-                        *w *= inv_sum;
-                    }
-
-                    // Horizontal pass: work -> temp
-                    let mut temp = vec![0.0f32; rw * rh * 4];
-                    let max_rx = (rw - 1) as isize;
-                    for y in 0..rh {
-                        let row_off = y * rw * 4;
-                        for x in 0..rw {
-                            let mut acc = [0.0f32; 4];
-                            for (ki, &wt) in kernel.iter().enumerate() {
-                                let sx = (x as isize + ki as isize - half_k).clamp(0, max_rx) as usize;
-                                let si = row_off + sx * 4;
-                                acc[0] += work[si] * wt;
-                                acc[1] += work[si + 1] * wt;
-                                acc[2] += work[si + 2] * wt;
-                                acc[3] += work[si + 3] * wt;
-                            }
-                            let di = row_off + x * 4;
-                            temp[di..di + 4].copy_from_slice(&acc);
-                        }
-                    }
-
-                    // Vertical pass: temp -> work
-                    let max_ry = (rh - 1) as isize;
-                    for y in 0..rh {
-                        let dst_row = y * rw * 4;
-                        for x in 0..rw {
-                            let mut acc = [0.0f32; 4];
-                            for (ki, &wt) in kernel.iter().enumerate() {
-                                let sy = (y as isize + ki as isize - half_k).clamp(0, max_ry) as usize;
-                                let si = (sy * rw + x) * 4;
-                                acc[0] += temp[si] * wt;
-                                acc[1] += temp[si + 1] * wt;
-                                acc[2] += temp[si + 2] * wt;
-                                acc[3] += temp[si + 3] * wt;
-                            }
-                            let di = dst_row + x * 4;
-                            work[di..di + 4].copy_from_slice(&acc);
-                        }
-                    }
+                    let half_k = fill_gaussian_kernel(&mut self.blur_kernel, r);
+                    separable_gaussian_blur_rgba(
+                        work,
+                        &mut self.blur_temp,
+                        &self.blur_kernel,
+                        half_k,
+                        rw,
+                        rh,
+                    );
                 }
                 strata_style::effects::FilterOp::Saturate(factor) => {
                     let s = factor.max(0.0);
@@ -867,8 +1196,11 @@ impl FrameBuffer {
         if stops.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
         }
-        let norm_stops = normalize_color_stops(stops);
         let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(bounds, clip);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        let norm_stops = normalize_color_stops(stops);
         let center_x = bounds.x + bounds.width * 0.5;
         let center_y = bounds.y + bounds.height * 0.5;
         let half_w = bounds.width * 0.5;
@@ -918,8 +1250,11 @@ impl FrameBuffer {
         if stops.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
             return;
         }
-        let norm_stops = normalize_color_stops(stops);
         let (min_x, max_x, min_y, max_y) = self.compute_clamped_bounds(bounds, clip);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+        let norm_stops = normalize_color_stops(stops);
         let center_x = bounds.x + bounds.width * 0.5;
         let center_y = bounds.y + bounds.height * 0.5;
         let half_w = bounds.width * 0.5;
@@ -1129,6 +1464,85 @@ impl FrameBuffer {
         view_box: (f32, f32),
         clip: Option<Rect>,
     ) {
+        let want_solid_fill = fill_gradient.is_none() && fill_color.is_some_and(|fc| fc.a() > 0.001);
+        let want_solid_stroke = stroke_gradient.is_none()
+            && stroke_color.is_some_and(|sc| sc.a() > 0.001)
+            && stroke_width > 0.0;
+        let has_grad = fill_gradient.is_some_and(|g| !g.stops.is_empty())
+            || stroke_gradient.is_some_and(|g| !g.stops.is_empty());
+
+        let origin_x = bounds.x.floor();
+        let origin_y = bounds.y.floor();
+        let frac_x_bucket = ((bounds.x - origin_x) * 4.0).round().clamp(0.0, 4.0) as u8;
+        let frac_y_bucket = ((bounds.y - origin_y) * 4.0).round().clamp(0.0, 4.0) as u8;
+        let path_hash = hash_bytes_fnv(path_data.as_bytes());
+        let width_q = (bounds.width * 4.0).round().max(0.0) as u32;
+        let height_q = (bounds.height * 4.0).round().max(0.0) as u32;
+        let dash_hash = hash_f32_slice(stroke_dasharray);
+        let cap_code = match stroke_linecap {
+            strata_layout::StrokeLineCap::Round => 1u8,
+            strata_layout::StrokeLineCap::Square => 2u8,
+            _ => 0u8,
+        };
+        let join_code = match stroke_linejoin {
+            strata_layout::StrokeLineJoin::Round => 1u8,
+            strata_layout::StrokeLineJoin::Bevel => 2u8,
+            _ => 0u8,
+        };
+        let fill_rule_code = match fill_rule {
+            strata_layout::FillRule::NonZero => 0u8,
+            strata_layout::FillRule::EvenOdd => 1u8,
+        };
+        let fill_key = SvgMaskCacheKey {
+            path_hash,
+            width_q,
+            height_q,
+            vb_w_bits: view_box.0.to_bits(),
+            vb_h_bits: view_box.1.to_bits(),
+            is_stroke: false,
+            stroke_w_bits: 0,
+            linecap: 0,
+            linejoin: 0,
+            dash_hash: 0,
+            fill_rule: fill_rule_code,
+            frac_x_bucket,
+            frac_y_bucket,
+        };
+        let stroke_key = SvgMaskCacheKey {
+            path_hash,
+            width_q,
+            height_q,
+            vb_w_bits: view_box.0.to_bits(),
+            vb_h_bits: view_box.1.to_bits(),
+            is_stroke: true,
+            stroke_w_bits: stroke_width.to_bits(),
+            linecap: cap_code,
+            linejoin: join_code,
+            dash_hash,
+            fill_rule: 0,
+            frac_x_bucket,
+            frac_y_bucket,
+        };
+
+        // Fast path: composite directly from cached alpha masks when no gradients are needed.
+        if !has_grad && (want_solid_fill || want_solid_stroke) {
+            let fill_hit = !want_solid_fill || self.svg_mask_cache.contains_key(&fill_key);
+            let stroke_hit = !want_solid_stroke || self.svg_mask_cache.contains_key(&stroke_key);
+            if fill_hit && stroke_hit {
+                if want_solid_fill {
+                    if let Some(fc) = fill_color {
+                        self.composite_cached_svg_mask(&fill_key, origin_x as isize, origin_y as isize, fc, clip);
+                    }
+                }
+                if want_solid_stroke {
+                    if let Some(sc) = stroke_color {
+                        self.composite_cached_svg_mask(&stroke_key, origin_x as isize, origin_y as isize, sc, clip);
+                    }
+                }
+                return;
+            }
+        }
+
         let path = strata_gpu_path::PathBuilder::from_svg(path_data);
         let scale_x = if view_box.0 > 0.0 {
             bounds.width / view_box.0
@@ -1189,7 +1603,18 @@ impl FrameBuffer {
             }
         } else if let Some(fc) = fill_color {
             if fc.a() > 0.001 {
-                self.rasterize_curves_fill(&transformed_quads, bounds, fc, gpu_fill_rule, clip);
+                if !self.rasterize_and_cache_svg_mask(
+                    fill_key,
+                    &transformed_quads,
+                    bounds,
+                    origin_x,
+                    origin_y,
+                    fc,
+                    gpu_fill_rule,
+                    clip,
+                ) {
+                    self.rasterize_curves_fill(&transformed_quads, bounds, fc, gpu_fill_rule, clip);
+                }
             }
         }
 
@@ -1223,6 +1648,7 @@ impl FrameBuffer {
             if has_dashes {
                 let scaled_dashes: Vec<f32> =
                     stroke_dasharray.iter().map(|&d| d * avg_scale).collect();
+                let mut combined_stroked = Vec::new();
                 for dash_subpath in
                     strata_gpu_path::dash_quadratics(&transformed_quads, &scaled_dashes)
                 {
@@ -1239,14 +1665,30 @@ impl FrameBuffer {
                             strata_gpu_path::FillRule::NonZero,
                             clip,
                         );
-                    } else if let Some(sc) = stroke_color {
-                        self.rasterize_curves_fill(
-                            &stroked_quads,
+                    } else {
+                        combined_stroked.extend(stroked_quads);
+                    }
+                }
+                if !combined_stroked.is_empty() {
+                    if let Some(sc) = stroke_color {
+                        if !self.rasterize_and_cache_svg_mask(
+                            stroke_key,
+                            &combined_stroked,
                             inflated,
+                            origin_x,
+                            origin_y,
                             sc,
                             strata_gpu_path::FillRule::NonZero,
                             clip,
-                        );
+                        ) {
+                            self.rasterize_curves_fill(
+                                &combined_stroked,
+                                inflated,
+                                sc,
+                                strata_gpu_path::FillRule::NonZero,
+                                clip,
+                            );
+                        }
                     }
                 }
             } else {
@@ -1264,16 +1706,147 @@ impl FrameBuffer {
                         clip,
                     );
                 } else if let Some(sc) = stroke_color {
-                    self.rasterize_curves_fill(
+                    if !self.rasterize_and_cache_svg_mask(
+                        stroke_key,
                         &stroked_quads,
                         inflated,
+                        origin_x,
+                        origin_y,
                         sc,
                         strata_gpu_path::FillRule::NonZero,
                         clip,
-                    );
+                    ) {
+                        self.rasterize_curves_fill(
+                            &stroked_quads,
+                            inflated,
+                            sc,
+                            strata_gpu_path::FillRule::NonZero,
+                            clip,
+                        );
+                    }
                 }
             }
         }
+    }
+
+    fn composite_cached_svg_mask(
+        &mut self,
+        key: &SvgMaskCacheKey,
+        origin_x: isize,
+        origin_y: isize,
+        color: Color,
+        clip: Option<Rect>,
+    ) {
+        let Some(mask) = self.svg_mask_cache.get(key) else {
+            return;
+        };
+        let mw = mask.width;
+        let mh = mask.height;
+        let base_x = origin_x + mask.offset_x as isize;
+        let base_y = origin_y + mask.offset_y as isize;
+        let cr = color.r();
+        let cg = color.g();
+        let cb = color.b();
+        let ca = color.a();
+        let alpha_buf = mask.alpha.clone();
+        for my in 0..mh {
+            let yi = base_y + my as isize;
+            if yi < 0 || yi >= self.height as isize {
+                continue;
+            }
+            let y = yi as usize;
+            let row = my * mw;
+            for mx in 0..mw {
+                let a8 = alpha_buf[row + mx];
+                if a8 == 0 {
+                    continue;
+                }
+                let xi = base_x + mx as isize;
+                if xi < 0 || xi >= self.width as isize {
+                    continue;
+                }
+                let x = xi as usize;
+                if let Some(c) = clip {
+                    if !c.contains_point(x as f32 + 0.5, y as f32 + 0.5) {
+                        continue;
+                    }
+                }
+                let cov = a8 as f32 / 255.0;
+                self.set_pixel(x, y, Color::from_f32(cr, cg, cb, ca * cov));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_and_cache_svg_mask(
+        &mut self,
+        key: SvgMaskCacheKey,
+        curves: &[strata_gpu_path::QuadraticBezier],
+        bounds: Rect,
+        origin_x: f32,
+        origin_y: f32,
+        color: Color,
+        fill_rule: strata_gpu_path::FillRule,
+        clip: Option<Rect>,
+    ) -> bool {
+        if curves.is_empty() || color.a() <= 0.001 {
+            return true;
+        }
+        let mut min_x_f = bounds.x;
+        let mut min_y_f = bounds.y;
+        let mut max_x_f = bounds.max_x();
+        let mut max_y_f = bounds.max_y();
+        for q in curves {
+            let bb = q.bounding_box();
+            min_x_f = min_x_f.min(bb.min_x);
+            min_y_f = min_y_f.min(bb.min_y);
+            max_x_f = max_x_f.max(bb.max_x);
+            max_y_f = max_y_f.max(bb.max_y);
+        }
+        let min_x = min_x_f.floor() as isize;
+        let min_y = min_y_f.floor() as isize;
+        let max_x = max_x_f.ceil() as isize;
+        let max_y = max_y_f.ceil() as isize;
+        let mw = (max_x - min_x).max(0) as usize;
+        let mh = (max_y - min_y).max(0) as usize;
+        if mw == 0 || mh == 0 || mw > SVG_MASK_CACHE_MAX_DIM || mh > SVG_MASK_CACHE_MAX_DIM {
+            return false;
+        }
+
+        let mut alpha = vec![0u8; mw * mh];
+        let sub_offsets = [(0.25f32, 0.25f32), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)];
+        for my in 0..mh {
+            let py = (min_y + my as isize) as f32;
+            let row = my * mw;
+            for mx in 0..mw {
+                let px = (min_x + mx as isize) as f32;
+                let mut hits = 0u8;
+                for (ox, oy) in sub_offsets {
+                    let pt = strata_gpu_path::Point2D::new(px + ox, py + oy);
+                    if strata_gpu_path::is_point_inside_closed_path_rule(pt, curves, fill_rule) {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    alpha[row + mx] = hits.saturating_mul(64).min(255);
+                }
+            }
+        }
+        if self.svg_mask_cache.len() >= SVG_MASK_CACHE_MAX_ENTRIES {
+            self.svg_mask_cache.clear();
+        }
+        self.svg_mask_cache.insert(
+            key,
+            SvgRasterizedMask {
+                offset_x: (min_x - origin_x as isize) as i32,
+                offset_y: (min_y - origin_y as isize) as i32,
+                width: mw,
+                height: mh,
+                alpha,
+            },
+        );
+        self.composite_cached_svg_mask(&key, origin_x as isize, origin_y as isize, color, clip);
+        true
     }
 
     /// Renders a GPU vector path with fill and stroke.
@@ -1683,6 +2256,91 @@ impl FrameBuffer {
         let mut transform_stack: Vec<strata_primitives::geom::Matrix4x4> = Vec::new();
         let mut filter_stack: Vec<(Rect, strata_style::effects::BackdropFilter)> = Vec::new();
         let mut layer_stack: Vec<LayerState> = Vec::new();
+        let mut layer_pool: Vec<FrameBuffer> = Vec::new();
+
+        let alloc_layer = |pool: &mut Vec<FrameBuffer>, w: usize, h: usize| -> FrameBuffer {
+            if let Some(pos) = pool.iter().position(|b| b.width == w && b.height == h) {
+                let mut fb = pool.swap_remove(pos);
+                fb.pixels.fill(0);
+                fb.clip_mask_stack.clear();
+                fb
+            } else {
+                FrameBuffer::new(w, h)
+            }
+        };
+        let layer_rect_for = |clip_stack: &[Rect], damage: Rect, fb_w: usize, fb_h: usize| -> (isize, isize, usize, usize) {
+            let eff = match clip_stack.last() {
+                Some(prev) => prev.intersect(damage),
+                None => Some(damage),
+            };
+            let Some(r) = eff else {
+                return (0, 0, 0, 0);
+            };
+            let x0 = (r.x.floor() as isize).clamp(0, fb_w as isize);
+            let y0 = (r.y.floor() as isize).clamp(0, fb_h as isize);
+            let x1 = (r.max_x().ceil() as isize).clamp(0, fb_w as isize);
+            let y1 = (r.max_y().ceil() as isize).clamp(0, fb_h as isize);
+            if x1 <= x0 || y1 <= y0 {
+                (0, 0, 0, 0)
+            } else {
+                (x0, y0, (x1 - x0) as usize, (y1 - y0) as usize)
+            }
+        };
+        let active_layer_offset = |layers: &[LayerState]| -> (isize, isize) {
+            layers
+                .iter()
+                .rev()
+                .find(|l| !l.passthrough)
+                .map(|l| (l.offset_x, l.offset_y))
+                .unwrap_or((0, 0))
+        };
+        let pop_and_composite = |layers: &mut Vec<LayerState>,
+                                 pool: &mut Vec<FrameBuffer>,
+                                 root: &mut FrameBuffer,
+                                 clip_stack: &[Rect],
+                                 damage: Rect| {
+            let Some(popped) = layers.pop() else {
+                return;
+            };
+            if popped.passthrough {
+                return;
+            }
+            if popped.buffer.width > 0 && popped.buffer.height > 0 {
+                let effective_clip = match clip_stack.last() {
+                    Some(prev) => prev.intersect(damage),
+                    None => Some(damage),
+                };
+                if let Some(top_idx) = layers.iter().rposition(|l| !l.passthrough) {
+                    let (dst_ox, dst_oy) = (layers[top_idx].offset_x, layers[top_idx].offset_y);
+                    composite_layer_offset(
+                        &mut layers[top_idx].buffer,
+                        dst_ox,
+                        dst_oy,
+                        &popped.buffer,
+                        popped.offset_x,
+                        popped.offset_y,
+                        popped.opacity,
+                        popped.blend_mode,
+                        effective_clip,
+                    );
+                } else {
+                    composite_layer_offset(
+                        root,
+                        0,
+                        0,
+                        &popped.buffer,
+                        popped.offset_x,
+                        popped.offset_y,
+                        popped.opacity,
+                        popped.blend_mode,
+                        effective_clip,
+                    );
+                }
+                if pool.len() < 8 {
+                    pool.push(popped.buffer);
+                }
+            }
+        };
 
         for cmd in list.commands() {
             // 1. Process state stack push/pop operations
@@ -1735,12 +2393,13 @@ impl FrameBuffer {
                         } else {
                             bounds
                         };
-                        let target = if let Some(top) = layer_stack.last_mut() {
-                            &mut top.buffer
-                        } else {
-                            &mut *self
+                        let (lox, loy) = active_layer_offset(&layer_stack);
+                        let local_tb = Rect::new(tb.x - lox as f32, tb.y - loy as f32, tb.width, tb.height);
+                        let target = match layer_stack.iter_mut().rev().find(|l| !l.passthrough) {
+                            Some(top) => &mut top.buffer,
+                            None => &mut *self,
                         };
-                        target.apply_filter(tb, &filter);
+                        target.apply_filter(local_tb, &filter);
                     }
                     continue;
                 }
@@ -1770,12 +2429,19 @@ impl FrameBuffer {
                             None => Some(damage),
                         };
                         if let Some(clip_r) = effective_clip {
-                            let target = if let Some(top) = layer_stack.last_mut() {
-                                &mut top.buffer
-                            } else {
-                                &mut *self
+                            let (lox, loy) = active_layer_offset(&layer_stack);
+                            let local_tb = Rect::new(tb.x - lox as f32, tb.y - loy as f32, tb.width, tb.height);
+                            let local_clip = Rect::new(
+                                clip_r.x - lox as f32,
+                                clip_r.y - loy as f32,
+                                clip_r.width,
+                                clip_r.height,
+                            );
+                            let target = match layer_stack.iter_mut().rev().find(|l| !l.passthrough) {
+                                Some(top) => &mut top.buffer,
+                                None => &mut *self,
                             };
-                            target.apply_backdrop_filter(tb, *radius, filter, Some(clip_r));
+                            target.apply_backdrop_filter(local_tb, *radius, filter, Some(local_clip));
                         }
                     }
                     continue;
@@ -1784,90 +2450,80 @@ impl FrameBuffer {
                     continue;
                 }
                 DrawCommand::PushOpacity { alpha } => {
-                    layer_stack.push(LayerState {
-                        buffer: FrameBuffer::new(self.width, self.height),
-                        opacity: *alpha,
-                        blend_mode: BlendMode::Normal,
-                    });
-                    continue;
-                }
-                DrawCommand::PopOpacity => {
-                    if let Some(popped) = layer_stack.pop() {
-                        let effective_clip = match clip_stack.last() {
-                            Some(prev) => prev.intersect(damage),
-                            None => Some(damage),
-                        };
-                        let target = if let Some(top) = layer_stack.last_mut() {
-                            &mut top.buffer
+                    if *alpha >= 0.999 {
+                        layer_stack.push(LayerState {
+                            buffer: FrameBuffer::new(0, 0),
+                            opacity: 1.0,
+                            blend_mode: BlendMode::Normal,
+                            offset_x: 0,
+                            offset_y: 0,
+                            passthrough: true,
+                        });
+                    } else {
+                        let (lx0, ly0, lw, lh) =
+                            layer_rect_for(&clip_stack, damage, self.width, self.height);
+                        let buffer = if lw == 0 || lh == 0 {
+                            FrameBuffer::new(0, 0)
                         } else {
-                            &mut *self
+                            alloc_layer(&mut layer_pool, lw, lh)
                         };
-                        composite_layer(
-                            target,
-                            &popped.buffer,
-                            popped.opacity,
-                            popped.blend_mode,
-                            effective_clip,
-                        );
+                        layer_stack.push(LayerState {
+                            buffer,
+                            opacity: *alpha,
+                            blend_mode: BlendMode::Normal,
+                            offset_x: lx0,
+                            offset_y: ly0,
+                            passthrough: false,
+                        });
                     }
                     continue;
                 }
+                DrawCommand::PopOpacity => {
+                    pop_and_composite(&mut layer_stack, &mut layer_pool, self, &clip_stack, damage);
+                    continue;
+                }
                 DrawCommand::PushBlendMode { mode } => {
+                    let (lx0, ly0, lw, lh) =
+                        layer_rect_for(&clip_stack, damage, self.width, self.height);
+                    let buffer = if lw == 0 || lh == 0 {
+                        FrameBuffer::new(0, 0)
+                    } else {
+                        alloc_layer(&mut layer_pool, lw, lh)
+                    };
                     layer_stack.push(LayerState {
-                        buffer: FrameBuffer::new(self.width, self.height),
+                        buffer,
                         opacity: 1.0,
                         blend_mode: *mode,
+                        offset_x: lx0,
+                        offset_y: ly0,
+                        passthrough: false,
                     });
                     continue;
                 }
                 DrawCommand::PopBlendMode => {
-                    if let Some(popped) = layer_stack.pop() {
-                        let effective_clip = match clip_stack.last() {
-                            Some(prev) => prev.intersect(damage),
-                            None => Some(damage),
-                        };
-                        let target = if let Some(top) = layer_stack.last_mut() {
-                            &mut top.buffer
-                        } else {
-                            &mut *self
-                        };
-                        composite_layer(
-                            target,
-                            &popped.buffer,
-                            popped.opacity,
-                            popped.blend_mode,
-                            effective_clip,
-                        );
-                    }
+                    pop_and_composite(&mut layer_stack, &mut layer_pool, self, &clip_stack, damage);
                     continue;
                 }
                 DrawCommand::PushIsolation { .. } => {
+                    let (lx0, ly0, lw, lh) =
+                        layer_rect_for(&clip_stack, damage, self.width, self.height);
+                    let buffer = if lw == 0 || lh == 0 {
+                        FrameBuffer::new(0, 0)
+                    } else {
+                        alloc_layer(&mut layer_pool, lw, lh)
+                    };
                     layer_stack.push(LayerState {
-                        buffer: FrameBuffer::new(self.width, self.height),
+                        buffer,
                         opacity: 1.0,
                         blend_mode: BlendMode::Normal,
+                        offset_x: lx0,
+                        offset_y: ly0,
+                        passthrough: false,
                     });
                     continue;
                 }
                 DrawCommand::PopIsolation => {
-                    if let Some(popped) = layer_stack.pop() {
-                        let effective_clip = match clip_stack.last() {
-                            Some(prev) => prev.intersect(damage),
-                            None => Some(damage),
-                        };
-                        let target = if let Some(top) = layer_stack.last_mut() {
-                            &mut top.buffer
-                        } else {
-                            &mut *self
-                        };
-                        composite_layer(
-                            target,
-                            &popped.buffer,
-                            popped.opacity,
-                            popped.blend_mode,
-                            effective_clip,
-                        );
-                    }
+                    pop_and_composite(&mut layer_stack, &mut layer_pool, self, &clip_stack, damage);
                     continue;
                 }
                 DrawCommand::PushClipPath { bounds, clip_path } => {
@@ -1887,19 +2543,19 @@ impl FrameBuffer {
                     } else {
                         *bounds
                     };
-                    let target = if let Some(top) = layer_stack.last_mut() {
-                        &mut top.buffer
-                    } else {
-                        &mut *self
+                    let (lox, loy) = active_layer_offset(&layer_stack);
+                    let local_tb = Rect::new(tb.x - lox as f32, tb.y - loy as f32, tb.width, tb.height);
+                    let target = match layer_stack.iter_mut().rev().find(|l| !l.passthrough) {
+                        Some(top) => &mut top.buffer,
+                        None => &mut *self,
                     };
-                    target.push_clip_path(tb, clip_path);
+                    target.push_clip_path(local_tb, clip_path);
                     continue;
                 }
                 DrawCommand::PopClipPath => {
-                    let target = if let Some(top) = layer_stack.last_mut() {
-                        &mut top.buffer
-                    } else {
-                        &mut *self
+                    let target = match layer_stack.iter_mut().rev().find(|l| !l.passthrough) {
+                        Some(top) => &mut top.buffer,
+                        None => &mut *self,
                     };
                     target.pop_clip_path();
                     continue;
@@ -1908,7 +2564,7 @@ impl FrameBuffer {
             }
 
             // 2. Compute effective damage / clip rectangle
-            let effective_clip = match clip_stack.last() {
+            let world_clip = match clip_stack.last() {
                 Some(prev) => match prev.intersect(damage) {
                     Some(c) => c,
                     None => continue,
@@ -1917,7 +2573,7 @@ impl FrameBuffer {
             };
 
             let active_matrix = transform_stack.last();
-            let transform_rect_fn = |r: Rect| -> Rect {
+            let world_transform_rect = |r: Rect| -> Rect {
                 if let Some(mat) = active_matrix {
                     if !mat.is_identity() {
                         let (x, y, w, h) = mat.transform_bounds(r.x, r.y, r.width, r.height);
@@ -1928,18 +2584,36 @@ impl FrameBuffer {
             };
 
             // 3. Skip drawing commands whose bounds do not intersect effective clip
-            let transformed_cmd_bounds = cmd.bounds().map(transform_rect_fn);
+            let transformed_cmd_bounds = cmd.bounds().map(world_transform_rect);
             if let Some(cmd_bounds) = transformed_cmd_bounds {
-                if cmd_bounds.intersect(effective_clip).is_none() {
+                if cmd_bounds.intersect(world_clip).is_none() {
                     continue;
                 }
             }
 
+            // Translate into active offscreen layer's local coordinate space (if any).
+            let (lox_i, loy_i) = active_layer_offset(&layer_stack);
+            let (lox, loy) = (lox_i as f32, loy_i as f32);
+            let effective_clip = Rect::new(
+                world_clip.x - lox,
+                world_clip.y - loy,
+                world_clip.width,
+                world_clip.height,
+            );
+            let transform_rect_fn = |r: Rect| -> Rect {
+                let tr = world_transform_rect(r);
+                Rect::new(tr.x - lox, tr.y - loy, tr.width, tr.height)
+            };
+
             // 4. Dispatch drawing commands to target
-            let target = if let Some(top) = layer_stack.last_mut() {
-                &mut top.buffer
-            } else {
-                &mut *self
+            let target = match layer_stack.iter_mut().rev().find(|l| !l.passthrough) {
+                Some(top) => {
+                    if top.buffer.width == 0 || top.buffer.height == 0 {
+                        continue;
+                    }
+                    &mut top.buffer
+                }
+                None => &mut *self,
             };
 
             match cmd {
@@ -1990,9 +2664,12 @@ impl FrameBuffer {
                     font_size,
                     line_height,
                     color,
+                    is_monospace,
+                    font_family,
                     ..
                 } => {
                     let scale = (*font_size / 16.0).max(0.65);
+                    let mono = *is_monospace || *font_family == strata_primitives::AtomId::FONT_MONO;
                     let char_w = 8.0 * scale;
                     let step_y = crate::compositor::effective_draw_text_line_height(
                         *font_size,
@@ -2005,7 +2682,13 @@ impl FrameBuffer {
                         *font_size,
                         *line_height,
                         *text_align,
-                        |_| char_w,
+                        |ch| {
+                            if mono {
+                                char_w
+                            } else {
+                                crate::font::proportional_glyph_advance(ch, scale)
+                            }
+                        },
                     );
                     for (line_idx, (line_ox, line_str)) in lines.into_iter().enumerate() {
                         let lx = origin.0 + line_ox;
@@ -2015,12 +2698,20 @@ impl FrameBuffer {
                         } else {
                             (lx, ly)
                         };
-                        target.draw_text(
-                            (ox, oy),
+                        let local_ox = ox - lox;
+                        let local_oy = oy - loy;
+                        if local_oy + step_y < effective_clip.y
+                            || local_oy > effective_clip.max_y()
+                        {
+                            continue;
+                        }
+                        target.draw_text_with_spacing(
+                            (local_ox, local_oy),
                             line_str,
                             *font_size,
                             *color,
                             Some(effective_clip),
+                            mono,
                         );
                     }
                 }
@@ -2167,19 +2858,8 @@ impl FrameBuffer {
         }
 
         // Flush any remaining active layers
-        while let Some(popped) = layer_stack.pop() {
-            let target = if let Some(top) = layer_stack.last_mut() {
-                &mut top.buffer
-            } else {
-                &mut *self
-            };
-            composite_layer(
-                target,
-                &popped.buffer,
-                popped.opacity,
-                popped.blend_mode,
-                None,
-            );
+        while !layer_stack.is_empty() {
+            pop_and_composite(&mut layer_stack, &mut layer_pool, self, &clip_stack, damage);
         }
     }
 
@@ -2205,8 +2885,15 @@ impl FrameBuffer {
         (min_x, max_x, min_y, max_y)
     }
 
-    /// Encodes the current RGBA framebuffer into a standard, spec-compliant PNG byte buffer.
+    /// Encodes the current RGBA framebuffer into a standard, spec-compliant PNG byte buffer
+    /// using fast zlib/deflate compression (level 1).
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
+        self.to_png_bytes_with_compression(1)
+    }
+
+    /// Encodes the current RGBA framebuffer into a PNG byte buffer with selectable deflate level
+    /// (`0` writes uncompressed RFC 1951 store blocks; `1..=10` compresses with `miniz_oxide`).
+    pub fn to_png_bytes_with_compression(&self, level: u8) -> Result<Vec<u8>, String> {
         if self.width == 0 || self.height == 0 {
             return Err("FrameBuffer dimensions must be non-zero to encode PNG".to_string());
         }
@@ -2236,29 +2923,34 @@ impl FrameBuffer {
         }
 
         // 4. Deflate zlib stream (RFC 1950 & RFC 1951)
-        let mut deflate_stream = Vec::new();
-        deflate_stream.push(0x78); // CMF: Deflate, 32K window
-        deflate_stream.push(0x01); // FLG: No preset dict, check bits
+        let deflate_stream = if level == 0 {
+            let mut stream = Vec::new();
+            stream.push(0x78); // CMF: Deflate, 32K window
+            stream.push(0x01); // FLG: No preset dict, check bits
 
-        const CHUNK_SIZE: usize = 65535;
-        let total = raw_scanlines.len();
-        let mut offset = 0;
-        while offset < total {
-            let chunk_len = (total - offset).min(CHUNK_SIZE);
-            let is_last = (offset + chunk_len) >= total;
-            let bfinal_btype: u8 = if is_last { 0x01 } else { 0x00 };
-            deflate_stream.push(bfinal_btype);
+            const CHUNK_SIZE: usize = 65535;
+            let total = raw_scanlines.len();
+            let mut offset = 0;
+            while offset < total {
+                let chunk_len = (total - offset).min(CHUNK_SIZE);
+                let is_last = (offset + chunk_len) >= total;
+                let bfinal_btype: u8 = if is_last { 0x01 } else { 0x00 };
+                stream.push(bfinal_btype);
 
-            let len_u16 = chunk_len as u16;
-            let nlen_u16 = !len_u16;
-            deflate_stream.extend_from_slice(&len_u16.to_le_bytes());
-            deflate_stream.extend_from_slice(&nlen_u16.to_le_bytes());
-            deflate_stream.extend_from_slice(&raw_scanlines[offset..offset + chunk_len]);
-            offset += chunk_len;
-        }
+                let len_u16 = chunk_len as u16;
+                let nlen_u16 = !len_u16;
+                stream.extend_from_slice(&len_u16.to_le_bytes());
+                stream.extend_from_slice(&nlen_u16.to_le_bytes());
+                stream.extend_from_slice(&raw_scanlines[offset..offset + chunk_len]);
+                offset += chunk_len;
+            }
 
-        let adler = adler32(&raw_scanlines);
-        deflate_stream.extend_from_slice(&adler.to_be_bytes());
+            let adler = adler32(&raw_scanlines);
+            stream.extend_from_slice(&adler.to_be_bytes());
+            stream
+        } else {
+            miniz_oxide::deflate::compress_to_vec_zlib(&raw_scanlines, level.min(10))
+        };
 
         // 5. IDAT Chunk
         write_png_chunk(&mut out, b"IDAT", &deflate_stream);
@@ -2369,35 +3061,58 @@ struct LayerState {
     buffer: FrameBuffer,
     opacity: f32,
     blend_mode: BlendMode,
+    offset_x: isize,
+    offset_y: isize,
+    passthrough: bool,
 }
 
-fn composite_layer(
+#[allow(clippy::too_many_arguments)]
+fn composite_layer_offset(
     dst: &mut FrameBuffer,
+    dst_off_x: isize,
+    dst_off_y: isize,
     src: &FrameBuffer,
+    src_off_x: isize,
+    src_off_y: isize,
     opacity: f32,
     blend_mode: BlendMode,
-    clip: Option<Rect>,
+    world_clip: Option<Rect>,
 ) {
-    if opacity <= 0.0 {
+    if opacity <= 0.0 || src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
         return;
     }
     let opacity = opacity.clamp(0.0, 1.0);
-    let (min_x, max_x, min_y, max_y) = if let Some(c) = clip {
-        dst.compute_clamped_bounds(c, None)
-    } else {
-        (0, dst.width.min(src.width), 0, dst.height.min(src.height))
-    };
+    let mut x0 = src_off_x.max(dst_off_x);
+    let mut y0 = src_off_y.max(dst_off_y);
+    let mut x1 = (src_off_x + src.width as isize).min(dst_off_x + dst.width as isize);
+    let mut y1 = (src_off_y + src.height as isize).min(dst_off_y + dst.height as isize);
+    if let Some(c) = world_clip {
+        x0 = x0.max(c.x.floor() as isize);
+        y0 = y0.max(c.y.floor() as isize);
+        x1 = x1.min(c.max_x().ceil() as isize);
+        y1 = y1.min(c.max_y().ceil() as isize);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let src_idx = (y * src.width + x) * 4;
+    let has_mask = dst.clip_mask_stack.last();
+    for wy in y0..y1 {
+        let sy = (wy - src_off_y) as usize;
+        let dy = (wy - dst_off_y) as usize;
+        let src_row = sy * src.width;
+        let dst_row = dy * dst.width;
+        for wx in x0..x1 {
+            let sx = (wx - src_off_x) as usize;
+            let src_idx = (src_row + sx) * 4;
             let src_raw_a = src.pixels[src_idx + 3] as f32 / 255.0;
             if src_raw_a <= 0.001 {
                 continue;
             }
 
-            let clip_cov = if let Some(mask) = dst.clip_mask_stack.last() {
-                mask[y * dst.width + x] as f32 / 255.0
+            let dx = (wx - dst_off_x) as usize;
+            let clip_cov = if let Some(mask) = has_mask {
+                mask[dst_row + dx] as f32 / 255.0
             } else {
                 1.0
             };
@@ -2410,7 +3125,7 @@ fn composite_layer(
             let cs_b = src.pixels[src_idx + 2] as f32 / 255.0;
             let alpha_s = (src_raw_a * opacity * clip_cov).clamp(0.0, 1.0);
 
-            let dst_idx = (y * dst.width + x) * 4;
+            let dst_idx = (dst_row + dx) * 4;
             let cb_r = dst.pixels[dst_idx] as f32 / 255.0;
             let cb_g = dst.pixels[dst_idx + 1] as f32 / 255.0;
             let cb_b = dst.pixels[dst_idx + 2] as f32 / 255.0;
@@ -2772,4 +3487,191 @@ fn decode_png_to_rgba(
     }
 
     Ok(rgba_out)
+}
+
+#[cfg(test)]
+mod blur_scratch_buffer_tests {
+    use super::*;
+    use strata_style::effects::{BackdropFilter, FilterOp};
+    use strata_style::types::BorderRadius;
+
+    #[test]
+    fn backdrop_and_filter_blur_reuse_scratch_buffers_and_ignore_them_in_eq() {
+        let make_pattern = || {
+            let mut fb = FrameBuffer::new(48, 36);
+            fb.clear(Color::rgb(10, 20, 40));
+            fb.clear_rect(Rect::new(16.0, 10.0, 16.0, 16.0), Color::rgb(255, 255, 255));
+            fb
+        };
+
+        let mut fb = make_pattern();
+        let clean = make_pattern();
+        assert_eq!(fb, clean);
+
+        let filter = BackdropFilter::new(vec![FilterOp::Blur(4.0)]);
+        fb.apply_backdrop_filter(
+            Rect::new(10.0, 6.0, 28.0, 24.0),
+            BorderRadius::all(4.0),
+            &filter,
+            None,
+        );
+        let cap_after_first = fb.blur_scratch_capacities();
+        assert!(cap_after_first.0 > 0);
+        assert!(cap_after_first.1 > 0);
+        assert!(cap_after_first.2 > 0);
+
+        // Edge pixel just outside the white square should have gained brightness from blur.
+        let edge_idx = (10 * fb.width + 15) * 4;
+        assert!(
+            fb.pixels[edge_idx] > 10,
+            "expected backdrop blur to bleed white edge, got {}",
+            fb.pixels[edge_idx]
+        );
+
+        // Repeat with same/smaller region: zero reallocation on all 3 scratch buffers.
+        fb.apply_backdrop_filter(
+            Rect::new(12.0, 8.0, 20.0, 18.0),
+            BorderRadius::all(2.0),
+            &filter,
+            None,
+        );
+        assert_eq!(fb.blur_scratch_capacities(), cap_after_first);
+
+        fb.apply_filter(Rect::new(12.0, 8.0, 20.0, 18.0), &filter);
+        assert_eq!(fb.blur_scratch_capacities(), cap_after_first);
+
+        // PartialEq must ignore scratch buffer allocations/contents.
+        let mut fb_a = make_pattern();
+        fb_a.apply_filter(Rect::new(10.0, 6.0, 28.0, 24.0), &filter);
+        let mut fb_b = make_pattern();
+        fb_b.apply_filter(Rect::new(10.0, 6.0, 28.0, 24.0), &filter);
+        fb_b.blur_work.reserve(1024);
+        assert_eq!(fb_a, fb_b);
+    }
+
+    #[test]
+    fn dirty_rect_backdrop_blur_leaves_outside_untouched_and_supports_large_radius() {
+        let mut fb = FrameBuffer::new(160, 120);
+        fb.clear(Color::rgb(15, 25, 45));
+        fb.clear_rect(Rect::new(40.0, 20.0, 40.0, 40.0), Color::rgb(255, 255, 255));
+        let before = fb.pixels.clone();
+
+        let filter = BackdropFilter::new(vec![FilterOp::Blur(24.0)]);
+        let dirty = Rect::new(30.0, 18.0, 24.0, 20.0);
+        fb.apply_backdrop_filter(
+            Rect::new(0.0, 0.0, 160.0, 120.0),
+            BorderRadius::all(0.0),
+            &filter,
+            Some(dirty),
+        );
+
+        // Inside dirty rect near the white edge must be blurred.
+        let inside_idx = (25 * fb.width + 38) * 4;
+        assert!(fb.pixels[inside_idx] > 20, "expected blur inside dirty rect");
+
+        // Strictly outside dirty rect must remain byte-for-byte identical.
+        let outside_idx = (100 * fb.width + 120) * 4;
+        assert_eq!(&fb.pixels[outside_idx..outside_idx + 4], &before[outside_idx..outside_idx + 4]);
+    }
+
+    #[test]
+    fn svg_path_mask_cache_reuses_mask_with_identical_pixels() {
+        let path = "M 2 2 L 22 2 L 22 22 L 2 22 Z";
+        let bounds = Rect::new(10.0, 10.0, 24.0, 24.0);
+        let mut fb = FrameBuffer::new(80, 60);
+        assert_eq!(fb.svg_mask_cache_len(), 0);
+        fb.draw_svg_path_with_gradients(
+            bounds,
+            path,
+            Some(Color::rgb(0, 255, 128)),
+            Some(Color::rgb(40, 120, 240)),
+            None,
+            None,
+            2.0,
+            strata_layout::StrokeLineCap::Round,
+            strata_layout::StrokeLineJoin::Round,
+            &[],
+            strata_layout::FillRule::NonZero,
+            (24.0, 24.0),
+            None,
+        );
+        let cached = fb.svg_mask_cache_len();
+        assert!(cached >= 2, "expected fill+stroke masks cached, got {cached}");
+        let px_first = fb.pixels.clone();
+
+        fb.clear(Color::rgba(0, 0, 0, 0));
+        fb.draw_svg_path_with_gradients(
+            bounds,
+            path,
+            Some(Color::rgb(0, 255, 128)),
+            Some(Color::rgb(40, 120, 240)),
+            None,
+            None,
+            2.0,
+            strata_layout::StrokeLineCap::Round,
+            strata_layout::StrokeLineJoin::Round,
+            &[],
+            strata_layout::FillRule::NonZero,
+            (24.0, 24.0),
+            None,
+        );
+        assert_eq!(fb.svg_mask_cache_len(), cached);
+        assert_eq!(fb.pixels, px_first);
+    }
+
+    #[test]
+    fn dirty_rect_push_opacity_matches_full_frame_inside_damage_and_preserves_outside() {
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 0.0, 120.0, 80.0),
+            color: Color::rgb(20, 40, 80),
+        });
+        dl.push(DrawCommand::PushClip {
+            bounds: Rect::new(10.0, 10.0, 80.0, 50.0),
+            radius: strata_style::types::BorderRadius::default(),
+        });
+        dl.push(DrawCommand::PushOpacity { alpha: 0.5 });
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(15.0, 15.0, 70.0, 40.0),
+            color: Color::rgb(240, 80, 40),
+        });
+        dl.push(DrawCommand::PopOpacity);
+        dl.push(DrawCommand::PopClip);
+
+        let mut full = FrameBuffer::new(120, 80);
+        full.execute_display_list(&dl);
+
+        let mut damaged = FrameBuffer::new(120, 80);
+        damaged.clear(Color::rgb(0, 255, 0));
+        let before = damaged.pixels.clone();
+        let dirty = Rect::new(20.0, 20.0, 30.0, 20.0);
+        damaged.execute_display_list_damaged(&dl, dirty);
+
+        for y in 20..40 {
+            for x in 20..50 {
+                let i = (y * 120 + x) * 4;
+                assert_eq!(&damaged.pixels[i..i + 4], &full.pixels[i..i + 4], "mismatch at ({x},{y})");
+            }
+        }
+        let out_i = (5 * 120 + 5) * 4;
+        assert_eq!(&damaged.pixels[out_i..out_i + 4], &before[out_i..out_i + 4]);
+    }
+
+    #[test]
+    fn png_deflate_compression_round_trips_and_shrinks_output() {
+        let mut fb = FrameBuffer::new(256, 256);
+        fb.clear(Color::rgb(24, 30, 42));
+        fb.clear_rect(Rect::new(32.0, 48.0, 192.0, 160.0), Color::rgb(56, 189, 248));
+
+        let raw = fb.to_png_bytes_with_compression(0).expect("uncompressed png");
+        let cmp = fb.to_png_bytes().expect("compressed png");
+        assert!(
+            cmp.len() * 5 < raw.len(),
+            "expected compressed PNG ({}) to be >5x smaller than uncompressed ({})",
+            cmp.len(),
+            raw.len()
+        );
+        let decoded = decode_png_to_rgba(&cmp, 256, 256).expect("decode compressed png");
+        assert_eq!(decoded, fb.pixels);
+    }
 }

@@ -414,13 +414,13 @@ fn test_window_config_backdrop_blur_mode_builder() {
     let default_cfg = strata_platform::WindowConfig::default();
     assert_eq!(
         default_cfg.backdrop_blur_mode,
-        strata_platform::BackdropBlurMode::ExactPerPanel
-    );
-    let shared_cfg = default_cfg
-        .with_backdrop_blur_mode(strata_platform::BackdropBlurMode::SharedQuarterRes);
-    assert_eq!(
-        shared_cfg.backdrop_blur_mode,
         strata_platform::BackdropBlurMode::SharedQuarterRes
+    );
+    let exact_cfg =
+        default_cfg.with_backdrop_blur_mode(strata_platform::BackdropBlurMode::ExactPerPanel);
+    assert_eq!(
+        exact_cfg.backdrop_blur_mode,
+        strata_platform::BackdropBlurMode::ExactPerPanel
     );
 }
 
@@ -508,14 +508,30 @@ fn test_hybrid_shared_quarter_res_backdrop_blur_over_3d_scene_and_cache_invalida
     assert_eq!(presenter.last_frame_submit_count(), 1);
     assert_eq!(presenter.backdrop_blur_cache_stats(), (1, 1));
 
-    // Frame 3: 3D scene background changes -> cache MISS (1, 2), single submit, blurred pixels update
+    // Frame 2b: incremental damage strictly in a foreground panel overlay -> cache HIT (2, 1)
+    let dl2b = build_dl(Color::rgb(240, 220, 60));
+    let _ = presenter
+        .render_display_list_offscreen_bgra(
+            &dl2b,
+            160,
+            120,
+            1.0,
+            Some(Rect::new(12.0, 12.0, 8.0, 8.0)),
+            [0.0, 0.0, 0.0, 1.0],
+            true,
+        )
+        .expect("frame 2b hybrid shared backdrop blur hit with incremental damage");
+    assert_eq!(presenter.last_frame_submit_count(), 1);
+    assert_eq!(presenter.backdrop_blur_cache_stats(), (2, 1));
+
+    // Frame 3: 3D scene background changes -> cache MISS (2, 2), single submit, blurred pixels update
     cam.background = Background3D::Solid(Color::rgb(220, 150, 20));
     retained.update_camera(cam);
     let (_, px3) = presenter
         .render_display_list_offscreen_bgra(&dl2, 160, 120, 1.0, None, [0.0, 0.0, 0.0, 1.0], true)
         .expect("frame 3 hybrid shared backdrop blur invalidation");
     assert_eq!(presenter.last_frame_submit_count(), 1);
-    assert_eq!(presenter.backdrop_blur_cache_stats(), (1, 2));
+    assert_eq!(presenter.backdrop_blur_cache_stats(), (2, 2));
     // BGRA: red channel (idx + 2) now dominates over blue channel (idx + 0)
     assert!(
         px3[sample_idx + 2] > 160 && px3[sample_idx + 2] > px3[sample_idx] + 80,

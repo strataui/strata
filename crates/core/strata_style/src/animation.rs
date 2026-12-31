@@ -738,6 +738,13 @@ impl AnimationManager {
     }
 
     /// Returns true if there are any active running or forward-filling keyframe animations.
+    #[inline]
+    pub fn has_node_animations(&self, node_id: u64) -> bool {
+        self.node_animations
+            .get(&node_id)
+            .is_some_and(|v| !v.is_empty())
+    }
+
     pub fn has_active_animations(&self) -> bool {
         self.node_animations
             .values()

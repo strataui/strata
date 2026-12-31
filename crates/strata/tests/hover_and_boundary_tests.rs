@@ -392,6 +392,61 @@ fn hover_tooltip_adds_width_slack_and_expands_box_height_on_wrap() {
 }
 
 #[test]
+fn short_multi_word_tooltip_stays_single_line_inside_background() {
+    let view = View::new(NodeBlueprint::element(
+        Tag::Div,
+        "w-[640px] h-[200px]",
+        Vec::new(),
+        Vec::new(),
+    ));
+    let mut rt = AppRuntime::new(view, 640.0, 200.0, 1.0);
+    rt.hover_tooltip_visible = true;
+    rt.hover_tooltip_anchor = (40.0, 40.0);
+    let label = "Vertical Z-Translate (Z)";
+    rt.hover_tooltip_text = Some(label.to_string());
+    let style = rt.hover_tooltip_style;
+    rt.display_list.clear();
+    rt.render_hover_tooltip();
+
+    let mut box_w = 0.0_f32;
+    let mut text_bw = None;
+    for cmd in &rt.display_list.commands {
+        match cmd {
+            strata_render::compositor::DrawCommand::DrawRoundedRect { bounds, .. } => {
+                box_w = bounds.width;
+            }
+            strata_render::compositor::DrawCommand::DrawText { bounds_width, .. } => {
+                text_bw = *bounds_width;
+            }
+            _ => {}
+        }
+    }
+    let scale = (style.font_size.max(6.0) / 16.0).max(0.65);
+    let cpu_w: f32 = label
+        .chars()
+        .map(|ch| strata_render::font::proportional_glyph_advance(ch, scale))
+        .sum();
+    let (lines, _) = strata_render::compositor::layout_draw_text_lines(
+        label,
+        text_bw,
+        None,
+        style.font_size.max(6.0),
+        style.line_height.max(1.0),
+        strata_style::TextAlign::Left,
+        |ch| strata_render::font::proportional_glyph_advance(ch, scale),
+    );
+    assert_eq!(
+        lines.len(),
+        1,
+        "short tooltip {label:?} must not wrap trailing token onto a second line (got {lines:?})"
+    );
+    assert!(
+        box_w >= cpu_w + style.padding_x * 2.0,
+        "tooltip background width ({box_w}) must enclose rendered text width ({cpu_w}) + padding"
+    );
+}
+
+#[test]
 fn double_click_cancels_pending_click_and_does_not_click_replacement_element() {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -475,6 +530,65 @@ fn double_click_cancels_pending_click_and_does_not_click_replacement_element() {
         b_click_count.get(),
         0,
         "MouseUp after DoubleClick must not fire spurious onclick on replacement #item-b"
+    );
+}
+
+#[test]
+fn unhandled_double_click_preserves_pending_click_for_single_click_controls() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let click_count = Rc::new(Cell::new(0usize));
+    let make_view = {
+        let click_count = Rc::clone(&click_count);
+        move || {
+            let clk = Rc::clone(&click_count);
+            View::new(NodeBlueprint::element(
+                Tag::Div,
+                "w-[200px] h-[60px]",
+                vec![
+                    Attribute::property("id", "checkbox"),
+                    Attribute::event_listener(EventType::Click, move |_| {
+                        clk.set(clk.get() + 1);
+                    }),
+                ],
+                vec![NodeBlueprint::text("Toggle")],
+            ))
+        }
+    };
+
+    let mut rt = AppRuntime::from_root(&make_view, 200.0, 60.0, 1.0);
+    let left = strata_platform::MouseButton::Left;
+    let down = || strata_platform::PlatformEvent::MouseDown {
+        x: 50.0,
+        y: 25.0,
+        button: left,
+    };
+    let up = || strata_platform::PlatformEvent::MouseUp {
+        x: 50.0,
+        y: 25.0,
+        button: left,
+    };
+
+    // Click 1
+    rt.step_event(&down());
+    rt.step_event(&up());
+    // Click 2 (native DoubleClick arrives on the second press; nothing handles it)
+    rt.step_event(&down());
+    rt.step_event(&strata_platform::PlatformEvent::DoubleClick {
+        x: 50.0,
+        y: 25.0,
+        button: left,
+    });
+    rt.step_event(&up());
+    // Click 3
+    rt.step_event(&down());
+    rt.step_event(&up());
+
+    assert_eq!(
+        click_count.get(),
+        3,
+        "unhandled DoubleClick must not swallow the second onclick"
     );
 }
 

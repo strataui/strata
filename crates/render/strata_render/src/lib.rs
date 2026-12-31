@@ -61,7 +61,8 @@ pub use canvas2d::{
     CanvasTextBaseline, CanvasTextMetrics, IntoRoundRectRadii, Transform2D,
 };
 pub use compositor::{
-    Canvas2DPaintSlot, Compositor, DamageTracker, DisplayList, DrawCommand, PortalPaintSlot,
+    Canvas2DPaintSlot, Compositor, DamageTracker, DisplayList, DrawCommand, NodePaintSlot,
+    PortalPaintSlot,
 };
 pub use custom_shader::{
     CustomShaderPipeline, FaceCullMode, GpuRenderCallback, GpuRenderContext, GpuSurfaceCallback,
@@ -101,9 +102,9 @@ pub use orbit_controls::{OrbitControls, OrbitInteractionMode, OrbitUpAxis};
 pub use pdf::{export_display_list_to_pdf, PdfExportOptions, PdfPageSize};
 pub use rasterizer::{sd_rounded_rect, sdf_coverage, FrameBuffer, Rasterizer};
 pub use scene3d::{
-    Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, OffscreenRasterizerHook,
-    OffscreenRenderOptions, OffscreenRgbaImage, RetainedLineBatch, RetainedLineVertex,
-    RetainedScene3D, Scene3D, Transform3D,
+    AlphaMode3D, Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, OffscreenRasterizerHook,
+    OffscreenRenderOptions, OffscreenRgbaImage, RetainedGeoInstance, RetainedLineBatch,
+    RetainedLineVertex, RetainedScene3D, Scene3D, Transform3D,
 };
 pub use shared_target::{render_hybrid_frame, SharedRenderTarget};
 pub use shm_compositor::{

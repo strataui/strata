@@ -156,12 +156,10 @@ impl CapturedSurfaceBuffer {
             return Ok(buf);
         }
 
-        let fb = strata_render::FrameBuffer {
-            width: self.width as usize,
-            height: self.height as usize,
-            pixels: self.pixels,
-            clip_mask_stack: Vec::new(),
-        };
+        let mut fb = strata_render::FrameBuffer::new(0, 0);
+        fb.width = self.width as usize;
+        fb.height = self.height as usize;
+        fb.pixels = self.pixels;
         fb.to_png_bytes()
     }
 }

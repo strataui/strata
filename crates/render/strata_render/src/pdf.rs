@@ -850,6 +850,50 @@ fn emit_canvas2d_pdf_commands(
                 }
             }
             CanvasCommand::ClearRect { .. } => {}
+            CanvasCommand::FillGradientRect {
+                bounds: r, stops, ..
+            } => {
+                if stops.is_empty() || r.width <= 0.0 || r.height <= 0.0 {
+                    continue;
+                }
+                let bands = 16usize;
+                let bw = r.width / bands as f32;
+                let sample = |t: f32| -> Color {
+                    if t <= stops[0].0 {
+                        return stops[0].1;
+                    }
+                    for pair in stops.windows(2) {
+                        if t <= pair[1].0 {
+                            let span = (pair[1].0 - pair[0].0).max(1e-6);
+                            let u = ((t - pair[0].0) / span).clamp(0.0, 1.0);
+                            return Color::from_f32(
+                                pair[0].1.r() + (pair[1].1.r() - pair[0].1.r()) * u,
+                                pair[0].1.g() + (pair[1].1.g() - pair[0].1.g()) * u,
+                                pair[0].1.b() + (pair[1].1.b() - pair[0].1.b()) * u,
+                                pair[0].1.a() + (pair[1].1.a() - pair[0].1.a()) * u,
+                            );
+                        }
+                    }
+                    stops.last().unwrap().1
+                };
+                for i in 0..bands {
+                    let t = (i as f32 + 0.5) / bands as f32;
+                    let col = sample(t);
+                    if col.a == 0 {
+                        continue;
+                    }
+                    emit_alpha_state(out, ext_gstates, alpha_f(col.a));
+                    emit_fill_rgb(out, col);
+                    let _ = writeln!(
+                        out,
+                        "{:.3} {:.3} {:.3} {:.3} re f",
+                        ox + r.x + i as f32 * bw,
+                        flip_y(oy + r.y + r.height),
+                        bw + 0.1,
+                        r.height
+                    );
+                }
+            }
             CanvasCommand::FillRect { bounds: r, color } => {
                 if color.a == 0 || r.width <= 0.0 || r.height <= 0.0 {
                     continue;

@@ -115,6 +115,7 @@ struct CachedScene3DTarget {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+    blit_bg: wgpu::BindGroup,
     cache_key: u64,
 }
 
@@ -314,10 +315,9 @@ impl WgpuWindowPresenter {
             present_mode: selected_mode,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: if selected_mode == wgpu::PresentMode::Mailbox {
-                3
-            } else {
-                2
+            desired_maximum_frame_latency: match selected_mode {
+                wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync => 1,
+                _ => 3,
             },
         };
         surface.configure(&device, &cfg);
@@ -361,9 +361,8 @@ impl WgpuWindowPresenter {
         }
         cfg.present_mode = new_mode;
         cfg.desired_maximum_frame_latency = match new_mode {
-            wgpu::PresentMode::Mailbox => 3,
             wgpu::PresentMode::Immediate | wgpu::PresentMode::AutoNoVsync => 1,
-            _ => 2,
+            _ => 3,
         };
         surface.configure(self.renderer.device(), cfg);
         true
@@ -477,6 +476,7 @@ impl WgpuWindowPresenter {
                 });
             let view = texture.create_view(&Default::default());
             let bind_group = self.renderer.create_overlay_bind_group(&view);
+            let blit_bg = self.renderer_2d.create_blit_bind_group(&view);
             self.scene3d_cache = Some(CachedScene3DTarget {
                 width: w,
                 height: h,
@@ -484,6 +484,7 @@ impl WgpuWindowPresenter {
                 _texture: texture,
                 view,
                 bind_group,
+                blit_bg,
                 cache_key: 0,
             });
         }
@@ -1063,10 +1064,8 @@ impl WgpuWindowPresenter {
         clear_color: [f32; 4],
         damage: Option<Rect>,
         effective_blur_px: f32,
+        overlay_only_reuse_3d: bool,
     ) -> Option<u64> {
-        if damage.is_some() {
-            return None;
-        }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let base_2d = Wgpu2DRenderer::hash_2d_items_prefix(
@@ -1086,9 +1085,10 @@ impl WgpuWindowPresenter {
         for item in &frame.items[..end] {
             match item {
                 HardwareRenderItem::Viewport3D { bounds, scene } => {
-                    if scene
-                        .retained_handle()
-                        .is_some_and(|rh| rh.gpu_extensions_animating())
+                    if !overlay_only_reuse_3d
+                        && scene
+                            .retained_handle()
+                            .is_some_and(|rh| rh.gpu_extensions_animating())
                     {
                         return None;
                     }
@@ -1120,6 +1120,7 @@ impl WgpuWindowPresenter {
         dpr: f32,
         clear_color: [f32; 4],
         damage: Option<Rect>,
+        overlay_only_reuse_3d: bool,
     ) {
         self.render_hybrid_frame_internal(
             frame,
@@ -1133,6 +1134,7 @@ impl WgpuWindowPresenter {
             clear_color,
             damage,
             false,
+            overlay_only_reuse_3d,
         );
     }
 
@@ -1150,6 +1152,7 @@ impl WgpuWindowPresenter {
         clear_color: [f32; 4],
         damage: Option<Rect>,
         copy_to_display_readback: bool,
+        overlay_only_reuse_3d: bool,
     ) {
         let w = target_w.max(1);
         let h = target_h.max(1);
@@ -1187,7 +1190,7 @@ impl WgpuWindowPresenter {
         } else {
             0.0
         };
-        let mut cache_key = first_blurred_idx.and_then(|first_idx| {
+        let prefix_key = first_blurred_idx.and_then(|first_idx| {
             Self::compute_hybrid_backdrop_cache_key(
                 frame,
                 first_idx,
@@ -1199,8 +1202,21 @@ impl WgpuWindowPresenter {
                 clear_color,
                 damage,
                 effective_blur_px,
+                overlay_only_reuse_3d,
             )
         });
+        let mut cache_key = if damage.is_none() {
+            prefix_key
+        } else {
+            prefix_key.filter(|&k| self.renderer_2d.has_matching_shared_backdrop_cache(k, w, h))
+        };
+
+        let viewport_3d_count = frame
+            .items
+            .iter()
+            .filter(|it| matches!(it, HardwareRenderItem::Viewport3D { .. }))
+            .count();
+        let color_fmt = self.renderer_2d.color_format();
 
         let mut encoder =
             self.renderer_2d
@@ -1242,18 +1258,6 @@ impl WgpuWindowPresenter {
                     has_drawn = true;
                 }
                 HardwareRenderItem::Viewport3D { bounds, scene } => {
-                    // Flush only if a prior Viewport3D already wrote to Wgpu3DRenderer's shared
-                    // camera/instance uniform buffers in this encoder.
-                    if recorded_3d_in_encoder {
-                        self.renderer_2d.queue().submit(Some(encoder.finish()));
-                        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
-                        submit_count += 1;
-                        encoder = self.renderer_2d.device().create_command_encoder(
-                            &wgpu::CommandEncoderDescriptor {
-                                label: Some("strata_hybrid_frame_encoder_cont"),
-                            },
-                        );
-                    }
                     let vp = [
                         bounds.x * sx,
                         bounds.y * sy,
@@ -1264,46 +1268,139 @@ impl WgpuWindowPresenter {
                         && bounds.y <= 0.5
                         && (bounds.x + bounds.width) >= logical_w - 0.5
                         && (bounds.y + bounds.height) >= logical_h - 0.5;
-                    if !has_drawn && !covers_full_surface {
-                        self.renderer_2d.record_batch_slice_to_view(
-                            &mut encoder,
-                            frame,
-                            0..0,
-                            active_view,
+                    let animated_extensions = scene
+                        .retained_handle()
+                        .is_some_and(|h| h.gpu_extensions_animating());
+                    let use_scene3d_cache =
+                        viewport_3d_count == 1 && (!animated_extensions || overlay_only_reuse_3d);
+
+                    if use_scene3d_cache {
+                        let key = compute_viewports_3d_cache_key(
+                            &[(vp, scene.as_ref())],
                             w,
                             h,
-                            logical_w,
-                            logical_h,
-                            Some(clear_color),
-                            damage,
+                            color_fmt,
                         );
+                        let cache_hit = self.scene3d_cache.as_ref().is_some_and(|c| {
+                            c.width == w && c.height == h && c.format == color_fmt && c.cache_key == key
+                        });
+                        if cache_hit {
+                            self.scene3d_cache_hits += 1;
+                        } else {
+                            self.scene3d_cache_misses += 1;
+                            self.ensure_scene3d_cache(w, h, color_fmt);
+                            if let Some(ref mut cache) = self.scene3d_cache {
+                                let ts = self.renderer.record_scene_and_overlay_to_view(
+                                    &mut encoder,
+                                    scene,
+                                    &cache.view,
+                                    w,
+                                    h,
+                                    Some(vp),
+                                    false,
+                                    None,
+                                );
+                                pending_ts_slot = ts;
+                                recorded_3d_in_encoder = true;
+                                cache.cache_key = key;
+                            }
+                        }
+                        if !has_drawn && !covers_full_surface {
+                            self.renderer_2d.record_batch_slice_to_view(
+                                &mut encoder,
+                                frame,
+                                0..0,
+                                active_view,
+                                w,
+                                h,
+                                logical_w,
+                                logical_h,
+                                Some(clear_color),
+                                damage,
+                            );
+                            has_drawn = true;
+                        }
+                        if let Some(ref cache) = self.scene3d_cache {
+                            let sc_x0 = (vp[0].floor().max(0.0) as u32).min(w);
+                            let sc_y0 = (vp[1].floor().max(0.0) as u32).min(h);
+                            let sc_x1 = ((vp[0] + vp[2]).ceil().max(0.0) as u32).min(w);
+                            let sc_y1 = ((vp[1] + vp[3]).ceil().max(0.0) as u32).min(h);
+                            let scissor = [
+                                sc_x0,
+                                sc_y0,
+                                sc_x1.saturating_sub(sc_x0),
+                                sc_y1.saturating_sub(sc_y0),
+                            ];
+                            let clear = if !has_drawn { Some(clear_color) } else { None };
+                            self.renderer_2d.record_blit_texture_to_view_scissored(
+                                &mut encoder,
+                                &cache.blit_bg,
+                                active_view,
+                                clear,
+                                scissor,
+                            );
+                        }
+                        has_drawn = true;
+                    } else {
+                        self.scene3d_cache_misses += 1;
+                        if animated_extensions && !overlay_only_reuse_3d {
+                            if let Some(ref mut cache) = self.scene3d_cache {
+                                cache.cache_key = 0;
+                            }
+                        }
+                        // Flush only if a prior Viewport3D already wrote to Wgpu3DRenderer's shared
+                        // camera/instance uniform buffers in this encoder.
+                        if recorded_3d_in_encoder {
+                            self.renderer_2d.queue().submit(Some(encoder.finish()));
+                            self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                            submit_count += 1;
+                            encoder = self.renderer_2d.device().create_command_encoder(
+                                &wgpu::CommandEncoderDescriptor {
+                                    label: Some("strata_hybrid_frame_encoder_cont"),
+                                },
+                            );
+                        }
+                        if !has_drawn && !covers_full_surface {
+                            self.renderer_2d.record_batch_slice_to_view(
+                                &mut encoder,
+                                frame,
+                                0..0,
+                                active_view,
+                                w,
+                                h,
+                                logical_w,
+                                logical_h,
+                                Some(clear_color),
+                                damage,
+                            );
+                            has_drawn = true;
+                        }
+                        let ts = if !has_drawn {
+                            self.renderer.record_scene_and_overlay_to_view(
+                                &mut encoder,
+                                scene,
+                                active_view,
+                                w,
+                                h,
+                                Some(vp),
+                                false,
+                                None,
+                            )
+                        } else {
+                            self.renderer.record_scene_preserving_color_to_view(
+                                &mut encoder,
+                                scene,
+                                active_view,
+                                w,
+                                h,
+                                Some(vp),
+                                false,
+                            )
+                        };
+                        pending_ts_slot = ts;
+                        recorded_3d_in_encoder = true;
                         has_drawn = true;
                     }
-                    let ts = if !has_drawn {
-                        self.renderer.record_scene_and_overlay_to_view(
-                            &mut encoder,
-                            scene,
-                            active_view,
-                            w,
-                            h,
-                            Some(vp),
-                            false,
-                            None,
-                        )
-                    } else {
-                        self.renderer.record_scene_preserving_color_to_view(
-                            &mut encoder,
-                            scene,
-                            active_view,
-                            w,
-                            h,
-                            Some(vp),
-                            false,
-                        )
-                    };
-                    pending_ts_slot = ts;
-                    recorded_3d_in_encoder = true;
-                    has_drawn = true;
                     // If a later 3D viewport renders after an earlier backdrop layer, rebuild
                     // the shared blur snapshot for panels above this viewport.
                     if shared_pyramid_ready {
@@ -1349,6 +1446,16 @@ impl WgpuWindowPresenter {
                     filter,
                     clip_rect,
                 } => {
+                    let effective_clip = match damage {
+                        Some(d) => match clip_rect.intersect(d) {
+                            Some(r) => r,
+                            None => {
+                                idx += 1;
+                                continue;
+                            }
+                        },
+                        None => *clip_rect,
+                    };
                     if !has_drawn {
                         self.renderer_2d.record_batch_slice_to_view(
                             &mut encoder,
@@ -1391,7 +1498,7 @@ impl WgpuWindowPresenter {
                                 *bounds,
                                 *radius,
                                 filter,
-                                *clip_rect,
+                                effective_clip,
                             );
                         } else {
                             self.renderer_2d.record_backdrop_filter_to_target(
@@ -1405,7 +1512,7 @@ impl WgpuWindowPresenter {
                                 *bounds,
                                 *radius,
                                 filter,
-                                *clip_rect,
+                                effective_clip,
                             );
                         }
                     }
@@ -1509,6 +1616,39 @@ impl WgpuWindowPresenter {
         ),
         String,
     > {
+        self.present_display_list_to_surface_with_hint_timed(
+            list,
+            logical_width,
+            logical_height,
+            dpr,
+            damage,
+            clear_color,
+            false,
+        )
+    }
+
+    /// Presents an entire `DisplayList` onto the swapchain with an `overlay_only_reuse_3d` hint
+    /// so pure-2D hover/transition/scroll/portal updates reuse both the cached 3D target and the
+    /// `SharedQuarterRes` backdrop blur pyramid in a single GPU pass (R3/R6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_display_list_to_surface_with_hint_timed(
+        &mut self,
+        list: &DisplayList,
+        logical_width: f32,
+        logical_height: f32,
+        dpr: f32,
+        damage: Option<Rect>,
+        clear_color: [f32; 4],
+        overlay_only_reuse_3d: bool,
+    ) -> Result<
+        (
+            GpuBatchSummary,
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+        ),
+        String,
+    > {
         let Some(ref surface) = self.surface else {
             return Err("no active wgpu swapchain surface".to_string());
         };
@@ -1555,6 +1695,7 @@ impl WgpuWindowPresenter {
             dpr,
             clear_color,
             damage,
+            overlay_only_reuse_3d,
         );
         let wgpu_submit_dur = t_sub0.elapsed();
         let t_pres0 = std::time::Instant::now();
@@ -1641,6 +1782,7 @@ impl WgpuWindowPresenter {
             cached.dpr,
             cached.clear_color,
             None,
+            false,
         );
         let wgpu_submit_dur = t_sub0.elapsed();
         let t_pres0 = std::time::Instant::now();
@@ -1760,6 +1902,7 @@ impl WgpuWindowPresenter {
             clear_color,
             damage,
             readback,
+            false,
         );
 
         let dev = self.renderer_2d.device();

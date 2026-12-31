@@ -2135,7 +2135,31 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                 filter,
             } => {
                 if !punch_viewport_hole {
-                    cairo_apply_backdrop_filter(cr, bounds, *radius, filter);
+                    let should_run = match dirty_tiles {
+                        Some((bits, cols, rows)) => {
+                            let (sx1, sy1, sx2, sy2) = if transform_stack.len() > 1 {
+                                transform_paint_rect(
+                                    transform_stack.last().unwrap(),
+                                    bounds.x as f64,
+                                    bounds.y as f64,
+                                    (bounds.x + bounds.width) as f64,
+                                    (bounds.y + bounds.height) as f64,
+                                )
+                            } else {
+                                (
+                                    bounds.x as f64,
+                                    bounds.y as f64,
+                                    (bounds.x + bounds.width) as f64,
+                                    (bounds.y + bounds.height) as f64,
+                                )
+                            };
+                            rect_overlaps_dirty_tiles(sx1, sy1, sx2, sy2, bits, cols, rows)
+                        }
+                        None => true,
+                    };
+                    if should_run {
+                        cairo_apply_backdrop_filter(cr, bounds, *radius, filter);
+                    }
                 }
             }
             DrawCommand::PopBackdropFilter => {}
@@ -2583,6 +2607,40 @@ fn render_display_list_to_cairo_with_dirty_tiles(
                             strata_render::canvas2d::CanvasCommand::ClipPath { verbs } => {
                                 emit_canvas_verbs(cr, verbs);
                                 cr.clip();
+                            }
+                            strata_render::canvas2d::CanvasCommand::FillGradientRect {
+                                bounds: rb,
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                stops,
+                            } => {
+                                if !stops.is_empty() && rb.width > 0.0 && rb.height > 0.0 {
+                                    let grad = cairo::LinearGradient::new(
+                                        *x0 as f64,
+                                        *y0 as f64,
+                                        *x1 as f64,
+                                        *y1 as f64,
+                                    );
+                                    for &(off, col) in stops {
+                                        grad.add_color_stop_rgba(
+                                            off.clamp(0.0, 1.0) as f64,
+                                            col.r() as f64,
+                                            col.g() as f64,
+                                            col.b() as f64,
+                                            col.a() as f64,
+                                        );
+                                    }
+                                    let _ = cr.set_source(&grad);
+                                    cr.rectangle(
+                                        rb.x as f64,
+                                        rb.y as f64,
+                                        rb.width as f64,
+                                        rb.height as f64,
+                                    );
+                                    let _ = cr.fill();
+                                }
                             }
                             strata_render::canvas2d::CanvasCommand::FillRect {
                                 bounds: rb,
@@ -3959,7 +4017,7 @@ thread_local! {
     static NEXT_PHYSICAL_KEY_EVENT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static ACTIVE_MSAA_SAMPLES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
     static ACTIVE_BACKDROP_BLUR_MODE: std::cell::Cell<strata_render::BackdropBlurMode> =
-        const { std::cell::Cell::new(strata_render::BackdropBlurMode::ExactPerPanel) };
+        const { std::cell::Cell::new(strata_render::BackdropBlurMode::SharedQuarterRes) };
     static GPU_2D_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_OVERLAY_DAMAGE: std::cell::RefCell<Option<(Vec<strata_layout::Rect>, bool)>> =
         const { std::cell::RefCell::new(None) };
@@ -4150,6 +4208,7 @@ mod gtk_gpu_x11 {
         dirty_upload_rects: Vec<(u32, u32, u32, u32)>,
         upload_scratch: Vec<u8>,
         last_viewports: Vec<([f32; 4], Arc<Scene3D>)>,
+        last_mcp_cursor_rect: Option<strata_layout::Rect>,
     }
 
     impl GtkGpuSurfaceState {
@@ -4196,6 +4255,7 @@ mod gtk_gpu_x11 {
             self.tile_rows = 0;
             self.last_tile_hashes.clear();
             self.last_viewports.clear();
+            self.last_mcp_cursor_rect = None;
         }
 
         fn destroy(self) {
@@ -4561,6 +4621,26 @@ mod gtk_gpu_x11 {
                 };
                 for c in commands {
                     match c {
+                        CanvasCommand::FillGradientRect {
+                            bounds,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            stops,
+                        } => {
+                            h_acc.push_u64(0x110);
+                            push_rect(&mut h_acc, bounds);
+                            h_acc.push_u64(x0.to_bits() as u64);
+                            h_acc.push_u64(y0.to_bits() as u64);
+                            h_acc.push_u64(x1.to_bits() as u64);
+                            h_acc.push_u64(y1.to_bits() as u64);
+                            h_acc.push_u64(stops.len() as u64);
+                            for &(off, col) in stops {
+                                h_acc.push_u64(off.to_bits() as u64);
+                                h_acc.push_u64(rgba_to_u64(col));
+                            }
+                        }
                         CanvasCommand::FillRect { bounds, color } => {
                             h_acc.push_u64(0x101);
                             push_rect(&mut h_acc, bounds);
@@ -4702,7 +4782,19 @@ mod gtk_gpu_x11 {
                     }
                 }
             }
-            DrawCommand::PushBackdropFilter { .. } | DrawCommand::PopBackdropFilter => {}
+            DrawCommand::PushBackdropFilter {
+                bounds,
+                radius,
+                filter,
+            } => {
+                h_acc.push_u64(0xBF);
+                push_rect(&mut h_acc, bounds);
+                push_radius(&mut h_acc, radius);
+                let _ = write!(h_acc, "{:?}", filter);
+            }
+            DrawCommand::PopBackdropFilter => {
+                h_acc.push_u64(0xBF01);
+            }
             other => {
                 let _ = write!(h_acc, "{:?}", other);
             }
@@ -5121,6 +5213,7 @@ mod gtk_gpu_x11 {
             dirty_upload_rects: Vec::new(),
             upload_scratch: Vec::new(),
             last_viewports: Vec::new(),
+            last_mcp_cursor_rect: None,
         })
     }
 
@@ -5611,6 +5704,145 @@ mod gtk_gpu_x11 {
         dirty_tiles_count
     }
 
+    /// Expands any dirty 64x64 tiles overlapping a `PushBackdropFilter` region (within `3 * blur_radius`)
+    /// so blurred panels sample freshly painted unblurred source pixels with zero tile-edge seams,
+    /// while leaving untouched panels and off-panel hovers strictly isolated to their dirty tiles (R6).
+    pub(super) fn expand_dirty_tiles_for_backdrop_filters(
+        list: &DisplayList,
+        punch_viewport_hole: bool,
+        w: u32,
+        h: u32,
+        cols: usize,
+        rows: usize,
+        dirty_tile_bits: &mut Vec<u64>,
+        dirty_upload_rects: &mut Vec<(u32, u32, u32, u32)>,
+        initial_dirty_count: usize,
+    ) -> usize {
+        if punch_viewport_hole || initial_dirty_count == 0 || cols == 0 || rows == 0 {
+            return initial_dirty_count;
+        }
+        let wf = w as f32;
+        let hf = h as f32;
+        let mut expanded_any = false;
+        let mut transform_stack: Vec<strata_primitives::geom::Matrix4x4> =
+            vec![strata_primitives::geom::Matrix4x4::identity()];
+
+        for cmd in list.commands() {
+            match cmd {
+                DrawCommand::PushTransform { matrix } => {
+                    let cur = transform_stack.last().copied().unwrap_or_default();
+                    transform_stack.push(cur.multiply(matrix));
+                }
+                DrawCommand::PopTransform => {
+                    if transform_stack.len() > 1 {
+                        transform_stack.pop();
+                    }
+                }
+                DrawCommand::PushBackdropFilter { bounds, filter, .. } => {
+                    if filter.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+                        continue;
+                    }
+                    let max_blur = filter.operations.iter().fold(0.0_f32, |acc, op| match op {
+                        strata_style::effects::FilterOp::Blur(r) if r.is_finite() => acc.max(*r),
+                        _ => acc,
+                    });
+                    let pad = (max_blur * 3.0).ceil().clamp(4.0, 192.0);
+                    let (bx1, by1, bx2, by2) = if transform_stack.len() > 1 {
+                        let (tx1, ty1, tx2, ty2) = super::transform_paint_rect(
+                            transform_stack.last().unwrap(),
+                            bounds.x as f64,
+                            bounds.y as f64,
+                            (bounds.x + bounds.width) as f64,
+                            (bounds.y + bounds.height) as f64,
+                        );
+                        (tx1 as f32, ty1 as f32, tx2 as f32, ty2 as f32)
+                    } else {
+                        (
+                            bounds.x,
+                            bounds.y,
+                            bounds.x + bounds.width,
+                            bounds.y + bounds.height,
+                        )
+                    };
+                    let rx1 = (bx1 - pad).max(0.0);
+                    let ry1 = (by1 - pad).max(0.0);
+                    let rx2 = (bx2 + pad).min(wf);
+                    let ry2 = (by2 + pad).min(hf);
+                    if rx2 <= rx1 || ry2 <= ry1 {
+                        continue;
+                    }
+                    let c0 = ((rx1.floor() as usize) >> 6).min(cols - 1);
+                    let r0 = ((ry1.floor() as usize) >> 6).min(rows - 1);
+                    let c1 = (((rx2.ceil().max(1.0) as usize) - 1) >> 6).min(cols - 1);
+                    let r1 = (((ry2.ceil().max(1.0) as usize) - 1) >> 6).min(rows - 1);
+                    let mut overlaps_dirty = false;
+                    'probe: for r in r0..=r1 {
+                        let row_off = r * cols;
+                        for c in c0..=c1 {
+                            let idx = row_off + c;
+                            if (dirty_tile_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                                overlaps_dirty = true;
+                                break 'probe;
+                            }
+                        }
+                    }
+                    if overlaps_dirty {
+                        for r in r0..=r1 {
+                            let row_off = r * cols;
+                            for c in c0..=c1 {
+                                let idx = row_off + c;
+                                let mask = 1u64 << (idx & 63);
+                                if (dirty_tile_bits[idx >> 6] & mask) == 0 {
+                                    dirty_tile_bits[idx >> 6] |= mask;
+                                    expanded_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !expanded_any {
+            return initial_dirty_count;
+        }
+        dirty_upload_rects.clear();
+        let mut dirty_tiles_count = 0usize;
+        for r in 0..rows {
+            let row_off = r * cols;
+            let mut c = 0usize;
+            while c < cols {
+                let idx = row_off + c;
+                if (dirty_tile_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                    c += 1;
+                    continue;
+                }
+                let c_start = c;
+                while c < cols {
+                    let bit_idx = row_off + c;
+                    if (dirty_tile_bits[bit_idx >> 6] & (1u64 << (bit_idx & 63))) == 0 {
+                        break;
+                    }
+                    dirty_tiles_count += 1;
+                    c += 1;
+                }
+                let rx = (c_start * OVERLAY_TILE_PX) as u32;
+                let ry = (r * OVERLAY_TILE_PX) as u32;
+                let rw = ((c * OVERLAY_TILE_PX) as u32).min(w) - rx;
+                let rh = (((r + 1) * OVERLAY_TILE_PX) as u32).min(h) - ry;
+                if let Some(prev) = dirty_upload_rects.last_mut() {
+                    if prev.0 == rx && prev.2 == rw && prev.1 + prev.3 == ry {
+                        prev.3 += rh;
+                        continue;
+                    }
+                }
+                dirty_upload_rects.push((rx, ry, rw, rh));
+            }
+        }
+        dirty_tiles_count
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rasterize_and_upload_overlay(
         state: &mut GtkGpuSurfaceState,
@@ -5638,24 +5870,17 @@ mod gtk_gpu_x11 {
             state.tile_cols = 0;
             state.tile_rows = 0;
             state.last_tile_hashes.clear();
+            state.last_mcp_cursor_rect = None;
         }
 
         let cols = (w as usize).div_ceil(OVERLAY_TILE_PX).max(1);
         let rows = (h as usize).div_ceil(OVERLAY_TILE_PX).max(1);
         let total_tiles = cols * rows;
 
-        // `PushFilter` (padded by 3-sigma blur + drop-shadow spread) and `PushIsolation`
-        // (bounded by child draw commands) are both scoped in `compute_overlay_tile_hashes`
-        // and `render_display_list_to_cairo_with_dirty_tiles`, so the 64x64 incremental
-        // tile cache stays active even when individual elements use opacity/blur/isolation.
-        // Disable incremental tile clipping when a 2D-only frame uses `PushBackdropFilter`
-        // since backdrop blur reads underlying pixels outside the mutated tile.
-        let has_backdrop_filter = !punch_viewport_hole
-            && list
-                .commands()
-                .iter()
-                .any(|c| matches!(c, DrawCommand::PushBackdropFilter { .. }));
-        let allow_tile_cache = !has_backdrop_filter;
+        // R6: Keep 64x64 incremental dirty tiling active even under `PushBackdropFilter` by
+        // expanding dirty regions overlapping a backdrop filter by `3 * blur_radius` so hovers
+        // outside blurred panels skip blur completely while overlapping regions sample exact pixels.
+        let allow_tile_cache = true;
         let can_incremental = allow_tile_cache
             && state.last_punch_viewport_hole == punch_viewport_hole
             && !needs_new_surf
@@ -5664,19 +5889,39 @@ mod gtk_gpu_x11 {
             && state.tile_rows == rows
             && state.last_tile_hashes.len() == total_tiles;
 
-        // Ultra-fast localized damage path (e.g., hover/transition or top-layer `<Portal>` updates):
-        // rasterize and upload ONLY the 64x64 tiles overlapping the mutated elements without
-        // scanning the entire display list or touching clean background/3D tiles.
+        // R3: Compute the MCP cursor damage rect (old + new) so incremental 64x64 tiling stays
+        // active when an MCP cursor is visible instead of forcing full-window rasterization.
         #[cfg(feature = "mcp")]
-        let mcp_cursor_visible =
-            cursor_overlay.is_some_and(|(mc, _)| mc.fade_opacity > 0.001);
+        let cur_mcp_rect = cursor_overlay.and_then(|(mc, _)| {
+            (mc.fade_opacity > 0.001).then(|| {
+                strata_layout::Rect::new(
+                    (mc.current_x - 32.0).max(0.0),
+                    (mc.current_y - 32.0).max(0.0),
+                    64.0,
+                    64.0,
+                )
+            })
+        });
         #[cfg(not(feature = "mcp"))]
-        let mcp_cursor_visible = false;
-        if can_incremental && scroll_blit_hint.is_none() && !mcp_cursor_visible {
+        let cur_mcp_rect: Option<strata_layout::Rect> = None;
+
+        // Ultra-fast localized damage path (e.g., hover/transition, portal, or MCP cursor updates):
+        // rasterize and upload ONLY the 64x64 tiles overlapping the mutated elements (+ old/new
+        // MCP cursor bounds, expanded by `3 * blur_radius` if overlapping a `PushBackdropFilter`).
+        if can_incremental && scroll_blit_hint.is_none() {
             if let Some(rects) = damage_rects {
-                if !rects.is_empty() {
-                    let dirty_tiles_count = mark_damage_rects_in_tile_grid(
-                        rects,
+                let mut merged_rects: Vec<strata_layout::Rect> =
+                    Vec::with_capacity(rects.len() + 2);
+                merged_rects.extend_from_slice(rects);
+                if let Some(prev_mc) = state.last_mcp_cursor_rect {
+                    merged_rects.push(prev_mc);
+                }
+                if let Some(cur_mc) = cur_mcp_rect {
+                    merged_rects.push(cur_mc);
+                }
+                if !merged_rects.is_empty() {
+                    let initial_dirty = mark_damage_rects_in_tile_grid(
+                        &merged_rects,
                         w,
                         h,
                         cols,
@@ -5684,8 +5929,20 @@ mod gtk_gpu_x11 {
                         &mut state.dirty_tile_bits,
                         &mut state.dirty_upload_rects,
                     );
+                    let dirty_tiles_count = expand_dirty_tiles_for_backdrop_filters(
+                        list,
+                        punch_viewport_hole,
+                        w,
+                        h,
+                        cols,
+                        rows,
+                        &mut state.dirty_tile_bits,
+                        &mut state.dirty_upload_rects,
+                        initial_dirty,
+                    );
                     if dirty_tiles_count == 0 {
                         super::record_tile_cache_stats(0, total_tiles as u32);
+                        state.last_mcp_cursor_rect = cur_mcp_rect;
                         return true;
                     }
                     if dirty_tiles_count * 4 <= total_tiles * 3 {
@@ -5720,6 +5977,21 @@ mod gtk_gpu_x11 {
                                 punch_viewport_hole,
                                 Some((&state.dirty_tile_bits, cols, rows)),
                             );
+                            #[cfg(feature = "mcp")]
+                            if let Some((mcp_cursor, theme)) = cursor_overlay {
+                                if mcp_cursor.fade_opacity > 0.001 {
+                                    theme.render_cairo(
+                                        &cr,
+                                        mcp_cursor.cursor_icon,
+                                        mcp_cursor.current_x,
+                                        mcp_cursor.current_y,
+                                        mcp_cursor.fade_opacity,
+                                        mcp_cursor.is_down,
+                                    );
+                                }
+                            }
+                            #[cfg(not(feature = "mcp"))]
+                            let _ = cursor_overlay;
                         }
                         surf.flush();
                         let stride = surf.stride() as usize;
@@ -5742,6 +6014,7 @@ mod gtk_gpu_x11 {
                             }
                         }
                         state.last_overlay_hash = None;
+                        state.last_mcp_cursor_rect = cur_mcp_rect;
                         return true;
                     }
                 }
@@ -5795,8 +6068,21 @@ mod gtk_gpu_x11 {
                 }
             }
 
+            dirty_tiles_count = expand_dirty_tiles_for_backdrop_filters(
+                list,
+                punch_viewport_hole,
+                w,
+                h,
+                cols,
+                rows,
+                &mut state.dirty_tile_bits,
+                &mut state.dirty_upload_rects,
+                dirty_tiles_count,
+            );
+
             super::record_tile_cache_stats(dirty_tiles_count as u32, total_tiles as u32);
             if dirty_tiles_count == 0 {
+                state.last_mcp_cursor_rect = cur_mcp_rect;
                 return true;
             }
 
@@ -5862,6 +6148,7 @@ mod gtk_gpu_x11 {
                                         &mut state.new_tile_hashes,
                                     );
                                     state.last_overlay_hash = None;
+                                    state.last_mcp_cursor_rect = cur_mcp_rect;
                                     return true;
                                 }
                             }
@@ -5929,8 +6216,11 @@ mod gtk_gpu_x11 {
                 );
                 std::mem::swap(&mut state.last_tile_hashes, &mut state.new_tile_hashes);
                 state.last_overlay_hash = None;
+                state.last_mcp_cursor_rect = cur_mcp_rect;
                 return true;
             }
+            // Full-frame fallback after >75% of tiles were dirty: report 0% tile cache hit accurately (R7).
+            super::record_tile_cache_stats(total_tiles as u32, total_tiles as u32);
         } else if allow_tile_cache {
             compute_overlay_tile_hashes(
                 list,
@@ -5942,6 +6232,8 @@ mod gtk_gpu_x11 {
                 rows,
                 &mut state.new_tile_hashes,
             );
+            super::record_tile_cache_stats(total_tiles as u32, total_tiles as u32);
+        } else {
             super::record_tile_cache_stats(total_tiles as u32, total_tiles as u32);
         }
 
@@ -6012,6 +6304,7 @@ mod gtk_gpu_x11 {
         }
         state.last_punch_viewport_hole = punch_viewport_hole;
         state.last_overlay_hash = None;
+        state.last_mcp_cursor_rect = cur_mcp_rect;
         true
     }
 
@@ -6145,17 +6438,19 @@ mod gtk_gpu_x11 {
                     state.set_mapped(true);
                 }
                 if let Ok((_, raster_2d, wgpu_3d_submit, swapchain_present)) =
-                    state.presenter.present_display_list_to_surface_timed(
+                    state.presenter.present_display_list_to_surface_with_hint_timed(
                         list,
                         width.max(1.0),
                         height.max(1.0),
                         1.0,
                         None,
                         clear_color,
+                        portal_only,
                     )
                 {
                     state.last_viewports = viewports;
                     state.overlay_uploaded = true;
+                    super::record_tile_cache_stats(0, 0);
                     super::record_gpu_telemetry(state.presenter.gpu_telemetry());
                     if state.presenter.active_wgpu_present_mode().is_some_and(|m| {
                         matches!(m, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
@@ -6204,6 +6499,9 @@ mod gtk_gpu_x11 {
                         dmg_slice,
                     );
                     raster_2d = t_ov0.elapsed();
+                } else {
+                    let total_tiles = (state.tile_cols * state.tile_rows).max(1) as u32;
+                    super::record_tile_cache_stats(0, total_tiles);
                 }
                 state.last_viewports.clear();
                 if !state.overlay_uploaded {
@@ -6279,6 +6577,9 @@ mod gtk_gpu_x11 {
                 if super::gtk_perf_logging_enabled() && t_ov > 1.2 {
                     eprintln!("[perf] overlay_upload total={:.2}ms", t_ov);
                 }
+            } else {
+                let total_tiles = (state.tile_cols * state.tile_rows).max(1) as u32;
+                super::record_tile_cache_stats(0, total_tiles);
             }
 
             state.last_viewports = viewports;
@@ -8138,6 +8439,9 @@ where
         _ => config.backdrop_blur_mode,
     };
     ACTIVE_BACKDROP_BLUR_MODE.with(|m| m.set(resolved_blur_mode));
+    if let Some(gpu_2d_cfg) = config.gpu_2d {
+        gtk_set_gpu_2d_enabled(gpu_2d_cfg);
+    }
     WINDOW_REGISTRY.with(|r| r.borrow_mut().clear());
     ACTIVE_WINDOW_ID.with(|a| a.set(None));
     NEXT_WINDOW_ID.with(|n| n.set(2));
@@ -8175,7 +8479,7 @@ fn clear_gtk_session_tls() {
     gtk_destroy_gpu_state();
     let _ = ACTIVE_MSAA_SAMPLES.try_with(|m| m.set(1));
     let _ = ACTIVE_BACKDROP_BLUR_MODE
-        .try_with(|m| m.set(strata_render::BackdropBlurMode::ExactPerPanel));
+        .try_with(|m| m.set(strata_render::BackdropBlurMode::SharedQuarterRes));
     let _ = WINDOW_REGISTRY.try_with(|r| {
         if let Ok(mut map) = r.try_borrow_mut() {
             for slot in map.values() {
@@ -11117,5 +11421,78 @@ mod frameless_resize_tests {
             h1, h2,
             "64x64 overlay tile cache hash must distinguish SVG linearGradient stop colors"
         );
+    }
+
+    #[test]
+    fn test_r6_hash_and_backdrop_filter_dirty_tile_expansion() {
+        use strata_layout::Rect;
+        use strata_render::{DisplayList, DrawCommand};
+        use strata_style::effects::{FilterList, FilterOp};
+        use strata_style::types::BorderRadius;
+
+        // 1. hash_single_draw_command must distinguish PushBackdropFilter bounds and blur radii.
+        let mut fl12 = FilterList::default();
+        fl12.operations.push(FilterOp::Blur(12.0));
+        let mut fl24 = FilterList::default();
+        fl24.operations.push(FilterOp::Blur(24.0));
+
+        let cmd_a = DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(320.0, 200.0, 128.0, 128.0),
+            filter: fl12.clone(),
+            radius: BorderRadius::all(8.0),
+        };
+        let cmd_b = DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(320.0, 200.0, 128.0, 128.0),
+            filter: fl24,
+            radius: BorderRadius::all(8.0),
+        };
+        let cmd_c = DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(340.0, 200.0, 128.0, 128.0),
+            filter: fl12.clone(),
+            radius: BorderRadius::all(8.0),
+        };
+        let ha = super::gtk_gpu_x11::hash_single_draw_command(&cmd_a, 0);
+        let hb = super::gtk_gpu_x11::hash_single_draw_command(&cmd_b, 0);
+        let hc = super::gtk_gpu_x11::hash_single_draw_command(&cmd_c, 0);
+        assert_ne!(ha, hb, "PushBackdropFilter hash must reflect blur radius changes");
+        assert_ne!(ha, hc, "PushBackdropFilter hash must reflect bounds changes");
+
+        // 2. expand_dirty_tiles_for_backdrop_filters:
+        // Viewport 640x480 => 10x8 grid of 64x64 tiles. Backdrop panel at (320, 200, 128, 128)
+        // with blur=12 (3*r = 36px halo -> [284..484] x [164..364]).
+        let mut dl = DisplayList::new();
+        dl.push(cmd_a);
+        dl.push(DrawCommand::PopBackdropFilter);
+        let cols = 10usize;
+        let rows = 8usize;
+        let total = cols * rows;
+
+        // Case A: Dirtied tile at (0, 0) far from blurred panel -> MUST stay 1 dirty tile!
+        let mut bits = vec![0u64; (total + 63) / 64];
+        bits[0] |= 1u64 << 0;
+        let mut rects = vec![(0u32, 0u32, 64u32, 64u32)];
+        let count = super::gtk_gpu_x11::expand_dirty_tiles_for_backdrop_filters(
+            &dl, false, 640, 480, cols, rows, &mut bits, &mut rects, 1,
+        );
+        assert_eq!(
+            count, 1,
+            "R6: off-panel hover tile must NOT expand across unrelated backdrop-filter panel"
+        );
+
+        // Case B: Dirtied tile overlapping the blurred panel (col=5, row=3 -> [320..384] x [192..256])
+        // -> MUST expand by 3*blur_radius around the panel without dirtying the entire viewport!
+        let mut bits2 = vec![0u64; (total + 63) / 64];
+        let tile_idx = 3 * cols + 5;
+        bits2[tile_idx / 64] |= 1u64 << (tile_idx % 64);
+        let mut rects2 = vec![(320u32, 192u32, 64u32, 64u32)];
+        let count2 = super::gtk_gpu_x11::expand_dirty_tiles_for_backdrop_filters(
+            &dl, false, 640, 480, cols, rows, &mut bits2, &mut rects2, 1,
+        );
+        assert!(
+            count2 > 1 && count2 < total,
+            "R6: dirty tile inside backdrop-filter must expand to panel+halo ({count2}) without dirtying all {total} tiles"
+        );
+        // Verify far corner tile (0, 0) stays clean.
+        assert_eq!(bits2[0] & 1, 0, "unrelated corner tile must remain clean");
     }
 }

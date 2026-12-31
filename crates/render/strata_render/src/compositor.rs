@@ -509,65 +509,393 @@ impl DisplayList {
         self.commands.is_empty()
     }
 
-    /// Removes adjacent `PopClip`/`PushClip` (and `PopTransform`/`PushTransform`) pairs that
-    /// re-establish exactly the state that was just left, e.g. consecutive siblings sharing the
-    /// same `overflow: hidden` ancestors. Runs in a single linear pass and preserves rendering.
+    /// Removes redundant `PushClip`/`PopClip` and `PushTransform`/`PopTransform` pairs:
+    /// 1. Empty clips (`PushClip` immediately followed by `PopClip`).
+    /// 2. Superset nested clips (`inner` has zero border radius and contains the outer clip rect).
+    /// 3. Contained-content clips (zero border radius, every command inside is bounded and fits within `bounds`).
+    /// 4. Adjacent identical `PopClip`/`PushClip` and `PopTransform`/`PushTransform` pairs.
     ///
-    /// Must not be used on display lists whose command indices are recorded in paint slots.
+    /// Must not be used on display lists whose command indices are recorded in paint slots; use
+    /// [`Self::coalesce_redundant_clips_with_slots`] when slot indices must remain valid.
     pub fn coalesce_redundant_clips(&mut self) {
-        let cmds = std::mem::take(&mut self.commands);
-        let mut out: Vec<DrawCommand> = Vec::with_capacity(cmds.len());
+        let mut no_iso = [];
+        let mut no_scroll = [];
+        let mut no_c2d = [];
+        self.coalesce_redundant_clips_with_slots(&mut no_iso, &mut no_scroll, &mut no_c2d);
+    }
+
+    /// Runs redundant clip/transform elision while remapping all paint slot indices and preventing
+    /// contained-content clip elision across `ScrollPaintSlot` / `IsolatedPaintSlot` boundaries.
+    pub fn coalesce_redundant_clips_with_slots(
+        &mut self,
+        isolated: &mut [IsolatedPaintSlot],
+        scroll: &mut [ScrollPaintSlot],
+        canvas2d: &mut [Canvas2DPaintSlot],
+    ) {
+        let mut no_nodes = [];
+        self.coalesce_redundant_clips_with_all_slots(isolated, scroll, canvas2d, &mut no_nodes);
+    }
+
+    /// Runs redundant clip/transform elision while remapping isolated, scroll, Canvas2D, and
+    /// per-node paint slot indices and keeping every recorded slot clip/transform-balanced.
+    pub fn coalesce_redundant_clips_with_all_slots(
+        &mut self,
+        isolated: &mut [IsolatedPaintSlot],
+        scroll: &mut [ScrollPaintSlot],
+        canvas2d: &mut [Canvas2DPaintSlot],
+        nodes: &mut [NodePaintSlot],
+    ) {
+        self.coalesce_redundant_clips_inner(isolated, scroll, canvas2d, nodes, &[]);
+    }
+
+    pub(crate) fn coalesce_redundant_clips_inner(
+        &mut self,
+        isolated: &mut [IsolatedPaintSlot],
+        scroll: &mut [ScrollPaintSlot],
+        canvas2d: &mut [Canvas2DPaintSlot],
+        nodes: &mut [NodePaintSlot],
+        scrollbars: &[ScrollbarOverlay],
+    ) {
+        #[inline]
+        fn is_zero_radius(r: strata_style::types::BorderRadius) -> bool {
+            r.top_left <= 0.001
+                && r.top_right <= 0.001
+                && r.bottom_right <= 0.001
+                && r.bottom_left <= 0.001
+        }
+        #[inline]
+        fn rect_contains(outer: Rect, inner: Rect) -> bool {
+            const EPS: f32 = 0.01;
+            inner.x >= outer.x - EPS
+                && inner.y >= outer.y - EPS
+                && inner.x + inner.width <= outer.x + outer.width + EPS
+                && inner.y + inner.height <= outer.y + outer.height + EPS
+        }
+
+        // Collect dynamic-layout slot ranges (isolated/scroll + in-place mutated scrollbar thumbs)
+        // whose contents may shift/overflow on future ticks so contained-content elision never
+        // removes a clip wrapping them.
+        let mut slot_ranges: Vec<(usize, usize)> = Vec::with_capacity(isolated.len() + scroll.len() * 2);
+        for s in isolated.iter() {
+            slot_ranges.push((s.start, s.end));
+        }
+        for s in scroll.iter() {
+            slot_ranges.push((s.start, s.end));
+            if let Some(ti) = s.thumb_cmd_idx {
+                slot_ranges.push((ti, ti + 1));
+            }
+        }
+        // Also collect all splittable slot ranges (including NodePaintSlot) so we never elide a
+        // clip pair whose open and close straddle a slot edge.
+        let mut all_slot_ranges: Vec<(usize, usize)> =
+            Vec::with_capacity(slot_ranges.len() + nodes.len());
+        all_slot_ranges.extend_from_slice(&slot_ranges);
+        for s in nodes.iter() {
+            all_slot_ranges.push((s.start, s.end));
+        }
+        let spans_any_slot = |open: usize, close: usize| -> bool {
+            slot_ranges
+                .iter()
+                .any(|&(s, e)| s > open && s <= close || e > open && e <= close)
+        };
+
+        // Pass 1: Elide empty, superset-nested, and contained-content PushClip/PopClip pairs.
+        // Never elide clips around transformed geometry, SVG/GPU paths, shadows, text, layers,
+        // scrollbar overlay thumbs, or any command whose post-transform paint AABB is not
+        // strictly proven inside the clip.
+        let n = self.commands.len();
+        let mut keep = vec![true; n];
+        let mut pinned_scrollbar_ranges: Vec<(usize, usize)> = Vec::new();
+        struct ClipFrame {
+            idx: usize,
+            bounds: Rect,
+            zero_radius: bool,
+            transform_depth: usize,
+            all_children_contained: bool,
+            elided_as_superset_or_empty: bool,
+            pinned_scrollbar: bool,
+        }
+        let mut stack: Vec<ClipFrame> = Vec::new();
+        let mut transform_depth = 0usize;
+        for i in 0..n {
+            match &self.commands[i] {
+                DrawCommand::PushClip { bounds, radius } => {
+                    let is_scrollbar_clip = !scrollbars.is_empty()
+                        && i + 2 < n
+                        && matches!(self.commands[i + 2], DrawCommand::PopClip)
+                        && match &self.commands[i + 1] {
+                            DrawCommand::DrawRoundedRect { bounds: tb, .. } => scrollbars
+                                .iter()
+                                .any(|b| b.clip_bounds == *bounds && b.thumb_bounds == *tb),
+                            _ => false,
+                        };
+                    if is_scrollbar_clip {
+                        pinned_scrollbar_ranges.push((i, i + 3));
+                    }
+                    let zero_r = is_zero_radius(*radius);
+                    let superset = !is_scrollbar_clip
+                        && zero_r
+                        && transform_depth == 0
+                        && stack
+                            .iter()
+                            .rev()
+                            .find(|f| !f.elided_as_superset_or_empty)
+                            .is_some_and(|outer| {
+                                // Only elide when the inner zero-radius clip is a superset of an
+                                // enclosing clip (i.e., `*bounds` completely contains `outer.bounds`).
+                                outer.transform_depth == 0 && rect_contains(*bounds, outer.bounds)
+                            });
+                    stack.push(ClipFrame {
+                        idx: i,
+                        bounds: *bounds,
+                        zero_radius: zero_r,
+                        transform_depth,
+                        all_children_contained: !is_scrollbar_clip && zero_r && transform_depth == 0,
+                        elided_as_superset_or_empty: superset,
+                        pinned_scrollbar: is_scrollbar_clip,
+                    });
+                }
+                DrawCommand::PopClip => {
+                    if let Some(frame) = stack.pop() {
+                        let is_empty = frame.idx + 1 == i;
+                        let contained_ok = !frame.pinned_scrollbar
+                            && frame.zero_radius
+                            && frame.transform_depth == 0
+                            && frame.all_children_contained
+                            && !spans_any_slot(frame.idx, i);
+                        if !frame.pinned_scrollbar
+                            && (is_empty || frame.elided_as_superset_or_empty || contained_ok)
+                        {
+                            // Only drop if it does not split a slot across one endpoint.
+                            let crosses_slot = all_slot_ranges.iter().any(|&(s, e)| {
+                                (frame.idx < s && s <= i && e > i + 1)
+                                    || (frame.idx >= s && frame.idx < e && i >= e)
+                            });
+                            if !crosses_slot {
+                                keep[frame.idx] = false;
+                                keep[i] = false;
+                            }
+                        }
+                        // Propagate containment conservatism up to parent clip frames.
+                        if let Some(parent) = stack.last_mut() {
+                            if !frame.all_children_contained
+                                && !rect_contains(parent.bounds, frame.bounds)
+                            {
+                                parent.all_children_contained = false;
+                            }
+                        }
+                    }
+                }
+                DrawCommand::PushTransform { .. } => {
+                    transform_depth += 1;
+                    for f in &mut stack {
+                        f.all_children_contained = false;
+                    }
+                }
+                DrawCommand::PopTransform => {
+                    transform_depth = transform_depth.saturating_sub(1);
+                    for f in &mut stack {
+                        f.all_children_contained = false;
+                    }
+                }
+                DrawCommand::DrawRect { bounds, .. }
+                | DrawCommand::DrawRoundedRect { bounds, .. }
+                | DrawCommand::DrawBorder { bounds, .. }
+                | DrawCommand::DrawLinearGradient { bounds, .. }
+                | DrawCommand::DrawRadialGradient { bounds, .. }
+                | DrawCommand::DrawImage { bounds, .. } => {
+                    for f in &mut stack {
+                        if !f.all_children_contained {
+                            continue;
+                        }
+                        if transform_depth > 0 || !rect_contains(f.bounds, *bounds) {
+                            f.all_children_contained = false;
+                        }
+                    }
+                }
+                // Conservatively preserve clips around SVG/GPU paths, shadows, text, layers,
+                // filters, clip-paths, Canvas2D, GPU surfaces, 3D viewports, and anything else.
+                _ => {
+                    for f in &mut stack {
+                        f.all_children_contained = false;
+                    }
+                }
+            }
+        }
+
+        // Rebuild command vec and build old->new index map (prefix sum of kept items).
+        let old_cmds = std::mem::take(&mut self.commands);
+        let mut remap = vec![0usize; n + 1];
+        let mut mid: Vec<DrawCommand> = Vec::with_capacity(n);
+        for (i, cmd) in old_cmds.into_iter().enumerate() {
+            remap[i] = mid.len();
+            if keep[i] {
+                mid.push(cmd);
+            }
+        }
+        remap[n] = mid.len();
+
+        // Remap slot indices after Pass 1.
+        for s in isolated.iter_mut() {
+            s.start = remap[s.start.min(n)];
+            s.end = remap[s.end.min(n)];
+        }
+        for s in scroll.iter_mut() {
+            s.start = remap[s.start.min(n)];
+            s.end = remap[s.end.min(n)];
+            if let Some(ref mut ti) = s.thumb_cmd_idx {
+                *ti = remap[(*ti).min(n)];
+            }
+        }
+        for c in canvas2d.iter_mut() {
+            c.cmd_idx = remap[c.cmd_idx.min(n)];
+        }
+        for ns in nodes.iter_mut() {
+            ns.start = remap[ns.start.min(n)];
+            ns.end = remap[ns.end.min(n)];
+        }
+
+        // Pass 2: Adjacent identical PopClip/PushClip and PopTransform/PushTransform coalescing.
+        // Recompute slot boundaries in post-Pass-1 coordinates (including NodePaintSlot edges so
+        // splicing any recorded node slice remains strictly clip/transform-balanced).
+        let mut mid_boundaries: Vec<usize> =
+            Vec::with_capacity(isolated.len() * 2 + scroll.len() * 2 + nodes.len() * 2);
+        for s in isolated.iter() {
+            mid_boundaries.push(s.start);
+            mid_boundaries.push(s.end);
+        }
+        for s in scroll.iter() {
+            mid_boundaries.push(s.start);
+            mid_boundaries.push(s.end);
+        }
+        for ns in nodes.iter() {
+            mid_boundaries.push(ns.start);
+            mid_boundaries.push(ns.end);
+        }
+        for &(ps, pe) in &pinned_scrollbar_ranges {
+            mid_boundaries.push(remap[ps.min(n)]);
+            mid_boundaries.push(remap[pe.min(n)]);
+        }
+        for s in scroll.iter() {
+            if let Some(ti) = s.thumb_cmd_idx {
+                if ti > 0 {
+                    mid_boundaries.push(ti - 1);
+                }
+                mid_boundaries.push(ti + 2);
+            }
+        }
+        mid_boundaries.sort_unstable();
+        mid_boundaries.dedup();
+        let at_mid_boundary = |idx: usize| mid_boundaries.binary_search(&idx).is_ok();
+
+        let mn = mid.len();
+        let mut keep2 = vec![true; mn];
+        let mut out: Vec<DrawCommand> = Vec::with_capacity(mn);
+        let mut out_old_idx: Vec<usize> = Vec::with_capacity(mn);
         let mut open_clips: Vec<DrawCommand> = Vec::new();
         let mut open_txs: Vec<DrawCommand> = Vec::new();
-        let mut popped: Vec<DrawCommand> = Vec::new();
-        for cmd in cmds {
+        let mut popped: Vec<(DrawCommand, usize)> = Vec::new();
+
+        for (i, cmd) in mid.into_iter().enumerate() {
             match cmd {
                 DrawCommand::PushClip { .. } => {
-                    if matches!(out.last(), Some(DrawCommand::PopClip))
-                        && popped.last() == Some(&cmd)
+                    if !at_mid_boundary(i)
+                        && matches!(out.last(), Some(DrawCommand::PopClip))
+                        && popped.last().is_some_and(|(p, _)| p == &cmd)
                     {
+                        let (_, pop_i) = popped.pop().unwrap();
+                        keep2[pop_i] = false;
+                        keep2[i] = false;
                         out.pop();
-                        popped.pop();
+                        out_old_idx.pop();
                         open_clips.push(cmd);
                     } else {
                         popped.clear();
                         open_clips.push(cmd.clone());
                         out.push(cmd);
+                        out_old_idx.push(i);
                     }
                 }
                 DrawCommand::PushTransform { .. } => {
-                    if matches!(out.last(), Some(DrawCommand::PopTransform))
-                        && popped.last() == Some(&cmd)
+                    if !at_mid_boundary(i)
+                        && matches!(out.last(), Some(DrawCommand::PopTransform))
+                        && popped.last().is_some_and(|(p, _)| p == &cmd)
                     {
+                        let (_, pop_i) = popped.pop().unwrap();
+                        keep2[pop_i] = false;
+                        keep2[i] = false;
                         out.pop();
-                        popped.pop();
+                        out_old_idx.pop();
                         open_txs.push(cmd);
                     } else {
                         popped.clear();
                         open_txs.push(cmd.clone());
                         out.push(cmd);
+                        out_old_idx.push(i);
                     }
                 }
                 DrawCommand::PopClip => {
-                    match open_clips.pop() {
-                        Some(push) => popped.push(push),
-                        None => popped.clear(),
+                    if !at_mid_boundary(i) {
+                        match open_clips.pop() {
+                            Some(push) => popped.push((push, i)),
+                            None => popped.clear(),
+                        }
+                    } else {
+                        open_clips.pop();
+                        popped.clear();
                     }
                     out.push(cmd);
+                    out_old_idx.push(i);
                 }
                 DrawCommand::PopTransform => {
-                    match open_txs.pop() {
-                        Some(push) => popped.push(push),
-                        None => popped.clear(),
+                    if !at_mid_boundary(i) {
+                        match open_txs.pop() {
+                            Some(push) => popped.push((push, i)),
+                            None => popped.clear(),
+                        }
+                    } else {
+                        open_txs.pop();
+                        popped.clear();
                     }
                     out.push(cmd);
+                    out_old_idx.push(i);
                 }
                 other => {
                     popped.clear();
                     out.push(other);
+                    out_old_idx.push(i);
                 }
             }
         }
+
+        let mut remap2 = vec![0usize; mn + 1];
+        let mut cursor = 0usize;
+        for i in 0..mn {
+            remap2[i] = cursor;
+            if keep2[i] {
+                cursor += 1;
+            }
+        }
+        remap2[mn] = cursor;
+        for s in isolated.iter_mut() {
+            s.start = remap2[s.start.min(mn)];
+            s.end = remap2[s.end.min(mn)];
+        }
+        for s in scroll.iter_mut() {
+            s.start = remap2[s.start.min(mn)];
+            s.end = remap2[s.end.min(mn)];
+            if let Some(ref mut ti) = s.thumb_cmd_idx {
+                *ti = remap2[(*ti).min(mn)];
+            }
+        }
+        for c in canvas2d.iter_mut() {
+            c.cmd_idx = remap2[c.cmd_idx.min(mn)];
+        }
+        for ns in nodes.iter_mut() {
+            ns.start = remap2[ns.start.min(mn)];
+            ns.end = remap2[ns.end.min(mn)];
+        }
+
         self.commands = out;
     }
 }
@@ -752,7 +1080,7 @@ impl Compositor {
         Self::paint_stacking_context_guarded_with_scrollbars(
             root, &mut list, cull_rect, scrollbars, 0,
         );
-        list.coalesce_redundant_clips();
+        list.coalesce_redundant_clips_inner(&mut [], &mut [], &mut [], &mut [], scrollbars);
         list
     }
 
@@ -785,7 +1113,7 @@ impl Compositor {
             0,
             None,
         );
-        list.coalesce_redundant_clips();
+        list.coalesce_redundant_clips_inner(&mut [], &mut [], &mut [], &mut [], scrollbars);
         list
     }
 
@@ -833,14 +1161,36 @@ impl Compositor {
         Vec<ScrollPaintSlot>,
         Vec<Canvas2DPaintSlot>,
     ) {
+        let (list, isolated, scroll, canvas2d, _nodes) =
+            Self::build_document_display_list_with_all_slots_and_nodes(root, viewport, scrollbars);
+        (list, isolated, scroll, canvas2d)
+    }
+
+    /// Compiles the document stacking contexts and records command slots for isolated stacking
+    /// contexts, scroll containers, callback-driven `<Canvas2D>` elements, and per-node hoverable/
+    /// transitionable [`NodePaintSlot`]s so hover and transition-colors updates can patch only the
+    /// affected 1–2 node slices in place without recompiling the document or portals.
+    pub fn build_document_display_list_with_all_slots_and_nodes(
+        root: &LayoutNode,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+        Vec<NodePaintSlot>,
+    ) {
         let mut list = DisplayList::new();
         let mut isolated = Vec::new();
         let mut scroll = Vec::new();
         let mut canvas2d = Vec::new();
+        let mut nodes = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut isolated,
             scroll: &mut scroll,
             canvas2d: &mut canvas2d,
+            nodes: &mut nodes,
         };
         let cull_rect = Self::cull_rect_for_viewport(viewport);
         Self::paint_stacking_context_inner(
@@ -854,7 +1204,14 @@ impl Compositor {
             0,
             Some(&mut recorder),
         );
-        (list, isolated, scroll, canvas2d)
+        list.coalesce_redundant_clips_inner(
+            &mut isolated,
+            &mut scroll,
+            &mut canvas2d,
+            &mut nodes,
+            scrollbars,
+        );
+        (list, isolated, scroll, canvas2d, nodes)
     }
 
     /// Re-paints a single isolated stacking context node using the exact clip/cull/depth context
@@ -876,14 +1233,34 @@ impl Compositor {
         slot: &IsolatedPaintSlot,
         scrollbars: &[ScrollbarOverlay],
     ) -> (DisplayList, Vec<IsolatedPaintSlot>, Vec<Canvas2DPaintSlot>) {
+        let (list, child_slots, _child_scroll, child_canvas2d, _child_nodes) =
+            Self::paint_isolated_slot_with_all_slots(node, slot, scrollbars);
+        (list, child_slots, child_canvas2d)
+    }
+
+    /// Re-paints a single isolated stacking context node and returns all nested isolated, scroll,
+    /// Canvas2D, and per-node paint slots emitted inside the re-painted subtree.
+    pub fn paint_isolated_slot_with_all_slots(
+        node: &LayoutNode,
+        slot: &IsolatedPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+        Vec<NodePaintSlot>,
+    ) {
         let mut list = DisplayList::new();
         let mut child_slots = Vec::new();
         let mut child_scroll = Vec::new();
         let mut child_canvas2d = Vec::new();
+        let mut child_nodes = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut child_slots,
             scroll: &mut child_scroll,
             canvas2d: &mut child_canvas2d,
+            nodes: &mut child_nodes,
         };
         Self::paint_stacking_context_inner(
             node,
@@ -896,7 +1273,7 @@ impl Compositor {
             slot.depth,
             Some(&mut recorder),
         );
-        (list, child_slots, child_canvas2d)
+        (list, child_slots, child_scroll, child_canvas2d, child_nodes)
     }
 
     /// Re-paints a single scrollable container slot using the exact clip/cull/depth context
@@ -923,14 +1300,34 @@ impl Compositor {
         Vec<ScrollPaintSlot>,
         Vec<Canvas2DPaintSlot>,
     ) {
+        let (list, isolated, scroll, canvas2d, _nodes) =
+            Self::paint_scroll_slot_with_all_slots(node, slot, scrollbars);
+        (list, isolated, scroll, canvas2d)
+    }
+
+    /// Re-paints a single scrollable container slot and returns all nested isolated, scroll,
+    /// Canvas2D, and per-node paint slots emitted inside the scrolled subtree.
+    pub fn paint_scroll_slot_with_all_slots(
+        node: &LayoutNode,
+        slot: &ScrollPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+        Vec<NodePaintSlot>,
+    ) {
         let mut list = DisplayList::new();
         let mut isolated = Vec::new();
         let mut scroll = Vec::new();
         let mut canvas2d = Vec::new();
+        let mut nodes = Vec::new();
         let mut recorder = SlotRecorder {
             isolated: &mut isolated,
             scroll: &mut scroll,
             canvas2d: &mut canvas2d,
+            nodes: &mut nodes,
         };
         if slot.is_stacking_context {
             Self::paint_stacking_context_inner(
@@ -955,7 +1352,65 @@ impl Compositor {
                 Some(&mut recorder),
             );
         }
-        (list, isolated, scroll, canvas2d)
+        (list, isolated, scroll, canvas2d, nodes)
+    }
+
+    /// Re-paints a single recorded [`NodePaintSlot`] using the exact paint/cull/clip context
+    /// captured during display-list compilation, returning its replacement draw commands and any
+    /// nested slots emitted within the node's subtree.
+    pub fn paint_node_slot_full(
+        node: &LayoutNode,
+        slot: &NodePaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+        Vec<NodePaintSlot>,
+    ) {
+        let mut list = DisplayList::new();
+        let mut isolated = Vec::new();
+        let mut scroll = Vec::new();
+        let mut canvas2d = Vec::new();
+        let mut nodes = Vec::new();
+        let mut recorder = SlotRecorder {
+            isolated: &mut isolated,
+            scroll: &mut scroll,
+            canvas2d: &mut canvas2d,
+            nodes: &mut nodes,
+        };
+        if slot.is_stacking_context {
+            Self::paint_stacking_context_inner(
+                node,
+                &mut list,
+                slot.cull,
+                slot.root_cull,
+                &slot.inherited_steps,
+                false,
+                scrollbars,
+                slot.depth,
+                Some(&mut recorder),
+            );
+        } else {
+            Self::paint_node_content_inner(
+                node,
+                &mut list,
+                slot.cull,
+                slot.skip_hoisted,
+                scrollbars,
+                slot.depth,
+                Some(&mut recorder),
+            );
+        }
+        list.coalesce_redundant_clips_inner(
+            &mut isolated,
+            &mut scroll,
+            &mut canvas2d,
+            &mut nodes,
+            scrollbars,
+        );
+        (list, isolated, scroll, canvas2d, nodes)
     }
 
     /// Appends all Top-Layer `<Portal>` overlays to an existing DisplayList.
@@ -976,7 +1431,7 @@ impl Compositor {
         scrollbars: &[ScrollbarOverlay],
     ) {
         let cull_rect = Self::cull_rect_for_viewport(viewport);
-        Self::paint_top_layer_portals(root, list, cull_rect, scrollbars, None, None);
+        Self::paint_top_layer_portals(root, list, cull_rect, scrollbars, None, None, None);
     }
 
     /// Appends all Top-Layer `<Portal>` overlays to `list` and appends any callback-driven
@@ -995,6 +1450,7 @@ impl Compositor {
             cull_rect,
             scrollbars,
             Some(canvas2d_slots),
+            None,
             None,
         );
     }
@@ -1018,26 +1474,77 @@ impl Compositor {
             scrollbars,
             Some(canvas2d_slots),
             Some(&mut portal_slots),
+            None,
+        );
+        portal_slots
+    }
+
+    /// Appends all Top-Layer `<Portal>` overlays to `list`, recording [`PortalPaintSlot`]s,
+    /// [`Canvas2DPaintSlot`]s, and per-node [`NodePaintSlot`]s inside portals so hovering an item
+    /// inside a large `<Portal>` dropdown patches only that single item slice in place.
+    pub fn append_top_layer_portals_with_all_slots(
+        root: &LayoutNode,
+        list: &mut DisplayList,
+        viewport: Option<Rect>,
+        scrollbars: &[ScrollbarOverlay],
+        canvas2d_slots: &mut Vec<Canvas2DPaintSlot>,
+        node_slots: &mut Vec<NodePaintSlot>,
+    ) -> Vec<PortalPaintSlot> {
+        let cull_rect = Self::cull_rect_for_viewport(viewport);
+        let mut portal_slots = Vec::new();
+        Self::paint_top_layer_portals(
+            root,
+            list,
+            cull_rect,
+            scrollbars,
+            Some(canvas2d_slots),
+            Some(&mut portal_slots),
+            Some(node_slots),
         );
         portal_slots
     }
 
     /// Re-paints a single Top-Layer `<Portal>` root stacking context using the exact cull context
-    /// captured during display-list compilation, returning its new draw commands and any
-    /// callback-driven [`Canvas2DPaintSlot`]s emitted inside the portal.
-    pub fn paint_portal_slot_with_canvases(
+    /// captured during display-list compilation, returning its new draw commands and any nested
+    /// isolated, scroll, and callback-driven Canvas2D slots emitted inside the portal.
+    pub fn paint_portal_slot_full(
         node: &LayoutNode,
         slot: &PortalPaintSlot,
         scrollbars: &[ScrollbarOverlay],
-    ) -> (DisplayList, Vec<Canvas2DPaintSlot>) {
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+    ) {
+        let (list, isolated, scroll, canvas2d, _nodes) =
+            Self::paint_portal_slot_full_with_nodes(node, slot, scrollbars);
+        (list, isolated, scroll, canvas2d)
+    }
+
+    /// Re-paints a single Top-Layer `<Portal>` root stacking context and returns all nested
+    /// isolated, scroll, Canvas2D, and per-node paint slots emitted inside the portal.
+    pub fn paint_portal_slot_full_with_nodes(
+        node: &LayoutNode,
+        slot: &PortalPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (
+        DisplayList,
+        Vec<IsolatedPaintSlot>,
+        Vec<ScrollPaintSlot>,
+        Vec<Canvas2DPaintSlot>,
+        Vec<NodePaintSlot>,
+    ) {
         let mut list = DisplayList::new();
-        let mut ignored_isolated = Vec::new();
-        let mut ignored_scroll = Vec::new();
+        let mut isolated = Vec::new();
+        let mut scroll = Vec::new();
         let mut canvas2d = Vec::new();
+        let mut nodes = Vec::new();
         let mut recorder = SlotRecorder {
-            isolated: &mut ignored_isolated,
-            scroll: &mut ignored_scroll,
+            isolated: &mut isolated,
+            scroll: &mut scroll,
             canvas2d: &mut canvas2d,
+            nodes: &mut nodes,
         };
         Self::paint_stacking_context_inner(
             node,
@@ -1050,6 +1557,25 @@ impl Compositor {
             1,
             Some(&mut recorder),
         );
+        list.coalesce_redundant_clips_inner(
+            &mut isolated,
+            &mut scroll,
+            &mut canvas2d,
+            &mut nodes,
+            scrollbars,
+        );
+        (list, isolated, scroll, canvas2d, nodes)
+    }
+
+    /// Re-paints a single Top-Layer `<Portal>` root stacking context using the exact cull context
+    /// captured during display-list compilation, returning its new draw commands and any
+    /// callback-driven [`Canvas2DPaintSlot`]s emitted inside the portal.
+    pub fn paint_portal_slot_with_canvases(
+        node: &LayoutNode,
+        slot: &PortalPaintSlot,
+        scrollbars: &[ScrollbarOverlay],
+    ) -> (DisplayList, Vec<Canvas2DPaintSlot>) {
+        let (list, _, _, canvas2d) = Self::paint_portal_slot_full(node, slot, scrollbars);
         (list, canvas2d)
     }
 
@@ -1328,7 +1854,7 @@ impl Compositor {
             None,
         );
         if depth == 0 {
-            Self::paint_top_layer_portals(node, list, cull, scrollbars, None, None);
+            Self::paint_top_layer_portals(node, list, cull, scrollbars, None, None, None);
         }
     }
 
@@ -1360,22 +1886,28 @@ impl Compositor {
         scrollbars: &[ScrollbarOverlay],
         mut canvas2d_slots: Option<&mut Vec<Canvas2DPaintSlot>>,
         mut portal_slots: Option<&mut Vec<PortalPaintSlot>>,
+        mut node_slots: Option<&mut Vec<NodePaintSlot>>,
     ) {
         let mut portals = Vec::new();
         Self::collect_top_layer_portals(node, &mut portals);
-        let mut ignored_isolated = Vec::new();
-        let mut ignored_scroll = Vec::new();
         for portal in portals {
-            let start = list.commands.len();
-            if let Some(ref mut canvas2d) = canvas2d_slots {
+            let base_offset = list.commands.len();
+            let mut portal_list = DisplayList::new();
+            let mut p_isolated = Vec::new();
+            let mut p_scroll = Vec::new();
+            let mut p_canvas2d = Vec::new();
+            let mut p_nodes = Vec::new();
+            let record_any = canvas2d_slots.is_some() || node_slots.is_some();
+            if record_any {
                 let mut recorder = SlotRecorder {
-                    isolated: &mut ignored_isolated,
-                    scroll: &mut ignored_scroll,
-                    canvas2d,
+                    isolated: &mut p_isolated,
+                    scroll: &mut p_scroll,
+                    canvas2d: &mut p_canvas2d,
+                    nodes: &mut p_nodes,
                 };
                 Self::paint_stacking_context_inner(
                     portal,
-                    list,
+                    &mut portal_list,
                     root_cull,
                     root_cull,
                     &[],
@@ -1384,10 +1916,17 @@ impl Compositor {
                     1,
                     Some(&mut recorder),
                 );
+                portal_list.coalesce_redundant_clips_inner(
+                    &mut p_isolated,
+                    &mut p_scroll,
+                    &mut p_canvas2d,
+                    &mut p_nodes,
+                    scrollbars,
+                );
             } else {
                 Self::paint_stacking_context_inner(
                     portal,
-                    list,
+                    &mut portal_list,
                     root_cull,
                     root_cull,
                     &[],
@@ -1396,13 +1935,34 @@ impl Compositor {
                     1,
                     None,
                 );
+                portal_list.coalesce_redundant_clips_inner(
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    scrollbars,
+                );
             }
+            list.commands.extend(portal_list.commands);
             let end = list.commands.len();
+            if let Some(ref mut c2d_out) = canvas2d_slots {
+                for mut c in p_canvas2d {
+                    c.cmd_idx += base_offset;
+                    c2d_out.push(c);
+                }
+            }
+            if let Some(ref mut nodes_out) = node_slots {
+                for mut ns in p_nodes {
+                    ns.start += base_offset;
+                    ns.end += base_offset;
+                    nodes_out.push(ns);
+                }
+            }
             if let Some(ref mut slots) = portal_slots {
                 if portal.entity_id.is_valid() {
                     slots.push(PortalPaintSlot {
                         entity_id: portal.entity_id,
-                        start,
+                        start: base_offset,
                         end,
                         cull: root_cull,
                     });
@@ -1675,6 +2235,21 @@ impl Compositor {
         false
     }
 
+    #[inline]
+    fn should_record_node_paint_slot(node: &LayoutNode) -> bool {
+        const NODE_PATCH_MASK: u16 = strata_layout::NODE_HAS_HOVER_EFFECT
+            | strata_layout::NODE_HAS_ACTIVE_EFFECT
+            | strata_layout::NODE_HAS_GROUP_MARKER
+            | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT
+            | strata_layout::NODE_SELF_GROUP_HOVER
+            | strata_layout::NODE_HAS_TRANSITION_OR_ANIM;
+        (node.interaction_flags & NODE_PATCH_MASK) != 0
+            || node.active_transitions
+            || !node.style.transitions.is_empty()
+            || !node.style.animations.is_empty()
+            || node.style.contain.paint
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_stacking_context_inner(
         node: &LayoutNode,
@@ -1696,7 +2271,13 @@ impl Compositor {
             && !node.is_top_layer
             && Self::has_scrollbar(node, scrollbars)
             && !Self::subtree_has_top_layer_or_escaping_fixed(node);
-        let slot_start = if (record_isolated || record_scroll) && slots.is_some() {
+        let record_node = !is_root
+            && node.entity_id.is_valid()
+            && !node.is_top_layer
+            && node.scene_3d.is_none()
+            && Self::should_record_node_paint_slot(node)
+            && !Self::subtree_has_top_layer_or_escaping_fixed(node);
+        let slot_start = if (record_isolated || record_scroll || record_node) && slots.is_some() {
             Some(list.commands.len())
         } else {
             None
@@ -1740,6 +2321,19 @@ impl Compositor {
                     thumb_cmd_idx: None,
                     clip_bounds,
                     clip_radius: node.style.border_radius,
+                    is_stacking_context: true,
+                    cull,
+                    root_cull,
+                    inherited_steps: inherited_steps.to_vec(),
+                    skip_hoisted: false,
+                    depth,
+                });
+            }
+            if record_node {
+                recorder.nodes.push(NodePaintSlot {
+                    entity_id: node.entity_id,
+                    start,
+                    end,
                     is_stacking_context: true,
                     cull,
                     root_cull,
@@ -2907,7 +3501,15 @@ impl Compositor {
             && !node.is_top_layer
             && Self::has_scrollbar(node, scrollbars)
             && !Self::subtree_has_hoisted_descendants(node);
-        let scroll_start = if record_scroll {
+        let record_node = is_visible
+            && slots.is_some()
+            && node.entity_id.is_valid()
+            && !node.is_top_layer
+            && node.scene_3d.is_none()
+            && Self::should_record_node_paint_slot(node)
+            && !Self::has_scrollbar(node, scrollbars)
+            && !Self::subtree_has_hoisted_descendants(node);
+        let slot_start = if record_scroll || record_node {
             Some(list.commands.len())
         } else {
             None
@@ -3016,29 +3618,45 @@ impl Compositor {
             Self::emit_node_scrollbar(node, list, scrollbars);
         }
 
-        if let (Some(start), Some(recorder)) = (scroll_start, slots) {
-            let clip_bounds = if clips_overflow
-                && node.geometry.padding_box.width > 0.0
-                && node.geometry.padding_box.height > 0.0
-            {
-                node.geometry.padding_box
-            } else {
-                bounds
-            };
-            recorder.scroll.push(ScrollPaintSlot {
-                entity_id: node.entity_id,
-                start,
-                end: list.commands.len(),
-                thumb_cmd_idx: None,
-                clip_bounds,
-                clip_radius: border_radius,
-                is_stacking_context: false,
-                cull,
-                root_cull: cull,
-                inherited_steps: Vec::new(),
-                skip_hoisted,
-                depth,
-            });
+        if let (Some(start), Some(recorder)) = (slot_start, slots) {
+            let end = list.commands.len();
+            if record_scroll {
+                let clip_bounds = if clips_overflow
+                    && node.geometry.padding_box.width > 0.0
+                    && node.geometry.padding_box.height > 0.0
+                {
+                    node.geometry.padding_box
+                } else {
+                    bounds
+                };
+                recorder.scroll.push(ScrollPaintSlot {
+                    entity_id: node.entity_id,
+                    start,
+                    end,
+                    thumb_cmd_idx: None,
+                    clip_bounds,
+                    clip_radius: border_radius,
+                    is_stacking_context: false,
+                    cull,
+                    root_cull: cull,
+                    inherited_steps: Vec::new(),
+                    skip_hoisted,
+                    depth,
+                });
+            }
+            if record_node {
+                recorder.nodes.push(NodePaintSlot {
+                    entity_id: node.entity_id,
+                    start,
+                    end,
+                    is_stacking_context: false,
+                    cull,
+                    root_cull: cull,
+                    inherited_steps: Vec::new(),
+                    skip_hoisted,
+                    depth,
+                });
+            }
         }
     }
 }
@@ -3063,6 +3681,29 @@ struct SlotRecorder<'a> {
     isolated: &'a mut Vec<IsolatedPaintSlot>,
     scroll: &'a mut Vec<ScrollPaintSlot>,
     canvas2d: &'a mut Vec<Canvas2DPaintSlot>,
+    nodes: &'a mut Vec<NodePaintSlot>,
+}
+
+/// Command range and paint context recorded for a single hoverable, active-styled, transitionable,
+/// or paint-contained node during display-list compilation so hover and transition-colors updates
+/// can patch only the affected 1–2 node slices in place (< 50 us) without recompiling a full
+/// `<Portal>` or document display list.
+#[derive(Debug, Clone)]
+pub struct NodePaintSlot {
+    /// `EntityId` of the recorded layout node.
+    pub entity_id: strata_primitives::EntityId,
+    /// Inclusive start index into `DisplayList::commands`.
+    pub start: usize,
+    /// Exclusive end index into `DisplayList::commands`.
+    pub end: usize,
+    /// True when the slot covers a stacking context (`paint_stacking_context_inner`),
+    /// false when it covers a normal-flow `paint_node_content_inner` subtree.
+    pub is_stacking_context: bool,
+    pub(crate) cull: Option<Rect>,
+    pub(crate) root_cull: Option<Rect>,
+    pub(crate) inherited_steps: Vec<ClipScrollStep>,
+    pub skip_hoisted: bool,
+    pub(crate) depth: usize,
 }
 
 /// Recorded command index and paint callback handle for a callback-driven `<Canvas2D>` element
@@ -3274,7 +3915,7 @@ mod coalesce_clip_tests {
 
     fn draw(x: f32) -> DrawCommand {
         DrawCommand::DrawRect {
-            bounds: Rect::new(x, 0.0, 1.0, 1.0),
+            bounds: Rect::new(x, 0.0, 20.0, 20.0),
             color: Color::default(),
         }
     }
@@ -3319,5 +3960,220 @@ mod coalesce_clip_tests {
         let before = list.commands.clone();
         list.coalesce_redundant_clips();
         assert_eq!(list.commands, before);
+    }
+
+    #[test]
+    fn elides_empty_superset_and_contained_clips_and_remaps_slots() {
+        let mut list = DisplayList::new();
+        // 0..2: empty clip
+        list.push(DrawCommand::PushClip { bounds: Rect::new(0.0, 0.0, 50.0, 50.0), radius: BorderRadius::default() });
+        list.push(DrawCommand::PopClip);
+        // 2..7: outer clip (10,10,40,40) containing superset inner clip (0,0,100,100) with overflowing child
+        list.push(DrawCommand::PushClip { bounds: Rect::new(10.0, 10.0, 40.0, 40.0), radius: BorderRadius::default() });
+        list.push(DrawCommand::PushClip { bounds: Rect::new(0.0, 0.0, 100.0, 100.0), radius: BorderRadius::default() });
+        list.push(DrawCommand::DrawRect { bounds: Rect::new(5.0, 5.0, 80.0, 80.0), color: Color::rgb(255, 0, 0) });
+        list.push(DrawCommand::PopClip);
+        list.push(DrawCommand::PopClip);
+        // 7..10: contained-content clip (0,0,50,50) with child inside (10,10,10,10)
+        list.push(DrawCommand::PushClip { bounds: Rect::new(0.0, 0.0, 50.0, 50.0), radius: BorderRadius::default() });
+        let target_draw_idx = list.commands.len();
+        list.push(DrawCommand::DrawRect { bounds: Rect::new(10.0, 10.0, 10.0, 10.0), color: Color::rgb(0, 255, 0) });
+        list.push(DrawCommand::PopClip);
+
+        let mut c2d = vec![Canvas2DPaintSlot {
+            cmd_idx: target_draw_idx,
+            entity_id: strata_primitives::EntityId(1),
+            bounds: Rect::new(10.0, 10.0, 10.0, 10.0),
+            callback: crate::canvas2d::Canvas2DPaintCallback::new(std::rc::Rc::new(|_, _, _| {})),
+            css_vars: Vec::new(),
+        }];
+        let mut iso = [];
+        let mut scroll = [];
+        list.coalesce_redundant_clips_with_slots(&mut iso, &mut scroll, &mut c2d);
+
+        // Expected: outer PushClip, red DrawRect, outer PopClip, green DrawRect (4 commands total).
+        assert_eq!(list.commands.len(), 4, "got {:?}", list.commands);
+        assert!(matches!(list.commands[c2d[0].cmd_idx], DrawCommand::DrawRect { color, .. } if color == Color::rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn preserves_clip_around_transformed_geometry_and_svg_paths() {
+        // 1. PushClip wrapping PushTransform + rotated DrawRect whose pre-transform rect fits inside clip.
+        let mut list = DisplayList::new();
+        list.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radius: BorderRadius::default(),
+        });
+        list.push(DrawCommand::PushTransform {
+            matrix: strata_primitives::geom::Matrix4x4::rotation_z(0.785),
+        });
+        list.push(DrawCommand::DrawRect {
+            bounds: Rect::new(10.0, 10.0, 60.0, 60.0),
+            color: Color::rgb(0, 128, 255),
+        });
+        list.push(DrawCommand::PopTransform);
+        list.push(DrawCommand::PopClip);
+        list.coalesce_redundant_clips();
+        assert!(
+            matches!(list.commands.first(), Some(DrawCommand::PushClip { .. }))
+                && matches!(list.commands.last(), Some(DrawCommand::PopClip)),
+            "clip around transformed draw must never be elided: {:?}",
+            list.commands
+        );
+
+        // 2. PushClip wrapping DrawSvgPath whose un-inflated bounds fit inside clip.
+        let mut svg_list = DisplayList::new();
+        svg_list.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radius: BorderRadius::default(),
+        });
+        svg_list.push(DrawCommand::DrawSvgPath {
+            bounds: Rect::new(10.0, 10.0, 40.0, 40.0),
+            path_data: "M 0 0 L 40 40".to_string(),
+            stroke_color: Some(Color::rgb(255, 255, 255)),
+            fill_color: None,
+            fill_gradient: None,
+            stroke_gradient: None,
+            stroke_width: 4.0,
+            stroke_linecap: strata_layout::StrokeLineCap::Round,
+            stroke_linejoin: strata_layout::StrokeLineJoin::Round,
+            stroke_dasharray: Vec::new(),
+            fill_rule: strata_layout::FillRule::NonZero,
+            view_box: (40.0, 40.0),
+        });
+        svg_list.push(DrawCommand::PopClip);
+        svg_list.coalesce_redundant_clips();
+        assert!(
+            matches!(svg_list.commands.first(), Some(DrawCommand::PushClip { .. }))
+                && matches!(svg_list.commands.last(), Some(DrawCommand::PopClip)),
+            "clip around DrawSvgPath must never be elided: {:?}",
+            svg_list.commands
+        );
+    }
+
+    #[test]
+    fn preserves_smaller_nested_scroll_clip_around_transformed_content() {
+        let outer_bounds = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let inner_bounds = Rect::new(0.0, 80.0, 400.0, 520.0);
+        let mut list = DisplayList::new();
+        list.push(DrawCommand::PushClip {
+            bounds: outer_bounds,
+            radius: BorderRadius::default(),
+        });
+        list.push(DrawCommand::PushClip {
+            bounds: inner_bounds,
+            radius: BorderRadius::default(),
+        });
+        list.push(DrawCommand::PushTransform {
+            matrix: strata_primitives::geom::Matrix4x4::translation(0.0, -60.0, 0.0),
+        });
+        list.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 80.0, 400.0, 800.0),
+            color: Color::rgb(64, 128, 255),
+        });
+        list.push(DrawCommand::PopTransform);
+        list.push(DrawCommand::PopClip);
+        list.push(DrawCommand::PopClip);
+
+        let before = list.commands.clone();
+        let mut iso = [];
+        let mut scroll = [];
+        let mut c2d = [];
+        list.coalesce_redundant_clips_with_slots(&mut iso, &mut scroll, &mut c2d);
+
+        assert_eq!(
+            list.commands, before,
+            "smaller nested scroll PushClip must not be elided as a superset of outer clip"
+        );
+        assert!(
+            list.commands.iter().any(|cmd| matches!(
+                cmd,
+                DrawCommand::PushClip { bounds, .. } if *bounds == inner_bounds
+            )),
+            "inner scroll clip {:?} must be preserved: {:?}",
+            inner_bounds,
+            list.commands
+        );
+    }
+
+    #[test]
+    fn preserves_smaller_nested_clip_with_overflowing_child_and_elides_true_superset() {
+        // 1. Smaller nested clip around an overflowing untransformed DrawRect must be preserved.
+        let mut nested = DisplayList::new();
+        nested.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 0.0, 400.0, 600.0),
+            radius: BorderRadius::default(),
+        });
+        nested.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 80.0, 400.0, 520.0),
+            radius: BorderRadius::default(),
+        });
+        nested.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 20.0, 400.0, 700.0),
+            color: Color::rgb(255, 128, 0),
+        });
+        nested.push(DrawCommand::PopClip);
+        nested.push(DrawCommand::PopClip);
+
+        let nested_before = nested.commands.clone();
+        nested.coalesce_redundant_clips();
+        assert_eq!(
+            nested.commands, nested_before,
+            "smaller nested clip around overflowing content must be preserved"
+        );
+
+        // 2. True zero-radius superset inner clip (strictly larger than outer) IS elided,
+        // even when its child overflows the inner clip itself.
+        let mut superset = DisplayList::new();
+        superset.push(DrawCommand::PushClip {
+            bounds: Rect::new(50.0, 50.0, 100.0, 100.0),
+            radius: BorderRadius::default(),
+        });
+        superset.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 0.0, 200.0, 200.0),
+            radius: BorderRadius::default(),
+        });
+        superset.push(DrawCommand::DrawRect {
+            bounds: Rect::new(-50.0, -50.0, 400.0, 400.0),
+            color: Color::rgb(255, 0, 0),
+        });
+        superset.push(DrawCommand::PopClip);
+        superset.push(DrawCommand::PopClip);
+
+        superset.coalesce_redundant_clips();
+        assert_eq!(
+            superset.commands.len(),
+            3,
+            "true zero-radius superset inner clip should be elided: {:?}",
+            superset.commands
+        );
+        assert!(matches!(
+            superset.commands[0],
+            DrawCommand::PushClip { bounds, .. } if bounds == Rect::new(50.0, 50.0, 100.0, 100.0)
+        ));
+
+        // 3. Rounded superset inner clip (non-zero radius) must NOT be elided.
+        let mut rounded = DisplayList::new();
+        rounded.push(DrawCommand::PushClip {
+            bounds: Rect::new(50.0, 50.0, 100.0, 100.0),
+            radius: BorderRadius::default(),
+        });
+        rounded.push(DrawCommand::PushClip {
+            bounds: Rect::new(0.0, 0.0, 200.0, 200.0),
+            radius: BorderRadius::all(12.0),
+        });
+        rounded.push(DrawCommand::DrawRect {
+            bounds: Rect::new(-50.0, -50.0, 400.0, 400.0),
+            color: Color::rgb(0, 255, 0),
+        });
+        rounded.push(DrawCommand::PopClip);
+        rounded.push(DrawCommand::PopClip);
+
+        let rounded_before = rounded.commands.clone();
+        rounded.coalesce_redundant_clips();
+        assert_eq!(
+            rounded.commands, rounded_before,
+            "non-zero radius inner clip must not be elided as a rectangular superset"
+        );
     }
 }

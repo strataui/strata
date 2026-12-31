@@ -161,12 +161,52 @@ pub enum CanvasPathVerb {
     Close,
 }
 
+/// Reusable linear gradient definition for [`Canvas2DContext::fill_gradient_rect`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasLinearGradient {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub stops: Vec<(f32, Color)>,
+}
+
+impl CanvasLinearGradient {
+    /// Creates a new linear gradient spanning `(x0, y0) -> (x1, y1)` in canvas coordinates.
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self {
+            x0,
+            y0,
+            x1,
+            y1,
+            stops: Vec::new(),
+        }
+    }
+
+    /// Adds a color stop at `offset` (clamped to `[0.0, 1.0]`).
+    pub fn add_color_stop(&mut self, offset: f32, color: Color) -> &mut Self {
+        self.stops.push((offset.clamp(0.0, 1.0), color));
+        self.stops
+            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self
+    }
+}
+
 /// Renderable 2D canvas drawing instruction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasCommand {
     FillRect {
         bounds: Rect,
         color: Color,
+    },
+    /// Fills `bounds` with a linear gradient spanning `(x0, y0) -> (x1, y1)` in canvas space.
+    FillGradientRect {
+        bounds: Rect,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: Vec<(f32, Color)>,
     },
     StrokeRect {
         bounds: Rect,
@@ -864,6 +904,59 @@ impl Canvas2DContext {
     }
 
     // --- Drawing Operations ---
+
+    /// Creates a linear gradient spanning `(x0, y0) -> (x1, y1)` in current canvas coordinates.
+    pub fn create_linear_gradient(
+        &self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> CanvasLinearGradient {
+        CanvasLinearGradient::new(x0, y0, x1, y1)
+    }
+
+    /// Fills a rectangle with a linear gradient as a single GPU/CPU command (avoiding per-slice
+    /// `fill_rect` command explosions on spectrums and color pickers).
+    pub fn fill_gradient_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        gradient: &CanvasLinearGradient,
+    ) {
+        if gradient.stops.is_empty() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (rx0, ry0) = self.current_state.transform.transform_xy(x, y);
+        let (rx1, ry1) = self.current_state.transform.transform_xy(x + w, y + h);
+        let min_x = rx0.min(rx1);
+        let max_x = rx0.max(rx1);
+        let min_y = ry0.min(ry1);
+        let max_y = ry0.max(ry1);
+        let (gx0, gy0) = self
+            .current_state
+            .transform
+            .transform_xy(gradient.x0, gradient.y0);
+        let (gx1, gy1) = self
+            .current_state
+            .transform
+            .transform_xy(gradient.x1, gradient.y1);
+        let stops = gradient
+            .stops
+            .iter()
+            .map(|&(off, col)| (off, self.apply_alpha(col)))
+            .collect();
+        self.commands.push(CanvasCommand::FillGradientRect {
+            bounds: Rect::new(min_x, min_y, max_x - min_x, max_y - min_y),
+            x0: gx0,
+            y0: gy0,
+            x1: gx1,
+            y1: gy1,
+            stops,
+        });
+    }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let (x0, y0) = self.current_state.transform.transform_xy(x, y);
@@ -2021,6 +2114,82 @@ pub fn rasterize_canvas_commands(
                     state.clip_polys.push(subpaths);
                 }
             }
+            CanvasCommand::FillGradientRect {
+                bounds,
+                x0,
+                y0,
+                x1,
+                y1,
+                stops,
+            } => {
+                if stops.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+                    continue;
+                }
+                let translated = Rect::new(
+                    bounds.x + origin_x,
+                    bounds.y + origin_y,
+                    bounds.width,
+                    bounds.height,
+                );
+                let (x_min, x_max, y_min, y_max) = match state.clip {
+                    Some(c) => (
+                        translated.x.max(c.x),
+                        translated.max_x().min(c.max_x()),
+                        translated.y.max(c.y),
+                        translated.max_y().min(c.max_y()),
+                    ),
+                    None => (
+                        translated.x,
+                        translated.max_x(),
+                        translated.y,
+                        translated.max_y(),
+                    ),
+                };
+                let min_x = (x_min.floor() as isize).max(0).min(fb.width as isize) as usize;
+                let max_x = (x_max.ceil() as isize).max(0).min(fb.width as isize) as usize;
+                let min_y = (y_min.floor() as isize).max(0).min(fb.height as isize) as usize;
+                let max_y = (y_max.ceil() as isize).max(0).min(fb.height as isize) as usize;
+                let gx0 = x0 + origin_x;
+                let gy0 = y0 + origin_y;
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len_sq = (dx * dx + dy * dy).max(1e-6);
+                let mut sorted = stops.clone();
+                sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                let sample = |t: f32| -> Color {
+                    let tc = t.clamp(0.0, 1.0);
+                    if tc <= sorted[0].0 {
+                        return sorted[0].1;
+                    }
+                    for pair in sorted.windows(2) {
+                        let (t0, c0) = pair[0];
+                        let (t1, c1) = pair[1];
+                        if tc <= t1 {
+                            let span = (t1 - t0).max(1e-6);
+                            let u = ((tc - t0) / span).clamp(0.0, 1.0);
+                            return Color::from_f32(
+                                c0.r() + (c1.r() - c0.r()) * u,
+                                c0.g() + (c1.g() - c0.g()) * u,
+                                c0.b() + (c1.b() - c0.b()) * u,
+                                c0.a() + (c1.a() - c0.a()) * u,
+                            );
+                        }
+                    }
+                    sorted.last().unwrap().1
+                };
+                for y in min_y..max_y {
+                    let py = y as f32 + 0.5;
+                    for x in min_x..max_x {
+                        let px = x as f32 + 0.5;
+                        if !state.clip_polys.is_empty() && !point_passes_clip(&state, px, py) {
+                            continue;
+                        }
+                        let t = ((px - gx0) * dx + (py - gy0) * dy) / len_sq;
+                        let col = sample(t);
+                        fb.set_pixel(x, y, col);
+                    }
+                }
+            }
             CanvasCommand::FillRect { bounds, color } => {
                 let translated = Rect::new(
                     bounds.x + origin_x,
@@ -2588,5 +2757,34 @@ mod tests {
             styled_cmds.first(),
             Some(CanvasCommand::FillRect { color, .. }) if *color == Color::rgb(0xf4, 0x3f, 0x5e)
         ));
+    }
+
+    #[test]
+    fn canvas_linear_gradient_renders_ramp_and_compiles_to_single_gpu_instance() {
+        let mut ctx = Canvas2DContext::new(64.0, 16.0);
+        let mut grad = ctx.create_linear_gradient(0.0, 0.0, 64.0, 0.0);
+        grad.add_color_stop(0.0, Color::rgb(0, 0, 255));
+        grad.add_color_stop(1.0, Color::rgb(255, 0, 0));
+        ctx.fill_gradient_rect(0.0, 0.0, 64.0, 16.0, &grad);
+        let cmds = ctx.finish();
+        assert_eq!(cmds.len(), 1);
+
+        let mut fb = FrameBuffer::new(64, 16);
+        rasterize_canvas_commands(&mut fb, &cmds, 0.0, 0.0, None);
+        let left = (8 * 64 + 1) * 4;
+        let mid = (8 * 64 + 32) * 4;
+        let right = (8 * 64 + 62) * 4;
+        assert!(fb.pixels[left + 2] > fb.pixels[left]);
+        assert!(fb.pixels[right] > fb.pixels[right + 2]);
+        assert!(fb.pixels[mid] > 80 && fb.pixels[mid + 2] > 80);
+
+        let mut dl = crate::compositor::DisplayList::new();
+        dl.push(crate::compositor::DrawCommand::DrawCanvas2D {
+            bounds: Rect::new(0.0, 0.0, 64.0, 16.0),
+            commands: cmds,
+        });
+        let mut collector = crate::gpu_pipeline::UnifiedGpuCollector::new(64.0, 16.0);
+        let frame = collector.collect_hardware_frame(&dl, None);
+        assert_eq!(frame.gradients.len(), 1);
     }
 }

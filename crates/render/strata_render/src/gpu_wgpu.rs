@@ -2,7 +2,7 @@
 //! single-draw-call programmable vertex pulling for planetary/terrain tile pyramids.
 
 use crate::scene3d::{
-    Background3D, Camera3D, Geometry3D, Light3D, Material3D, OffscreenRenderOptions,
+    AlphaMode3D, Background3D, Camera3D, Geometry3D, Light3D, Material3D, OffscreenRenderOptions,
     OffscreenRgbaImage, RetainedCameraUniforms, RetainedEnvironmentAssets, RetainedGeoInstance,
     RetainedLineBatch, RetainedLineVertex, RetainedMeshAsset, RetainedOceanSurface,
     RetainedParticleBillboard, RetainedParticleLayer, RetainedParticleSprite, RetainedScene3D,
@@ -736,14 +736,28 @@ struct GpuDynamicUniforms {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuGeoInstance {
-    anchor_high: [f32; 4], // xyz = split high f32 of anchor_ecef
-    anchor_low: [f32; 4],  // xyz = split low f32 of anchor_ecef
-    col0: [f32; 4],        // xyz = model col 0 (+X East -> world m), w = roughness
-    col1: [f32; 4],        // xyz = model col 1 (+Y North -> world m), w = metalness
-    col2: [f32; 4],        // xyz = model col 2 (+Z Up -> world m), w = unlit (1.0 or 0.0)
-    base_color: [f32; 4],  // rgba
-    emissive: [f32; 4],    // xyz = emissive rgb, w = accent_mix
+    anchor_high: [f32; 4],    // xyz = split high f32 of anchor_ecef, w = alpha_cutoff
+    anchor_low: [f32; 4],     // xyz = split low f32 of anchor_ecef, w = accent_mix
+    col0: [f32; 4],           // xyz = model col 0 (+X East -> world m), w = roughness
+    col1: [f32; 4],           // xyz = model col 1 (+Y North -> world m), w = metalness
+    col2: [f32; 4],           // xyz = model col 2 (+Z Up -> world m), w = normal_scale
+    base_color: [f32; 4],     // rgba (sRGB)
+    emissive: [f32; 4],       // xyz = linear HDR emissive rgb, w = ao_strength
+    specular_ior: [f32; 4],   // xyz = specular_color (sRGB), w = ior
+    clearcoat_spec: [f32; 4], // x = clearcoat, y = clearcoat_roughness, z = clearcoat_normal_scale, w = specular_factor
+    aniso_height: [f32; 4],   // x = anisotropy, y = anisotropy_rotation_rad, z = sheen_roughness, w = height_scale
+    sheen_irid: [f32; 4],     // xyz = sheen_color (sRGB), w = iridescence
+    irid_trans: [f32; 4],     // x = iridescence_ior, y = iridescence_thickness_nm, z = transmission, w = thickness
+    attenuation: [f32; 4],    // xyz = attenuation_color (sRGB), w = attenuation_distance
+    subsurface: [f32; 4],     // xyz = subsurface_color (sRGB), w = subsurface
+    uv_params: [f32; 4],      // xy = uv_offset, zw = uv_scale
+    uv_rotation_rad: f32,
+    subsurface_radius: f32,
+    flags: u32,     // bit 0..10: receive_shadows, normal, mr, ao, emissive, clearcoat, aniso, sheen, trans, height, albedo
+    mode_bits: u32, // bits 0..1 = alpha_mode (0=Opaque, 1=Mask, 2=Blend), bit 2 = unlit
 }
+
+const _: () = assert!(std::mem::size_of::<GpuGeoInstance>() == 256);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -2353,6 +2367,18 @@ struct GpuGeoInstance {
     col2: vec4<f32>,
     base_color: vec4<f32>,
     emissive: vec4<f32>,
+    specular_ior: vec4<f32>,
+    clearcoat_spec: vec4<f32>,
+    aniso_height: vec4<f32>,
+    sheen_irid: vec4<f32>,
+    irid_trans: vec4<f32>,
+    attenuation: vec4<f32>,
+    subsurface: vec4<f32>,
+    uv_params: vec4<f32>,
+    uv_rotation_rad: f32,
+    subsurface_radius: f32,
+    flags: u32,
+    mode_bits: u32,
 }
 
 @group(0) @binding(0) var<uniform> cam: GpuCameraUniforms;
@@ -2365,16 +2391,19 @@ struct GpuGeoInstance {
 @group(2) @binding(3) var geo_mr_tex: texture_2d<f32>;
 @group(2) @binding(4) var geo_ao_tex: texture_2d<f32>;
 @group(2) @binding(5) var geo_emissive_tex: texture_2d<f32>;
+@group(2) @binding(6) var geo_clearcoat_tex: texture_2d<f32>;
+@group(2) @binding(7) var geo_anisotropy_tex: texture_2d<f32>;
+@group(2) @binding(8) var geo_sheen_tex: texture_2d<f32>;
+@group(2) @binding(9) var geo_transmission_tex: texture_2d<f32>;
+@group(2) @binding(10) var geo_height_tex: texture_2d<f32>;
 
 struct GeoVsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_rel: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) base_color: vec4<f32>,
-    @location(3) emissive: vec4<f32>,
-    @location(4) material_params: vec4<f32>,
-    @location(5) uv: vec2<f32>,
-    @location(6) extra_params: vec4<f32>,
+    @location(2) vert_color: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) inst_idx: u32,
 }
 
 @vertex
@@ -2406,12 +2435,173 @@ fn vs_geo_object(
     out.clip_pos = cam.view_proj_rte * vec4<f32>(world_rel, 1.0);
     out.world_rel = world_rel;
     out.normal = world_n;
-    out.base_color = inst.base_color * vert_color;
-    out.emissive = inst.emissive;
-    out.material_params = vec4<f32>(inst.col0.w, inst.col1.w, inst.col2.w, norm_v.w);
+    out.vert_color = vert_color;
     out.uv = vec2<f32>(pos_u.w, norm_v.w);
-    out.extra_params = vec4<f32>(inst.anchor_high.w, inst.anchor_low.w, 0.0, 0.0);
+    out.inst_idx = inst_idx;
     return out;
+}
+
+const GEO_PI: f32 = 3.14159265359;
+const GEO_INV_PI: f32 = 0.31830988618;
+
+fn geo_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn geo_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+fn geo_aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    // Narkowicz ACES Filmic curve calibrated with 0.72 pre-exposure to preserve linear mid-gray
+    // while rolling off HDR emissive radiance (1.0..50.0) and bright specular peaks smoothly.
+    let v = max(x, vec3<f32>(0.0)) * 0.72;
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((v * (a * v + b)) / (v * (c * v + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn geo_d_ggx(ndoth: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / max(GEO_PI * denom * denom, 1e-6);
+}
+
+fn geo_v_smith_ggx_correlated(ndotv: f32, ndotl: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let ggxv = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    let ggxl = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    return 0.5 / max(ggxv + ggxl, 1e-5);
+}
+
+fn geo_d_ggx_aniso(ndoth: f32, tdoth: f32, bdoth: f32, at_r: f32, ab_r: f32) -> f32 {
+    let a2 = at_r * ab_r;
+    let v = vec3<f32>(ab_r * tdoth, at_r * bdoth, a2 * ndoth);
+    let v2 = dot(v, v);
+    let w2 = a2 / max(v2, 1e-6);
+    return a2 * w2 * w2 * GEO_INV_PI;
+}
+
+fn geo_v_smith_ggx_correlated_aniso(
+    ndotv: f32,
+    ndotl: f32,
+    tdotv: f32,
+    bdotv: f32,
+    tdotl: f32,
+    bdotl: f32,
+    at_r: f32,
+    ab_r: f32,
+) -> f32 {
+    let lv = ndotl * length(vec3<f32>(at_r * tdotv, ab_r * bdotv, ndotv));
+    let ll = ndotv * length(vec3<f32>(at_r * tdotl, ab_r * bdotl, ndotl));
+    return 0.5 / max(lv + ll, 1e-5);
+}
+
+fn geo_f_schlick(u: f32, f0: vec3<f32>, f90: vec3<f32>) -> vec3<f32> {
+    let x = clamp(1.0 - u, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (f90 - f0) * (x2 * x2 * x);
+}
+
+fn geo_env_brdf_approx(f0: vec3<f32>, f90: vec3<f32>, roughness: f32, ndotv: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return max(f0 * ab.x + f90 * ab.y, vec3<f32>(0.0));
+}
+
+fn geo_d_charlie(sheen_roughness: f32, ndoth: f32) -> f32 {
+    let r = clamp(sheen_roughness, 0.04, 1.0);
+    let inv_r = 1.0 / (r * r);
+    let sin2h = max(1.0 - ndoth * ndoth, 0.0078125);
+    return (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / (2.0 * GEO_PI);
+}
+
+fn geo_v_neubelt(ndotv: f32, ndotl: f32) -> f32 {
+    return 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 1e-4);
+}
+
+// Exact Airy thin-film spectral Fresnel interference across visible RGB wavelengths (650/532/460 nm).
+fn geo_eval_iridescence(
+    outside_ior: f32,
+    eta2: f32,
+    cos_theta1: f32,
+    thickness_nm: f32,
+    base_f0: vec3<f32>,
+) -> vec3<f32> {
+    let ratio = outside_ior / max(eta2, 1.0);
+    let sin2_t2 = ratio * ratio * max(1.0 - cos_theta1 * cos_theta1, 0.0);
+    let cos_t2 = sqrt(max(1.0 - sin2_t2, 0.0));
+    let opd = 2.0 * eta2 * thickness_nm * cos_t2;
+
+    let r12_0 = (outside_ior - eta2) / (outside_ior + eta2);
+    let r12_b = r12_0 * r12_0;
+    let r12 = r12_b + (1.0 - r12_b) * pow(clamp(1.0 - cos_theta1, 0.0, 1.0), 5.0);
+    let phi12 = select(0.0, GEO_PI, eta2 > outside_ior);
+
+    let sqrt_f0 = sqrt(clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.99)));
+    let eta3 = (vec3<f32>(1.0) + sqrt_f0) / max(vec3<f32>(1.0) - sqrt_f0, vec3<f32>(0.005));
+    let r23_0 = (vec3<f32>(eta2) - eta3) / (vec3<f32>(eta2) + eta3);
+    let r23_b = r23_0 * r23_0;
+    let r23 = r23_b + (vec3<f32>(1.0) - r23_b) * pow(clamp(1.0 - cos_t2, 0.0, 1.0), 5.0);
+    let phi23 = select(vec3<f32>(0.0), vec3<f32>(GEO_PI), eta3 > vec3<f32>(eta2));
+
+    let phi = (2.0 * GEO_PI * opd) / vec3<f32>(650.0, 532.0, 460.0) + phi23 - vec3<f32>(phi12);
+    let r12_v = vec3<f32>(r12);
+    let cross_term = 2.0 * sqrt(max(r12_v * r23, vec3<f32>(0.0))) * cos(phi);
+    let num = r12_v + r23 + cross_term;
+    let den = vec3<f32>(1.0) + r12_v * r23 + cross_term;
+    return clamp(num / max(den, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn geo_eval_env_ibl(
+    dir: vec3<f32>,
+    roughness: f32,
+    local_up: vec3<f32>,
+    sun_dir: vec3<f32>,
+    dn: f32,
+    day_t: f32,
+    overcast: f32,
+) -> vec3<f32> {
+    let key_align = max(dot(dir, sun_dir), 0.0);
+    let r2 = roughness * roughness;
+
+    // Studio dome environment (RetainedScene3D previews & dn == 0)
+    let st_y = clamp(dir.y, -1.0, 1.0);
+    let st_hemi = 0.5 + 0.5 * st_y;
+    let st_zenith = vec3<f32>(0.60, 0.66, 0.76);
+    let st_horizon = vec3<f32>(0.38, 0.42, 0.47);
+    let st_ground = vec3<f32>(0.13, 0.14, 0.17);
+    let st_sharp = select(
+        mix(st_ground, st_horizon, smoothstep(-0.75, 0.0, st_y)),
+        mix(st_horizon, st_zenith, smoothstep(0.0, 0.85, st_y)),
+        st_y >= 0.0,
+    );
+    let st_softbox = geo_srgb_to_linear(max(cam.sun_color.rgb, vec3<f32>(0.25)))
+        * pow(key_align, mix(40.0, 3.5, r2)) * mix(0.85, 0.16, roughness);
+    let st_avg = mix(st_ground, st_zenith, 0.52) * (0.76 + 0.34 * st_hemi);
+    let studio_env = mix(st_sharp + st_softbox, st_avg + st_softbox * 0.30, r2);
+
+    // Planetary outdoor sky/ground hemisphere environment (EarthViewport & dn > 0)
+    let pl_y = clamp(dot(dir, local_up), -1.0, 1.0);
+    let sky_top_lin = max(geo_srgb_to_linear(cam.sky_top.rgb), vec3<f32>(0.14, 0.24, 0.46) * day_t);
+    let sky_bot_lin = max(geo_srgb_to_linear(cam.sky_bottom.rgb), vec3<f32>(0.34, 0.42, 0.54) * day_t);
+    let ground_lin = vec3<f32>(0.07, 0.08, 0.10) * mix(0.25, 1.0, day_t);
+    let amb_lin = geo_srgb_to_linear(cam.ambient_color.rgb);
+    let pl_sharp = select(
+        mix(ground_lin, sky_bot_lin, smoothstep(-0.65, 0.0, pl_y)),
+        mix(sky_bot_lin, sky_top_lin, smoothstep(0.0, 0.85, pl_y)),
+        pl_y >= 0.0,
+    ) * mix(1.0, 0.65, overcast);
+    let pl_avg = max(amb_lin * 1.05, mix(ground_lin, sky_top_lin, 0.52) * day_t * mix(1.0, 0.70, overcast));
+    let planet_env = max(mix(pl_sharp, pl_avg, r2), amb_lin * 0.42);
+
+    return mix(studio_env, planet_env, dn);
 }
 
 fn sample_geo_shadow(world_rel: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, shadow_radius: f32) -> f32 {
@@ -2435,101 +2625,447 @@ fn sample_geo_shadow(world_rel: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, sha
 }
 
 @fragment
-fn fs_geo_object(in: GeoVsOut) -> @location(0) vec4<f32> {
-    // Evaluate all implicit-derivative operations in uniform control flow before any branch.
-    let tex = textureSample(geo_albedo_tex, geo_albedo_sampler, in.uv);
-    let normal_sample = textureSample(geo_normal_tex, geo_albedo_sampler, in.uv);
-    let mr_sample = textureSample(geo_mr_tex, geo_albedo_sampler, in.uv);
-    let ao_sample = textureSample(geo_ao_tex, geo_albedo_sampler, in.uv);
-    let emissive_sample = textureSample(geo_emissive_tex, geo_albedo_sampler, in.uv);
+fn fs_geo_object(in: GeoVsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let inst = geo_instances[in.inst_idx];
+
+    // Affine UV transform + screen-space derivatives in uniform control flow.
+    let c_uv = cos(inst.uv_rotation_rad);
+    let s_uv = sin(inst.uv_rotation_rad);
+    let su = in.uv * inst.uv_params.zw;
+    let base_uv = vec2<f32>(
+        su.x * c_uv - su.y * s_uv,
+        su.x * s_uv + su.y * c_uv,
+    ) + inst.uv_params.xy;
     let dp1 = dpdx(in.world_rel);
     let dp2 = dpdy(in.world_rel);
-    let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);
+    let duv1 = dpdx(base_uv);
+    let duv2 = dpdy(base_uv);
 
-    let flags = u32(max(in.extra_params.y, 0.0) + 0.5);
+    let flags = inst.flags;
     let receive_shadows = (flags & 1u) != 0u;
     let has_normal_map = (flags & 2u) != 0u;
     let has_mr_map = (flags & 4u) != 0u;
     let has_ao_map = (flags & 8u) != 0u;
     let has_emissive_map = (flags & 16u) != 0u;
+    let has_clearcoat_map = (flags & 32u) != 0u;
+    let has_anisotropy_map = (flags & 64u) != 0u;
+    let has_sheen_map = (flags & 128u) != 0u;
+    let has_transmission_map = (flags & 256u) != 0u;
+    let has_height_map = (flags & 512u) != 0u;
+    let has_albedo_map = (flags & 1024u) != 0u;
 
-    let tinted = in.base_color * tex;
-    let accent_t = clamp(in.material_params.w * in.emissive.w, 0.0, 1.0);
-    let albedo = mix(tinted.rgb, vec3<f32>(0.97, 0.99, 1.0), accent_t);
-    let emissive_term = select(in.emissive.rgb, in.emissive.rgb * emissive_sample.rgb, has_emissive_map);
+    let alpha_mode = inst.mode_bits & 3u; // 0 = Opaque, 1 = Mask, 2 = Blend
+    let is_unlit = (inst.mode_bits & 4u) != 0u;
+    let target_is_srgb = (inst.mode_bits & 8u) != 0u;
 
-    if (in.material_params.z >= 0.5) {
-        return vec4<f32>(clamp(albedo + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0)), tinted.a);
+    let view_dir = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        normalize(-in.world_rel),
+        dot(in.world_rel, in.world_rel) > 1e-8,
+    );
+
+    // Geometric normal & orthonormal TBN frame (with degenerate-UV fallback for anisotropic shading).
+    let len_sq = dot(in.normal, in.normal);
+    var ng = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len_sq > 1e-10);
+    if (!front_facing && dot(ng, view_dir) < 0.0) {
+        ng = -ng;
     }
 
-    let len_sq = dot(in.normal, in.normal);
-    var n = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len_sq > 1e-10);
-    if (has_normal_map) {
-        let dp2perp = cross(dp2, n);
-        let dp1perp = cross(n, dp1);
-        let raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
-        let raw_b = dp2perp * duv1.y + dp1perp * duv2.y;
-        let inv_max = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
-        if (inv_max > 1e-10) {
-            let inv_s = inverseSqrt(inv_max);
-            let t_vec = raw_t * inv_s;
-            let b_vec = raw_b * inv_s;
-            let map_n = normal_sample.xyz * 2.0 - vec3<f32>(1.0);
-            n = normalize(t_vec * map_n.x + b_vec * map_n.y + n * max(map_n.z, 0.01));
+    let dp2perp = cross(dp2, ng);
+    let dp1perp = cross(ng, dp1);
+    let raw_t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let raw_b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let inv_max = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
+    var t_vec: vec3<f32>;
+    var b_vec: vec3<f32>;
+    var has_uv_tbn = false;
+    if (inv_max > 1e-10) {
+        let inv_s = inverseSqrt(inv_max);
+        let rt = raw_t * inv_s;
+        let rb = raw_b * inv_s;
+        let ortho_t = rt - ng * dot(ng, rt);
+        if (dot(ortho_t, ortho_t) > 1e-8) {
+            t_vec = normalize(ortho_t);
+            let sign_b = select(-1.0, 1.0, dot(cross(ng, t_vec), rb) >= 0.0);
+            b_vec = cross(ng, t_vec) * sign_b;
+            has_uv_tbn = true;
+        } else {
+            let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(ng.z) < 0.95);
+            t_vec = normalize(cross(up_ref, ng));
+            b_vec = cross(ng, t_vec);
+        }
+    } else {
+        let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(ng.z) < 0.95);
+        t_vec = normalize(cross(up_ref, ng));
+        b_vec = cross(ng, t_vec);
+    }
+
+    // Parallax Occlusion height offset when height_texture is bound and height_scale > 0.
+    var uv = base_uv;
+    let height_scale = max(inst.aniso_height.w, 0.0);
+    if (has_height_map && height_scale > 1e-4 && has_uv_tbn) {
+        let vt_z = max(dot(view_dir, ng), 0.15);
+        let p_dir = vec2<f32>(dot(view_dir, t_vec), dot(view_dir, b_vec)) / vt_z * clamp(height_scale, 0.0, 0.25);
+        let layer_step = 0.25;
+        let delta_uv = p_dir * layer_step;
+        var cur_uv = base_uv;
+        var cur_layer = 0.0;
+        var cur_depth = 1.0 - textureSampleGrad(geo_height_tex, geo_albedo_sampler, cur_uv, duv1, duv2).r;
+        var prev_uv = cur_uv;
+        var prev_depth = cur_depth;
+        for (var si = 0; si < 4; si = si + 1) {
+            if (cur_layer >= cur_depth) {
+                break;
+            }
+            prev_uv = cur_uv;
+            prev_depth = cur_depth;
+            cur_uv = cur_uv - delta_uv;
+            cur_layer = cur_layer + layer_step;
+            cur_depth = 1.0 - textureSampleGrad(geo_height_tex, geo_albedo_sampler, cur_uv, duv1, duv2).r;
+        }
+        let after_d = cur_depth - cur_layer;
+        let before_d = prev_depth - (cur_layer - layer_step);
+        let denom = after_d - before_d;
+        let w = select(0.0, clamp(after_d / denom, 0.0, 1.0), abs(denom) > 1e-5);
+        uv = mix(cur_uv, prev_uv, w);
+    }
+
+    // Albedo & alpha cutout.
+    var tex = vec4<f32>(1.0);
+    if (has_albedo_map) {
+        tex = textureSampleGrad(geo_albedo_tex, geo_albedo_sampler, uv, duv1, duv2);
+    }
+    let tinted = inst.base_color * in.vert_color * tex;
+    let alpha_cutoff = clamp(inst.anchor_high.w, 0.0, 1.0);
+    if (alpha_mode == 1u && tinted.a < alpha_cutoff) {
+        discard;
+    }
+
+    let accent_t = clamp(in.uv.y * inst.anchor_low.w, 0.0, 1.0);
+    let albedo_srgb = mix(tinted.rgb, vec3<f32>(0.97, 0.99, 1.0), accent_t);
+
+    var emissive_term = max(inst.emissive.xyz, vec3<f32>(0.0));
+    if (has_emissive_map) {
+        let em_tex = textureSampleGrad(geo_emissive_tex, geo_albedo_sampler, uv, duv1, duv2).rgb;
+        emissive_term = emissive_term * geo_srgb_to_linear(em_tex);
+    }
+
+    var out_alpha = select(tinted.a, 1.0, alpha_mode == 1u);
+    if (is_unlit) {
+        let max_em = max(emissive_term.r, max(emissive_term.g, emissive_term.b));
+        if (max_em > 1.001) {
+            let hdr_u = geo_srgb_to_linear(albedo_srgb) + emissive_term;
+            let tm = geo_aces_filmic(hdr_u);
+            let enc = select(geo_linear_to_srgb(tm), tm, target_is_srgb);
+            return vec4<f32>(enc, out_alpha);
+        }
+        let srgb_u = clamp(albedo_srgb + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0));
+        let enc_u = select(srgb_u, geo_srgb_to_linear(srgb_u), target_is_srgb);
+        return vec4<f32>(enc_u, out_alpha);
+    }
+
+    // Normal mapping for base and clearcoat layers.
+    var n = ng;
+    var nc = ng;
+    let normal_scale = clamp(inst.col2.w, 0.0, 4.0);
+    let cc_normal_scale = clamp(inst.clearcoat_spec.z, 0.0, 4.0);
+    if (has_normal_map && has_uv_tbn) {
+        let map_n_raw = textureSampleGrad(geo_normal_tex, geo_albedo_sampler, uv, duv1, duv2).xyz * 2.0 - vec3<f32>(1.0);
+        if (normal_scale > 1e-4) {
+            let n_ts = normalize(vec3<f32>(map_n_raw.xy * normal_scale, max(map_n_raw.z, 0.01)));
+            n = normalize(t_vec * n_ts.x + b_vec * n_ts.y + ng * n_ts.z);
+        }
+        if (cc_normal_scale > 1e-4) {
+            let nc_ts = normalize(vec3<f32>(map_n_raw.xy * cc_normal_scale, max(map_n_raw.z, 0.01)));
+            nc = normalize(t_vec * nc_ts.x + b_vec * nc_ts.y + ng * nc_ts.z);
         }
     }
 
-    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-in.world_rel), dot(in.world_rel, in.world_rel) > 1e-8);
-    let sun_dir = normalize(cam.sun_dir.xyz);
-
-    var roughness = clamp(in.material_params.x, 0.05, 1.0);
-    var metalness = clamp(in.material_params.y, 0.0, 1.0);
+    // Material scalar & texture parameters.
+    let albedo_lin = geo_srgb_to_linear(albedo_srgb);
+    var roughness = clamp(inst.col0.w, 0.04, 1.0);
+    var metalness = clamp(inst.col1.w, 0.0, 1.0);
     if (has_mr_map) {
-        roughness = clamp(roughness * mr_sample.g, 0.05, 1.0);
-        metalness = clamp(metalness * mr_sample.b, 0.0, 1.0);
+        let mr_s = textureSampleGrad(geo_mr_tex, geo_albedo_sampler, uv, duv1, duv2);
+        roughness = clamp(roughness * mr_s.g, 0.04, 1.0);
+        metalness = clamp(metalness * mr_s.b, 0.0, 1.0);
     }
-    let ao = select(1.0, clamp(ao_sample.r, 0.0, 1.0), has_ao_map);
 
+    let ao_strength = clamp(inst.emissive.w, 0.0, 1.0);
+    var ao = 1.0;
+    if (has_ao_map) {
+        let ao_raw = clamp(textureSampleGrad(geo_ao_tex, geo_albedo_sampler, uv, duv1, duv2).r, 0.0, 1.0);
+        ao = mix(1.0, ao_raw, ao_strength);
+    }
+
+    // Dielectric F0/F90 from IOR + specular_factor + specular_color, blended with metallic albedo.
+    let ior = clamp(inst.specular_ior.w, 1.0, 2.5);
+    let ior_r = (ior - 1.0) / (ior + 1.0);
+    let dielectric_f0_s = ior_r * ior_r;
+    let spec_factor = clamp(inst.clearcoat_spec.w, 0.0, 1.0);
+    let spec_color_lin = geo_srgb_to_linear(clamp(inst.specular_ior.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let dielectric_f0 = min(vec3<f32>(dielectric_f0_s) * spec_color_lin, vec3<f32>(1.0)) * spec_factor;
+    let dielectric_f90 = vec3<f32>(spec_factor);
+    let f0_base = mix(dielectric_f0, albedo_lin, metalness);
+    let f90_base = mix(dielectric_f90, vec3<f32>(1.0), metalness);
+
+    // Clearcoat parameters.
+    var clearcoat = clamp(inst.clearcoat_spec.x, 0.0, 1.0);
+    let cc_rough = clamp(inst.clearcoat_spec.y, 0.04, 1.0);
+    if (has_clearcoat_map && clearcoat > 1e-4) {
+        let cc_tex = textureSampleGrad(geo_clearcoat_tex, geo_albedo_sampler, uv, duv1, duv2);
+        clearcoat = clamp(clearcoat * cc_tex.r, 0.0, 1.0);
+    }
+
+    // Anisotropy parameters & tangent frame aligned with shading normal `n`.
+    var aniso_strength = clamp(inst.aniso_height.x, -1.0, 1.0);
+    let c_aniso = cos(inst.aniso_height.y);
+    let s_aniso = sin(inst.aniso_height.y);
+    var aniso_dir = vec2<f32>(c_aniso, s_aniso);
+    if (has_anisotropy_map && abs(aniso_strength) > 1e-4) {
+        let a_tex = textureSampleGrad(geo_anisotropy_tex, geo_albedo_sampler, uv, duv1, duv2);
+        let map_d = a_tex.xy * 2.0 - vec2<f32>(1.0);
+        if (dot(map_d, map_d) > 1e-5) {
+            let rot_d = vec2<f32>(
+                map_d.x * c_aniso - map_d.y * s_aniso,
+                map_d.x * s_aniso + map_d.y * c_aniso,
+            );
+            aniso_dir = normalize(rot_d);
+        }
+        aniso_strength = clamp(aniso_strength * a_tex.z, -1.0, 1.0);
+    }
+    let use_aniso = abs(aniso_strength) > 1e-3;
+    let alpha_iso = max(roughness * roughness, 0.0016);
+    let at_r = clamp(alpha_iso * (1.0 + aniso_strength), 0.002, 1.0);
+    let ab_r = clamp(alpha_iso * (1.0 - aniso_strength), 0.002, 1.0);
+    let ortho_ts = t_vec - n * dot(n, t_vec);
+    let t_s = select(
+        normalize(cross(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.95), n)),
+        normalize(ortho_ts),
+        dot(ortho_ts, ortho_ts) > 1e-8,
+    );
+    let b_s = cross(n, t_s);
+    let at = normalize(t_s * aniso_dir.x + b_s * aniso_dir.y);
+    let ab = cross(n, at);
+
+    // Sheen parameters.
+    var sheen_col_lin = geo_srgb_to_linear(clamp(inst.sheen_irid.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let sheen_rough = clamp(inst.aniso_height.z, 0.04, 1.0);
+    if (has_sheen_map) {
+        let sh_tex = textureSampleGrad(geo_sheen_tex, geo_albedo_sampler, uv, duv1, duv2).rgb;
+        sheen_col_lin = sheen_col_lin * geo_srgb_to_linear(sh_tex);
+    }
+    let sheen_max = max(sheen_col_lin.r, max(sheen_col_lin.g, sheen_col_lin.b));
+
+    // Iridescence parameters.
+    let iridescence = clamp(inst.sheen_irid.w, 0.0, 1.0);
+    let irid_ior = clamp(inst.irid_trans.x, 1.0, 2.5);
+    let irid_thickness = clamp(inst.irid_trans.y, 100.0, 1200.0);
+
+    // Transmission & Beer-Lambert attenuation parameters.
+    var transmission = clamp(inst.irid_trans.z, 0.0, 1.0);
+    if (has_transmission_map && transmission > 1e-4) {
+        let tr_tex = textureSampleGrad(geo_transmission_tex, geo_albedo_sampler, uv, duv1, duv2);
+        transmission = clamp(transmission * tr_tex.r, 0.0, 1.0);
+    }
+    transmission = transmission * (1.0 - metalness);
+    let thickness = clamp(inst.irid_trans.w, 0.0, 10.0);
+    let atten_color_lin = max(
+        geo_srgb_to_linear(clamp(inst.attenuation.xyz, vec3<f32>(0.0), vec3<f32>(1.0))),
+        vec3<f32>(1e-4),
+    );
+    let atten_dist = max(inst.attenuation.w, 1e-4);
+
+    // Subsurface parameters.
+    let subsurface = clamp(inst.subsurface.w, 0.0, 1.0);
+    let sss_color_lin = geo_srgb_to_linear(clamp(inst.subsurface.xyz, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let sss_radius = clamp(inst.subsurface_radius, 0.05, 5.0);
+
+    // Lighting environment (unified studio preview + planetary outdoor lighting).
+    let sun_dir = select(
+        vec3<f32>(0.45, 0.72, 0.53),
+        normalize(cam.sun_dir.xyz),
+        dot(cam.sun_dir.xyz, cam.sun_dir.xyz) > 1e-6,
+    );
     let dn = max(clamp(cam.env_params.x, 0.0, 1.0), clamp(cam.atmo_25d_params.z * cam.env_params.z, 0.0, 1.0));
+    let overcast = clamp(cam.weather_opt_params.x, 0.0, 1.0);
     let shadow_w = clamp(cam.atmo_25d_params.w, 0.0, 1.0);
     var shadow_f = 1.0;
     if (receive_shadows && shadow_w > 0.001) {
-        shadow_f = mix(1.0, sample_geo_shadow(in.world_rel, n, sun_dir, max(cam.weather_opt_params.w, 10.0)), shadow_w * (1.0 - cam.weather_opt_params.x * 0.55));
+        shadow_f = mix(
+            1.0,
+            sample_geo_shadow(in.world_rel, n, sun_dir, max(cam.weather_opt_params.w, 10.0)),
+            shadow_w * (1.0 - overcast * 0.55),
+        );
     }
-
-    let ndotl_sun = max(dot(n, sun_dir), 0.0) * shadow_f;
-    let ndotv = max(dot(n, view_dir), 0.0);
-    let hemi = 0.5 + 0.5 * dot(n, view_dir);
 
     let world_pos = cam.eye_high.xyz + cam.eye_low.xyz + in.world_rel;
     let local_up = select(vec3<f32>(0.0, 0.0, 1.0), normalize(world_pos), dot(world_pos, world_pos) > 1e-6);
     let sun_elev = dot(local_up, sun_dir);
     let day_t = smoothstep(-0.08, 0.24, sun_elev);
-    let sky_hemi = 0.5 + 0.5 * dot(n, local_up);
-    let day_sky_amb = mix(vec3<f32>(0.30, 0.36, 0.46), vec3<f32>(0.50, 0.56, 0.66), sky_hemi)
-        * mix(1.0, 0.70, cam.weather_opt_params.x);
-    let day_amb = max(cam.ambient_color.rgb * (0.85 + 0.45 * hemi), day_sky_amb * day_t);
-    let sun_scale = mix(1.0, 1.18, day_t) * (1.0 - cam.weather_opt_params.x * 0.55);
+    let sun_lin = geo_srgb_to_linear(max(cam.sun_color.rgb, vec3<f32>(0.02)));
+    let studio_key_rad = sun_lin * 2.15;
+    let planet_key_rad = sun_lin * mix(0.70, 2.05, day_t) * (1.0 - overcast * 0.55);
+    let key_radiance = mix(studio_key_rad, planet_key_rad, dn) * shadow_f;
 
-    let studio_lit = vec3<f32>(0.42 + 0.24 * hemi) * ao + vec3<f32>(0.52) * max(ndotl_sun, ndotv * 0.65);
-    let day_lit = day_amb * ao + cam.sun_color.rgb * (ndotl_sun * sun_scale);
-    let diffuse_light = mix(studio_lit, day_lit, dn);
+    let ndotv = max(dot(n, view_dir), 1e-4);
+    let ndotv_c = max(dot(nc, view_dir), 1e-4);
+    let tdotv = dot(at, view_dir);
+    let bdotv = dot(ab, view_dir);
 
-    let half_vec = select(view_dir, normalize(sun_dir + view_dir), dot(sun_dir + view_dir, sun_dir + view_dir) > 1e-6);
-    let ndoth = max(dot(n, half_vec), 0.0);
-    let shininess = mix(96.0, 8.0, roughness * roughness);
-    let spec_strength = (1.0 - roughness * 0.75) * mix(0.22, 0.85, metalness);
-    let f0 = mix(vec3<f32>(0.04), albedo, metalness);
-    let spec = f0 * pow(ndoth, shininess) * spec_strength * max(ndotl_sun, 1.0 - dn);
+    // Direct Key Light evaluation (Cook-Torrance GGX + Aniso + Iridescence + Subsurface + Sheen + Clearcoat).
+    let ndotl_raw = dot(n, sun_dir);
+    let ndotl = max(ndotl_raw, 0.0);
+    let h_sum = sun_dir + view_dir;
+    let h_vec = select(view_dir, normalize(h_sum), dot(h_sum, h_sum) > 1e-6);
+    let ndoth = max(dot(n, h_vec), 0.0);
+    let vdoth = max(dot(view_dir, h_vec), 0.0);
 
-    let clearcoat = clamp(in.extra_params.x, 0.0, 1.0);
-    let cc_fresnel = 0.04 + 0.96 * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-    let cc_spec = vec3<f32>(1.0) * pow(ndoth, 180.0) * clearcoat * (0.35 + 0.65 * cc_fresnel) * max(ndotl_sun, 1.0 - dn);
+    var f_direct = geo_f_schlick(vdoth, f0_base, f90_base);
+    if (iridescence > 1e-3) {
+        let irid_d = geo_eval_iridescence(1.0, irid_ior, vdoth, irid_thickness, f0_base);
+        f_direct = mix(f_direct, irid_d, iridescence);
+    }
 
-    let diffuse_albedo = albedo * (1.0 - metalness * 0.45);
-    let color = clamp(diffuse_albedo * diffuse_light + spec + cc_spec + emissive_term, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(color, tinted.a);
+    var d_spec: f32;
+    var v_spec: f32;
+    if (use_aniso) {
+        let tdoth = dot(at, h_vec);
+        let bdoth = dot(ab, h_vec);
+        let tdotl = dot(at, sun_dir);
+        let bdotl = dot(ab, sun_dir);
+        d_spec = geo_d_ggx_aniso(ndoth, tdoth, bdoth, at_r, ab_r);
+        v_spec = geo_v_smith_ggx_correlated_aniso(ndotv, max(ndotl, 1e-4), tdotv, bdotv, tdotl, bdotl, at_r, ab_r);
+    } else {
+        d_spec = geo_d_ggx(ndoth, alpha_iso);
+        v_spec = geo_v_smith_ggx_correlated(ndotv, max(ndotl, 1e-4), alpha_iso);
+    }
+    let spec_direct = f_direct * (d_spec * v_spec) * key_radiance * ndotl;
+
+    let kd_direct = (vec3<f32>(1.0) - f_direct) * (1.0 - metalness) * (1.0 - transmission);
+    var diff_direct = kd_direct * albedo_lin * GEO_INV_PI * key_radiance * ndotl;
+
+    if (subsurface > 1e-3 && metalness < 0.999) {
+        let wrap = clamp(0.32 + 0.42 * min(sss_radius, 1.5), 0.1, 1.0);
+        let wrap_diff = max((ndotl_raw + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0);
+        let back_l = normalize(sun_dir + n * (0.35 + 0.22 * min(sss_radius, 1.0)));
+        let back_scatter = pow(clamp(dot(view_dir, -back_l), 0.0, 1.0), mix(4.5, 1.8, clamp(sss_radius * 0.35, 0.0, 1.0)))
+            * (0.35 + 0.65 * clamp(sss_radius, 0.0, 1.5));
+        let sss_direct = sss_color_lin * albedo_lin * (1.0 - metalness) * (1.0 - transmission)
+            * key_radiance * (wrap_diff * 0.70 + back_scatter * 0.55) * GEO_INV_PI;
+        diff_direct = mix(diff_direct, diff_direct * 0.42 + sss_direct * 1.45, subsurface);
+    }
+
+    // Soft studio fill light (active when dn < 1.0 so studio spheres & brushed metals model cleanly on all sides).
+    var fill_diff = vec3<f32>(0.0);
+    var fill_spec = vec3<f32>(0.0);
+    if (dn < 0.999) {
+        let fill_dir = normalize(vec3<f32>(-sun_dir.x * 0.80, -sun_dir.y * 0.55 + 0.42, max(sun_dir.z * 0.35, 0.28)));
+        let fill_rad = vec3<f32>(0.34, 0.39, 0.48) * (1.0 - dn);
+        let ndotl_f = max(dot(n, fill_dir), 0.0);
+        let hf_sum = fill_dir + view_dir;
+        let hf = select(view_dir, normalize(hf_sum), dot(hf_sum, hf_sum) > 1e-6);
+        let ndoth_f = max(dot(n, hf), 0.0);
+        let vdoth_f = max(dot(view_dir, hf), 0.0);
+        var f_fill = geo_f_schlick(vdoth_f, f0_base, f90_base);
+        if (iridescence > 1e-3) {
+            f_fill = mix(f_fill, geo_eval_iridescence(1.0, irid_ior, vdoth_f, irid_thickness, f0_base), iridescence);
+        }
+        let d_f = select(
+            geo_d_ggx(ndoth_f, alpha_iso),
+            geo_d_ggx_aniso(ndoth_f, dot(at, hf), dot(ab, hf), at_r, ab_r),
+            use_aniso,
+        );
+        let v_f = geo_v_smith_ggx_correlated(ndotv, max(ndotl_f, 1e-4), alpha_iso);
+        fill_spec = f_fill * (d_f * v_f) * fill_rad * ndotl_f;
+        fill_diff = (vec3<f32>(1.0) - f_fill) * (1.0 - metalness) * (1.0 - transmission)
+            * albedo_lin * GEO_INV_PI * fill_rad * ndotl_f;
+    }
+
+    // Split-sum hemisphere IBL (diffuse irradiance + anisotropic/bent specular reflection).
+    var ibl_refl_dir = reflect(-view_dir, n);
+    if (use_aniso) {
+        let aniso_tangent = select(at, ab, aniso_strength < 0.0);
+        let bent_n = normalize(mix(n, normalize(cross(cross(aniso_tangent, view_dir), aniso_tangent)), abs(aniso_strength) * 0.55));
+        ibl_refl_dir = reflect(-view_dir, bent_n);
+    }
+    let ibl_diffuse_env = geo_eval_env_ibl(n, 1.0, local_up, sun_dir, dn, day_t, overcast);
+    let ibl_spec_env = geo_eval_env_ibl(ibl_refl_dir, roughness, local_up, sun_dir, dn, day_t, overcast);
+
+    var f_ibl = geo_env_brdf_approx(f0_base, f90_base, roughness, ndotv);
+    if (iridescence > 1e-3) {
+        let irid_v = geo_eval_iridescence(1.0, irid_ior, ndotv, irid_thickness, f0_base);
+        let irid_env = geo_env_brdf_approx(irid_v, vec3<f32>(1.0), roughness, ndotv);
+        f_ibl = mix(f_ibl, irid_env, iridescence);
+    }
+    let spec_ao = clamp(pow(ndotv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    let spec_ibl = ibl_spec_env * f_ibl * spec_ao;
+    let kd_ibl = max(vec3<f32>(1.0) - f_ibl, vec3<f32>(0.0)) * (1.0 - metalness) * (1.0 - transmission);
+    var diff_ibl = kd_ibl * albedo_lin * ibl_diffuse_env * ao;
+    if (subsurface > 1e-3 && metalness < 0.999) {
+        let ibl_back = geo_eval_env_ibl(-n, 1.0, local_up, sun_dir, dn, day_t, overcast);
+        diff_ibl = mix(diff_ibl, diff_ibl * 0.75 + sss_color_lin * albedo_lin * ibl_back * (1.0 - metalness) * (1.0 - transmission) * 0.45 * ao, subsurface);
+    }
+
+    // Charlie Sheen grazing retro-reflection layer.
+    var sheen_total = vec3<f32>(0.0);
+    var sheen_base_scale = 1.0;
+    if (sheen_max > 1e-4) {
+        let sh_direct = sheen_col_lin * geo_d_charlie(sheen_rough, ndoth) * geo_v_neubelt(ndotv, max(ndotl, 1e-4))
+            * key_radiance * ndotl;
+        let sh_grazing = pow(clamp(1.0 - ndotv, 0.0, 1.0), mix(1.6, 4.2, 1.0 - sheen_rough));
+        let sh_ibl = sheen_col_lin * sh_grazing * ibl_diffuse_env * 0.65 * ao;
+        sheen_total = sh_direct + sh_ibl;
+        sheen_base_scale = clamp(1.0 - sheen_max * (0.12 + 0.32 * (1.0 - ndotv)), 0.15, 1.0);
+    }
+
+    // Clearcoat GGX layer with independent roughness, normal, and energy-conserving base attenuation.
+    var cc_total = vec3<f32>(0.0);
+    var cc_base_atten = 1.0;
+    if (clearcoat > 1e-4) {
+        let alpha_cc = max(cc_rough * cc_rough, 0.0016);
+        let ndotl_c = max(dot(nc, sun_dir), 0.0);
+        let ndoth_c = max(dot(nc, h_vec), 0.0);
+        let fc_direct = 0.04 + 0.96 * pow(clamp(1.0 - vdoth, 0.0, 1.0), 5.0);
+        let dc = geo_d_ggx(ndoth_c, alpha_cc);
+        let vc = geo_v_smith_ggx_correlated(ndotv_c, max(ndotl_c, 1e-4), alpha_cc);
+        let cc_direct = vec3<f32>(dc * vc * fc_direct) * clearcoat * key_radiance * ndotl_c;
+
+        let fc_view = 0.04 + 0.96 * pow(clamp(1.0 - ndotv_c, 0.0, 1.0), 5.0);
+        let cc_refl = geo_eval_env_ibl(reflect(-view_dir, nc), cc_rough, local_up, sun_dir, dn, day_t, overcast);
+        let cc_ibl = cc_refl * (fc_view * clearcoat) * spec_ao;
+        cc_total = cc_direct + cc_ibl;
+        cc_base_atten = 1.0 - clearcoat * fc_view;
+    }
+
+    let base_diffuse = (diff_direct + fill_diff + diff_ibl) * sheen_base_scale;
+    let base_spec = spec_direct + fill_spec + spec_ibl;
+
+    // Transmission / glass Beer-Lambert tint & Fresnel-modulated alpha.
+    var trans_tint = vec3<f32>(0.0);
+    if (transmission > 1e-3) {
+        let path_len = thickness / max(ndotv, 0.25);
+        let beer = exp(log(atten_color_lin) * (path_len / atten_dist));
+        let refr_env = geo_eval_env_ibl(-view_dir, roughness, local_up, sun_dir, dn, day_t, overcast);
+        trans_tint = beer * albedo_lin * refr_env * transmission * 0.35;
+        let fresnel_max = max(f_ibl.r, max(f_ibl.g, f_ibl.b));
+        let abs_opacity = clamp(1.0 - dot(beer, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 0.85);
+        let glass_alpha = clamp(
+            mix(1.0, clamp(fresnel_max + abs_opacity * 0.60 + (1.0 - transmission) * 0.85, 0.08, 1.0), transmission),
+            0.0,
+            1.0,
+        );
+        let refl_energy = base_spec * cc_base_atten + cc_total + sheen_total;
+        let refl_lum = dot(refl_energy, vec3<f32>(0.2126, 0.7152, 0.0722));
+        out_alpha = clamp(out_alpha * glass_alpha + (1.0 - out_alpha * glass_alpha) * clamp(refl_lum * 0.85, 0.0, 1.0), 0.0, 1.0);
+    }
+
+    let hdr_linear = (base_diffuse + base_spec + sheen_total + trans_tint) * cc_base_atten
+        + cc_total
+        + emissive_term;
+    let tone_mapped = geo_aces_filmic(max(hdr_linear, vec3<f32>(0.0)));
+    let encoded = select(geo_linear_to_srgb(tone_mapped), tone_mapped, target_is_srgb);
+    return vec4<f32>(encoded, out_alpha);
 }
 "#;
 
@@ -2565,6 +3101,18 @@ struct GpuGeoInstance {
     col2: vec4<f32>,
     base_color: vec4<f32>,
     emissive: vec4<f32>,
+    specular_ior: vec4<f32>,
+    clearcoat_spec: vec4<f32>,
+    aniso_height: vec4<f32>,
+    sheen_irid: vec4<f32>,
+    irid_trans: vec4<f32>,
+    attenuation: vec4<f32>,
+    subsurface: vec4<f32>,
+    uv_params: vec4<f32>,
+    uv_rotation_rad: f32,
+    subsurface_radius: f32,
+    flags: u32,
+    mode_bits: u32,
 }
 
 @group(0) @binding(0) var<uniform> cam: GpuCameraUniforms;
@@ -3759,14 +4307,9 @@ struct CachedGeoGpuMesh {
     last_used_seq: u64,
 }
 
-/// Composite 5-slot PBR texture cache key: `(albedo, normal, metallic_roughness, ao, emissive)`.
-type GeoMaterialTexKey = (
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-);
+/// Composite 10-slot PBR texture cache key:
+/// `[albedo, normal, metallic_roughness, ao, emissive, clearcoat, anisotropy, sheen, transmission, height]`.
+type GeoMaterialTexKey = [Option<u64>; 10];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct GeoBatchKey {
@@ -4913,6 +5456,9 @@ pub struct Wgpu3DRenderer {
     coastal_sdf_cached: Option<(u64, u64, u32, u32, wgpu::Texture, wgpu::TextureView)>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    last_uploaded_terrain_sig: u64,
+    scratch_tagged_instances: Vec<((u32, bool), bool, GpuTileInstance)>,
+    scratch_instances_gpu: Vec<GpuTileInstance>,
     slab: GpuTileSlabAllocator,
     atlas: GpuImageryAtlas,
     topologies: HashMap<(u32, bool), CachedIndexTopology>,
@@ -5207,7 +5753,7 @@ impl Wgpu3DRenderer {
             mapped_at_creation: false,
         });
 
-        let initial_instances = 1024usize;
+        let initial_instances = 2048usize;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("strata_3d_tile_instances"),
             size: (initial_instances * std::mem::size_of::<GpuTileInstance>()) as u64,
@@ -6170,7 +6716,7 @@ impl Wgpu3DRenderer {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
@@ -6218,6 +6764,11 @@ impl Wgpu3DRenderer {
                 geo_tex_entry(3),
                 geo_tex_entry(4),
                 geo_tex_entry(5),
+                geo_tex_entry(6),
+                geo_tex_entry(7),
+                geo_tex_entry(8),
+                geo_tex_entry(9),
+                geo_tex_entry(10),
             ],
         });
         let geo_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -6295,6 +6846,26 @@ impl Wgpu3DRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&default_normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&default_geo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
                     resource: wgpu::BindingResource::TextureView(&default_geo_view),
                 },
             ],
@@ -7075,6 +7646,9 @@ impl Wgpu3DRenderer {
             coastal_sdf_cached: None,
             instance_buffer,
             instance_capacity: initial_instances,
+            last_uploaded_terrain_sig: 0,
+            scratch_tagged_instances: Vec::new(),
+            scratch_instances_gpu: Vec::new(),
             slab,
             atlas,
             topologies: HashMap::new(),
@@ -8013,51 +8587,35 @@ impl Wgpu3DRenderer {
             );
             // Invalidate any composite material bind groups referencing the updated texture ID.
             let updated_id = Some(tex.id);
-            self.geo_material_bgs.retain(|k, _| {
-                k.0 != updated_id
-                    && k.1 != updated_id
-                    && k.2 != updated_id
-                    && k.3 != updated_id
-                    && k.4 != updated_id
-            });
+            self.geo_material_bgs.retain(|k, _| !k.contains(&updated_id));
             return Some((tex.id, has_alpha));
         }
         None
     }
 
     fn ensure_geo_material_bg(&mut self, key: GeoMaterialTexKey, seq: u64) {
-        if key == (None, None, None, None, None) {
+        if key == [None; 10] {
             return;
         }
         if let Some((last_seq, _)) = self.geo_material_bgs.get_mut(&key) {
             *last_seq = seq;
             return;
         }
-        let albedo_view = key
-            .0
-            .and_then(|id| self.geo_textures.get(&id))
-            .map(|t| &t.view)
-            .unwrap_or(&self.geo_default_white_view);
-        let normal_view = key
-            .1
-            .and_then(|id| self.geo_textures.get(&id))
-            .map(|t| &t.view)
-            .unwrap_or(&self.geo_default_normal_view);
-        let mr_view = key
-            .2
-            .and_then(|id| self.geo_textures.get(&id))
-            .map(|t| &t.view)
-            .unwrap_or(&self.geo_default_white_view);
-        let ao_view = key
-            .3
-            .and_then(|id| self.geo_textures.get(&id))
-            .map(|t| &t.view)
-            .unwrap_or(&self.geo_default_white_view);
-        let emissive_view = key
-            .4
-            .and_then(|id| self.geo_textures.get(&id))
-            .map(|t| &t.view)
-            .unwrap_or(&self.geo_default_white_view);
+        let view_or = |slot: Option<u64>, fallback: &'static ()| {
+            let _ = fallback;
+            slot.and_then(|id| self.geo_textures.get(&id))
+                .map(|t| &t.view)
+        };
+        let albedo_view = view_or(key[0], &()).unwrap_or(&self.geo_default_white_view);
+        let normal_view = view_or(key[1], &()).unwrap_or(&self.geo_default_normal_view);
+        let mr_view = view_or(key[2], &()).unwrap_or(&self.geo_default_white_view);
+        let ao_view = view_or(key[3], &()).unwrap_or(&self.geo_default_white_view);
+        let emissive_view = view_or(key[4], &()).unwrap_or(&self.geo_default_white_view);
+        let clearcoat_view = view_or(key[5], &()).unwrap_or(&self.geo_default_white_view);
+        let anisotropy_view = view_or(key[6], &()).unwrap_or(&self.geo_default_normal_view);
+        let sheen_view = view_or(key[7], &()).unwrap_or(&self.geo_default_white_view);
+        let transmission_view = view_or(key[8], &()).unwrap_or(&self.geo_default_white_view);
+        let height_view = view_or(key[9], &()).unwrap_or(&self.geo_default_white_view);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("strata_3d_geo_material_bg"),
             layout: &self.geo_tex_bgl,
@@ -8086,6 +8644,26 @@ impl Wgpu3DRenderer {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(emissive_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(clearcoat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(anisotropy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(sheen_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(transmission_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(height_view),
+                },
             ],
         });
         self.geo_material_bgs.insert(key, (seq, bg));
@@ -8093,7 +8671,7 @@ impl Wgpu3DRenderer {
 
     #[inline]
     fn geo_material_bg(&self, key: &GeoMaterialTexKey) -> &wgpu::BindGroup {
-        if *key == (None, None, None, None, None) {
+        if *key == [None; 10] {
             return &self.geo_default_tex_bg;
         }
         self.geo_material_bgs
@@ -8477,67 +9055,83 @@ impl Wgpu3DRenderer {
         })
     }
 
-    fn upload_environment_assets(&mut self, env: &RetainedEnvironmentAssets) -> bool {
+    fn upload_environment_assets(
+        &mut self,
+        env: &RetainedEnvironmentAssets,
+        unlimited_budget: bool,
+    ) -> (bool, bool) {
         let perf = gpu_perf_logging_enabled();
         let mut terrain_rebind = false;
+        let mut env_deferred = false;
+        let mut heavy_uploads = 0usize;
 
         if let Some(ref land) = env.land_mask {
             let key = Some((land.id, land.revision));
             if self.env_state.land_mask_id_rev != key {
-                let t0 = std::time::Instant::now();
-                self.env_state.land_mask_view = create_rgba8_2d_view_opts(
-                    &self.device,
-                    &self.queue,
-                    "strata_env_land_mask",
-                    land.width,
-                    land.height,
-                    &land.rgba8,
-                    MipGenMode::LinearBox,
-                );
-                if perf {
-                    eprintln!(
-                        "[perf] env land_mask {}x{} -> {:.2}ms",
+                if !unlimited_budget && heavy_uploads >= 1 {
+                    env_deferred = true;
+                } else {
+                    let t0 = std::time::Instant::now();
+                    self.env_state.land_mask_view = create_rgba8_2d_view_opts(
+                        &self.device,
+                        &self.queue,
+                        "strata_env_land_mask",
                         land.width,
                         land.height,
-                        t0.elapsed().as_secs_f64() * 1000.0
+                        &land.rgba8,
+                        MipGenMode::LinearBox,
                     );
+                    if perf {
+                        eprintln!(
+                            "[perf] env land_mask {}x{} -> {:.2}ms",
+                            land.width,
+                            land.height,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.env_state.land_mask_id_rev = key;
+                    terrain_rebind = true;
+                    heavy_uploads += 1;
                 }
-                self.env_state.land_mask_id_rev = key;
-                terrain_rebind = true;
             }
         }
 
         if let Some(ref clouds) = env.cloud_map {
             let key = Some((clouds.id, clouds.revision));
             if self.env_state.cloud_map_id_rev != key {
-                let t0 = std::time::Instant::now();
-                self.env_state.cloud_map_view = create_cloud_density_r8_view(
-                    &self.device,
-                    &self.queue,
-                    "strata_env_cloud_map",
-                    clouds.width,
-                    clouds.height,
-                    &clouds.rgba8,
-                );
-                if perf {
-                    eprintln!(
-                        "[perf] env cloud_map {}x{} -> {:.2}ms",
+                if !unlimited_budget && heavy_uploads >= 1 {
+                    env_deferred = true;
+                } else {
+                    let t0 = std::time::Instant::now();
+                    self.env_state.cloud_map_view = create_cloud_density_r8_view(
+                        &self.device,
+                        &self.queue,
+                        "strata_env_cloud_map",
                         clouds.width,
                         clouds.height,
-                        t0.elapsed().as_secs_f64() * 1000.0
+                        &clouds.rgba8,
                     );
+                    if perf {
+                        eprintln!(
+                            "[perf] env cloud_map {}x{} -> {:.2}ms",
+                            clouds.width,
+                            clouds.height,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.env_state.cloud_map_id_rev = key;
+                    self.cloud_bind_group = Self::create_cloud_bind_group(
+                        &self.device,
+                        &self.cloud_bind_group_layout,
+                        "strata_3d_cloud_bg",
+                        &self.camera_buffer,
+                        &self.env_state.cloud_map_view,
+                        &self.env_state.env_sampler,
+                        &self.env_state.cloud_noise_view,
+                        &self.env_state.cloud_noise_sampler,
+                    );
+                    heavy_uploads += 1;
                 }
-                self.env_state.cloud_map_id_rev = key;
-                self.cloud_bind_group = Self::create_cloud_bind_group(
-                    &self.device,
-                    &self.cloud_bind_group_layout,
-                    "strata_3d_cloud_bg",
-                    &self.camera_buffer,
-                    &self.env_state.cloud_map_view,
-                    &self.env_state.env_sampler,
-                    &self.env_state.cloud_noise_view,
-                    &self.env_state.cloud_noise_sampler,
-                );
             }
         }
 
@@ -8546,25 +9140,30 @@ impl Wgpu3DRenderer {
         if let Some(ref moon) = env.moon_texture {
             let key = Some((moon.id, moon.revision));
             if self.env_state.moon_tex_id_rev != key {
-                let t0 = std::time::Instant::now();
-                self.env_state.moon_view = create_rgba8_2d_view(
-                    &self.device,
-                    &self.queue,
-                    "strata_env_moon_tex",
-                    moon.width,
-                    moon.height,
-                    &moon.rgba8,
-                );
-                if perf {
-                    eprintln!(
-                        "[perf] env moon {}x{} -> {:.2}ms",
+                if !unlimited_budget && heavy_uploads >= 1 {
+                    env_deferred = true;
+                } else {
+                    let t0 = std::time::Instant::now();
+                    self.env_state.moon_view = create_rgba8_2d_view(
+                        &self.device,
+                        &self.queue,
+                        "strata_env_moon_tex",
                         moon.width,
                         moon.height,
-                        t0.elapsed().as_secs_f64() * 1000.0
+                        &moon.rgba8,
                     );
+                    if perf {
+                        eprintln!(
+                            "[perf] env moon {}x{} -> {:.2}ms",
+                            moon.width,
+                            moon.height,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.env_state.moon_tex_id_rev = key;
+                    sky_rebind = true;
+                    heavy_uploads += 1;
                 }
-                self.env_state.moon_tex_id_rev = key;
-                sky_rebind = true;
             }
         }
 
@@ -8572,24 +9171,29 @@ impl Wgpu3DRenderer {
             Some(cube) => {
                 let key = Some((cube.id, cube.revision));
                 if self.env_state.skybox_cube_id_rev != key {
-                    let t0 = std::time::Instant::now();
-                    self.env_state.skybox_cube_view = create_rgba8_cube_view(
-                        &self.device,
-                        &self.queue,
-                        "strata_env_skybox_cube",
-                        cube.face_size,
-                        &cube.faces_rgba8,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    );
-                    if perf {
-                        eprintln!(
-                            "[perf] env skybox 6x{} -> {:.2}ms",
+                    if !unlimited_budget && heavy_uploads >= 1 {
+                        env_deferred = true;
+                    } else {
+                        let t0 = std::time::Instant::now();
+                        self.env_state.skybox_cube_view = create_rgba8_cube_view(
+                            &self.device,
+                            &self.queue,
+                            "strata_env_skybox_cube",
                             cube.face_size,
-                            t0.elapsed().as_secs_f64() * 1000.0
+                            &cube.faces_rgba8,
+                            wgpu::TextureFormat::Rgba8Unorm,
                         );
+                        if perf {
+                            eprintln!(
+                                "[perf] env skybox 6x{} -> {:.2}ms",
+                                cube.face_size,
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            );
+                        }
+                        self.env_state.skybox_cube_id_rev = key;
+                        sky_rebind = true;
+                        heavy_uploads += 1;
                     }
-                    self.env_state.skybox_cube_id_rev = key;
-                    sky_rebind = true;
                 }
             }
             None => {
@@ -8668,7 +9272,8 @@ impl Wgpu3DRenderer {
             }
         }
 
-        terrain_rebind
+        let _ = heavy_uploads;
+        (terrain_rebind, env_deferred)
     }
 
     fn ensure_topology(&mut self, grid_res: u32, has_skirts: bool) -> (wgpu::Buffer, u32) {
@@ -9452,10 +10057,10 @@ impl Wgpu3DRenderer {
             self.last_terrain_frame = Some(Arc::clone(frame));
 
             let tp0 = std::time::Instant::now();
-            let env_dirty = if let Some(ref env) = frame.environment {
-                self.upload_environment_assets(env)
+            let (env_dirty, env_deferred) = if let Some(ref env) = frame.environment {
+                self.upload_environment_assets(env, unlimited_upload_budget || frame_idx <= 1)
             } else {
-                false
+                (false, false)
             };
             t_env = tp0.elapsed().as_secs_f64() * 1000.0;
 
@@ -9476,15 +10081,16 @@ impl Wgpu3DRenderer {
                     .upload_textures(&self.queue, &frame.textures, frame_idx, tex_budget);
             t_atlas = tp2.elapsed().as_secs_f64() * 1000.0;
 
-            if mesh_deferred || tex_deferred {
+            if env_deferred || mesh_deferred || tex_deferred {
                 if let Some(retained) = scene.retained_handle() {
                     retained.request_gpu_continuation();
                 }
             }
 
             let tp3 = std::time::Instant::now();
-            let mut tagged_instances: Vec<((u32, bool), bool, GpuTileInstance)> =
-                Vec::with_capacity(frame.instances.len());
+            let mut tagged_instances = std::mem::take(&mut self.scratch_tagged_instances);
+            tagged_instances.clear();
+            tagged_instances.reserve(frame.instances.len());
             for inst in &frame.instances {
                 let Some((base_v, grid_res, has_skirts, bounding_radius)) =
                     self.slab.resident_slot(inst.key, inst.mesh_revision)
@@ -9557,9 +10163,10 @@ impl Wgpu3DRenderer {
             if tagged_instances.len() > max_instances {
                 tagged_instances.truncate(max_instances);
             }
-            let mut instances_gpu: Vec<GpuTileInstance> =
-                Vec::with_capacity(tagged_instances.len());
-            for (topo, in_shadow, gpu_inst) in tagged_instances {
+            let mut instances_gpu = std::mem::take(&mut self.scratch_instances_gpu);
+            instances_gpu.clear();
+            instances_gpu.reserve(tagged_instances.len());
+            for (topo, in_shadow, gpu_inst) in tagged_instances.drain(..) {
                 let idx = instances_gpu.len() as u32;
                 instances_gpu.push(gpu_inst);
                 if in_shadow {
@@ -9582,15 +10189,17 @@ impl Wgpu3DRenderer {
                 terrain_batches.push((topo, idx..(idx + 1)));
             }
 
+            let inst_bytes: &[u8] = bytemuck::cast_slice(&instances_gpu);
+            let inst_sig = hash_bytes64(inst_bytes);
             if shadows_active {
-                terrain_inst_sig = hash_bytes64(bytemuck::cast_slice(&instances_gpu));
+                terrain_inst_sig = inst_sig;
             }
             let mut instance_resized = false;
             if instances_gpu.len() > self.instance_capacity {
                 let new_cap = instances_gpu
                     .len()
                     .next_power_of_two()
-                    .max(1024)
+                    .max(2048)
                     .min(max_instances);
                 self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("strata_3d_tile_instances_grown"),
@@ -9615,13 +10224,17 @@ impl Wgpu3DRenderer {
                 );
             }
             if !instances_gpu.is_empty() {
-                self.queue.write_buffer(
-                    &self.instance_buffer,
-                    0,
-                    bytemuck::cast_slice(&instances_gpu),
-                );
+                if instance_resized || inst_sig != self.last_uploaded_terrain_sig {
+                    self.queue
+                        .write_buffer(&self.instance_buffer, 0, inst_bytes);
+                    self.last_uploaded_terrain_sig = inst_sig;
+                }
                 draw_count = instances_gpu.len();
+            } else {
+                self.last_uploaded_terrain_sig = 0;
             }
+            self.scratch_tagged_instances = tagged_instances;
+            self.scratch_instances_gpu = instances_gpu;
             t_inst = tp3.elapsed().as_secs_f64() * 1000.0;
 
             let tp4 = std::time::Instant::now();
@@ -9788,6 +10401,31 @@ impl Wgpu3DRenderer {
                         .as_deref()
                         .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
                         .map(|(tid, _)| tid);
+                    let clearcoat_tid = inst
+                        .clearcoat_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let anisotropy_tid = inst
+                        .anisotropy_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let sheen_tid = inst
+                        .sheen_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let transmission_tid = inst
+                        .transmission_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
+                    let height_tid = inst
+                        .height_texture
+                        .as_deref()
+                        .and_then(|tex| self.ensure_geo_texture(tex, frame_idx))
+                        .map(|(tid, _)| tid);
 
                     let Some((mesh_has_alpha, mesh_tex_id)) =
                         self.geo_meshes.get_mut(&inst.mesh_id).map(|m| {
@@ -9814,26 +10452,63 @@ impl Wgpu3DRenderer {
                             (None, false)
                         };
 
-                    let tex_key: GeoMaterialTexKey =
-                        (eff_albedo_tid, normal_tid, mr_tid, ao_tid, emissive_tid);
+                    let tex_key: GeoMaterialTexKey = [
+                        eff_albedo_tid,
+                        normal_tid,
+                        mr_tid,
+                        ao_tid,
+                        emissive_tid,
+                        clearcoat_tid,
+                        anisotropy_tid,
+                        sheen_tid,
+                        transmission_tid,
+                        height_tid,
+                    ];
                     self.ensure_geo_material_bg(tex_key, frame_idx);
 
                     let mut flags: u32 = 0;
                     if inst.receive_shadows {
-                        flags |= 1;
+                        flags |= 1 << 0;
                     }
                     if normal_tid.is_some() {
-                        flags |= 2;
+                        flags |= 1 << 1;
                     }
                     if mr_tid.is_some() {
-                        flags |= 4;
+                        flags |= 1 << 2;
                     }
                     if ao_tid.is_some() {
-                        flags |= 8;
+                        flags |= 1 << 3;
                     }
                     if emissive_tid.is_some() {
-                        flags |= 16;
+                        flags |= 1 << 4;
                     }
+                    if clearcoat_tid.is_some() {
+                        flags |= 1 << 5;
+                    }
+                    if anisotropy_tid.is_some() {
+                        flags |= 1 << 6;
+                    }
+                    if sheen_tid.is_some() {
+                        flags |= 1 << 7;
+                    }
+                    if transmission_tid.is_some() {
+                        flags |= 1 << 8;
+                    }
+                    if height_tid.is_some() {
+                        flags |= 1 << 9;
+                    }
+                    if eff_albedo_tid.is_some() {
+                        flags |= 1 << 10;
+                    }
+
+                    let alpha_mode_bits: u32 = match inst.alpha_mode {
+                        AlphaMode3D::Opaque => 0,
+                        AlphaMode3D::Mask => 1,
+                        AlphaMode3D::Blend => 2,
+                    };
+                    let mode_bits = alpha_mode_bits
+                        | if inst.unlit { 4 } else { 0 }
+                        | if self.color_format.is_srgb() { 8 } else { 0 };
 
                     let eff_emissive = if emissive_tid.is_some()
                         && inst.emissive_rgb[0] == 0.0
@@ -9842,40 +10517,105 @@ impl Wgpu3DRenderer {
                     {
                         [1.0, 1.0, 1.0]
                     } else {
-                        inst.emissive_rgb
+                        [
+                            inst.emissive_rgb[0].max(0.0),
+                            inst.emissive_rgb[1].max(0.0),
+                            inst.emissive_rgb[2].max(0.0),
+                        ]
+                    };
+                    let eff_sheen_color = if sheen_tid.is_some()
+                        && inst.sheen_color[0] == 0.0
+                        && inst.sheen_color[1] == 0.0
+                        && inst.sheen_color[2] == 0.0
+                    {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        inst.sheen_color
                     };
 
                     let (ax_hi, ax_lo) = split_f64_to_f32(inst.anchor_ecef[0]);
                     let (ay_hi, ay_lo) = split_f64_to_f32(inst.anchor_ecef[1]);
                     let (az_hi, az_lo) = split_f64_to_f32(inst.anchor_ecef[2]);
                     let gpu_inst = GpuGeoInstance {
-                        anchor_high: [ax_hi, ay_hi, az_hi, inst.clearcoat.clamp(0.0, 1.0)],
-                        anchor_low: [ax_lo, ay_lo, az_lo, flags as f32],
+                        anchor_high: [ax_hi, ay_hi, az_hi, inst.alpha_cutoff.clamp(0.0, 1.0)],
+                        anchor_low: [ax_lo, ay_lo, az_lo, inst.accent_mix],
                         col0: [
                             inst.model_cols[0][0],
                             inst.model_cols[0][1],
                             inst.model_cols[0][2],
-                            inst.roughness,
+                            inst.roughness.clamp(0.04, 1.0),
                         ],
                         col1: [
                             inst.model_cols[1][0],
                             inst.model_cols[1][1],
                             inst.model_cols[1][2],
-                            inst.metalness,
+                            inst.metalness.clamp(0.0, 1.0),
                         ],
                         col2: [
                             inst.model_cols[2][0],
                             inst.model_cols[2][1],
                             inst.model_cols[2][2],
-                            if inst.unlit { 1.0 } else { 0.0 },
+                            inst.normal_scale.clamp(0.0, 4.0),
                         ],
                         base_color: inst.base_color,
                         emissive: [
                             eff_emissive[0],
                             eff_emissive[1],
                             eff_emissive[2],
-                            inst.accent_mix,
+                            inst.ao_strength.clamp(0.0, 1.0),
                         ],
+                        specular_ior: [
+                            inst.specular_color[0].clamp(0.0, 1.0),
+                            inst.specular_color[1].clamp(0.0, 1.0),
+                            inst.specular_color[2].clamp(0.0, 1.0),
+                            inst.ior.clamp(1.0, 2.5),
+                        ],
+                        clearcoat_spec: [
+                            inst.clearcoat.clamp(0.0, 1.0),
+                            inst.clearcoat_roughness.clamp(0.04, 1.0),
+                            inst.clearcoat_normal_scale.clamp(0.0, 4.0),
+                            inst.specular_factor.clamp(0.0, 1.0),
+                        ],
+                        aniso_height: [
+                            inst.anisotropy.clamp(-1.0, 1.0),
+                            inst.anisotropy_rotation_rad,
+                            inst.sheen_roughness.clamp(0.04, 1.0),
+                            inst.height_scale.max(0.0),
+                        ],
+                        sheen_irid: [
+                            eff_sheen_color[0].clamp(0.0, 1.0),
+                            eff_sheen_color[1].clamp(0.0, 1.0),
+                            eff_sheen_color[2].clamp(0.0, 1.0),
+                            inst.iridescence.clamp(0.0, 1.0),
+                        ],
+                        irid_trans: [
+                            inst.iridescence_ior.clamp(1.0, 2.5),
+                            inst.iridescence_thickness_nm.clamp(100.0, 1200.0),
+                            inst.transmission.clamp(0.0, 1.0),
+                            inst.thickness.clamp(0.0, 10.0),
+                        ],
+                        attenuation: [
+                            inst.attenuation_color[0].clamp(0.0, 1.0),
+                            inst.attenuation_color[1].clamp(0.0, 1.0),
+                            inst.attenuation_color[2].clamp(0.0, 1.0),
+                            inst.attenuation_distance.max(1e-4),
+                        ],
+                        subsurface: [
+                            inst.subsurface_color[0].clamp(0.0, 1.0),
+                            inst.subsurface_color[1].clamp(0.0, 1.0),
+                            inst.subsurface_color[2].clamp(0.0, 1.0),
+                            inst.subsurface.clamp(0.0, 1.0),
+                        ],
+                        uv_params: [
+                            inst.uv_offset[0],
+                            inst.uv_offset[1],
+                            inst.uv_scale[0],
+                            inst.uv_scale[1],
+                        ],
+                        uv_rotation_rad: inst.uv_rotation_rad,
+                        subsurface_radius: inst.subsurface_radius.max(0.0),
+                        flags,
+                        mode_bits,
                     };
                     let batch_key = GeoBatchKey {
                         mesh_id: inst.mesh_id,
@@ -9884,8 +10624,18 @@ impl Wgpu3DRenderer {
                         wireframe: inst.wireframe,
                         cast_shadows: inst.cast_shadows,
                     };
-                    let is_transparent =
-                        inst.base_color[3] < 0.999 || mesh_has_alpha || tex_has_alpha;
+                    let has_transmission =
+                        inst.transmission > 0.001 && inst.metalness < 0.999;
+                    let is_transparent = match inst.alpha_mode {
+                        AlphaMode3D::Blend => true,
+                        AlphaMode3D::Mask => has_transmission,
+                        AlphaMode3D::Opaque => {
+                            has_transmission
+                                || inst.base_color[3] < 0.999
+                                || mesh_has_alpha
+                                || tex_has_alpha
+                        }
+                    };
                     if !is_transparent {
                         opaque_items.push((batch_key, gpu_inst));
                     } else {
@@ -12156,93 +12906,172 @@ pub fn fallback_frame_from_scene3d(
             albedo_texture: None,
         }));
 
-        let (base_color, roughness, metalness, emissive_rgb, clearcoat, unlit, albedo_texture) =
-            match &mesh.material {
-                Material3D::Standard {
-                    color,
-                    roughness,
-                    metalness,
-                    emissive,
-                } => (
-                    [color.r(), color.g(), color.b(), color.a()],
-                    *roughness,
-                    *metalness,
-                    emissive
-                        .map(|e| [e.r(), e.g(), e.b()])
-                        .unwrap_or([0.0, 0.0, 0.0]),
-                    0.0,
-                    false,
-                    None,
-                ),
-                Material3D::Physical {
-                    color,
-                    roughness,
-                    metalness,
-                    clearcoat,
-                    transmission,
-                } => (
-                    [
-                        color.r(),
-                        color.g(),
-                        color.b(),
-                        color.a() * (1.0 - transmission.clamp(0.0, 0.95)),
+        let inst = match &mesh.material {
+            Material3D::Standard {
+                color,
+                roughness,
+                metalness,
+                emissive,
+            } => RetainedGeoInstance {
+                mesh_id: asset_id,
+                anchor_ecef,
+                model_cols,
+                base_color: [color.r(), color.g(), color.b(), color.a()],
+                emissive_rgb: emissive
+                    .map(|e| [e.r(), e.g(), e.b()])
+                    .unwrap_or([0.0, 0.0, 0.0]),
+                roughness: *roughness,
+                metalness: *metalness,
+                unlit: false,
+                ..Default::default()
+            },
+            Material3D::Physical {
+                color,
+                roughness,
+                metalness,
+                emissive_color,
+                emissive_intensity,
+                alpha_mode,
+                alpha_cutoff,
+                ao_strength,
+                normal_scale,
+                ior,
+                specular_factor,
+                specular_color,
+                clearcoat,
+                clearcoat_roughness,
+                clearcoat_normal_scale,
+                anisotropy,
+                anisotropy_rotation_rad,
+                sheen_color,
+                sheen_roughness,
+                transmission,
+                thickness,
+                attenuation_color,
+                attenuation_distance,
+                subsurface,
+                subsurface_color,
+                subsurface_radius,
+                iridescence,
+                iridescence_ior,
+                iridescence_thickness_nm,
+                height_scale,
+                uv_offset,
+                uv_scale,
+                uv_rotation_rad,
+                double_sided,
+                wireframe,
+                cast_shadows,
+                receive_shadows,
+                albedo_texture,
+                normal_texture,
+                metallic_roughness_texture,
+                ao_texture,
+                emissive_texture,
+                clearcoat_texture,
+                anisotropy_texture,
+                sheen_texture,
+                transmission_texture,
+                height_texture,
+            } => {
+                let k = emissive_intensity.clamp(0.0, 50.0);
+                RetainedGeoInstance {
+                    mesh_id: asset_id,
+                    anchor_ecef,
+                    model_cols,
+                    base_color: [color.r(), color.g(), color.b(), color.a()],
+                    emissive_rgb: [
+                        emissive_color[0].max(0.0) * k,
+                        emissive_color[1].max(0.0) * k,
+                        emissive_color[2].max(0.0) * k,
                     ],
-                    *roughness,
-                    *metalness,
-                    [0.0, 0.0, 0.0],
-                    clearcoat.clamp(0.0, 1.0),
-                    false,
-                    None,
-                ),
-                Material3D::Basic { color } => (
-                    [color.r(), color.g(), color.b(), color.a()],
-                    0.5,
-                    0.0,
-                    [0.0, 0.0, 0.0],
-                    0.0,
-                    true,
-                    None,
-                ),
-                Material3D::Textured(tm) => (
-                    [
-                        tm.tint.r(),
-                        tm.tint.g(),
-                        tm.tint.b(),
-                        tm.tint.a() * tm.opacity,
-                    ],
-                    0.55,
-                    0.0,
-                    [0.0, 0.0, 0.0],
-                    0.0,
-                    !tm.lit,
-                    scene_texture_to_retained(scene, tm.texture),
-                ),
-                Material3D::TexturedBatch(_) => unreachable!(),
-                Material3D::Shader { .. } => (
-                    [0.8, 0.8, 0.8, 1.0],
-                    0.45,
-                    0.1,
-                    [0.0, 0.0, 0.0],
-                    0.0,
-                    false,
-                    None,
-                ),
-            };
-
-        geo_instances.push(RetainedGeoInstance {
-            mesh_id: asset_id,
-            anchor_ecef,
-            model_cols,
-            base_color,
-            emissive_rgb,
-            roughness,
-            metalness,
-            unlit,
-            accent_mix: 0.0,
-            albedo_texture,
-            clearcoat,
-            ..Default::default()
-        });
+                    roughness: *roughness,
+                    metalness: *metalness,
+                    unlit: false,
+                    accent_mix: 0.0,
+                    alpha_mode: *alpha_mode,
+                    alpha_cutoff: *alpha_cutoff,
+                    ao_strength: *ao_strength,
+                    normal_scale: *normal_scale,
+                    ior: *ior,
+                    specular_factor: *specular_factor,
+                    specular_color: *specular_color,
+                    albedo_texture: albedo_texture.clone(),
+                    normal_texture: normal_texture.clone(),
+                    metallic_roughness_texture: metallic_roughness_texture.clone(),
+                    ao_texture: ao_texture.clone(),
+                    emissive_texture: emissive_texture.clone(),
+                    clearcoat: *clearcoat,
+                    clearcoat_roughness: *clearcoat_roughness,
+                    clearcoat_normal_scale: *clearcoat_normal_scale,
+                    clearcoat_texture: clearcoat_texture.clone(),
+                    anisotropy: *anisotropy,
+                    anisotropy_rotation_rad: *anisotropy_rotation_rad,
+                    anisotropy_texture: anisotropy_texture.clone(),
+                    sheen_color: *sheen_color,
+                    sheen_roughness: *sheen_roughness,
+                    sheen_texture: sheen_texture.clone(),
+                    transmission: *transmission,
+                    thickness: *thickness,
+                    attenuation_color: *attenuation_color,
+                    attenuation_distance: *attenuation_distance,
+                    transmission_texture: transmission_texture.clone(),
+                    subsurface: *subsurface,
+                    subsurface_color: *subsurface_color,
+                    subsurface_radius: *subsurface_radius,
+                    iridescence: *iridescence,
+                    iridescence_ior: *iridescence_ior,
+                    iridescence_thickness_nm: *iridescence_thickness_nm,
+                    height_scale: *height_scale,
+                    height_texture: height_texture.clone(),
+                    uv_offset: *uv_offset,
+                    uv_scale: *uv_scale,
+                    uv_rotation_rad: *uv_rotation_rad,
+                    wireframe: *wireframe,
+                    double_sided: *double_sided,
+                    cast_shadows: *cast_shadows,
+                    receive_shadows: *receive_shadows,
+                }
+            }
+            Material3D::Basic { color } => RetainedGeoInstance {
+                mesh_id: asset_id,
+                anchor_ecef,
+                model_cols,
+                base_color: [color.r(), color.g(), color.b(), color.a()],
+                roughness: 0.5,
+                metalness: 0.0,
+                unlit: true,
+                ..Default::default()
+            },
+            Material3D::Textured(tm) => RetainedGeoInstance {
+                mesh_id: asset_id,
+                anchor_ecef,
+                model_cols,
+                base_color: [
+                    tm.tint.r(),
+                    tm.tint.g(),
+                    tm.tint.b(),
+                    tm.tint.a() * tm.opacity,
+                ],
+                roughness: 0.55,
+                metalness: 0.0,
+                unlit: !tm.lit,
+                albedo_texture: scene_texture_to_retained(scene, tm.texture),
+                ..Default::default()
+            },
+            Material3D::TexturedBatch(_) => unreachable!(),
+            Material3D::Shader { .. } => RetainedGeoInstance {
+                mesh_id: asset_id,
+                anchor_ecef,
+                model_cols,
+                base_color: [0.8, 0.8, 0.8, 1.0],
+                roughness: 0.45,
+                metalness: 0.1,
+                unlit: false,
+                ..Default::default()
+            },
+        };
+        geo_instances.push(inst);
     }
 
     RetainedTerrainFrame {

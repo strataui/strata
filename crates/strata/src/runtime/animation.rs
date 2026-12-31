@@ -268,6 +268,7 @@ impl AppRuntime {
             && !Self::tree_has_any_animation_or_transition(&self.layout_root)
         {
             self.base_node_styles.clear();
+            self.inherited_color_bases.clear();
             self.previous_node_styles.clear();
             self.previous_child_counts.clear();
             self.node_paths.clear();
@@ -339,6 +340,7 @@ impl AppRuntime {
         );
 
         self.base_node_styles = new_base_styles;
+        self.inherited_color_bases.clear();
         self.previous_node_styles = self.base_node_styles.clone();
         self.previous_child_counts = new_child_counts;
         self.node_paths = new_node_paths;
@@ -382,7 +384,7 @@ impl AppRuntime {
         {
             return true;
         }
-        if boundaries.is_empty() || self.base_node_styles.is_empty() {
+        if boundaries.is_empty() {
             return false;
         }
 
@@ -475,6 +477,7 @@ impl AppRuntime {
             for id in removed_ids {
                 if !sub_base_styles.contains_key(&id) {
                     self.base_node_styles.remove(&id);
+                    self.inherited_color_bases.remove(&id);
                     self.previous_node_styles.remove(&id);
                     self.node_paths.remove(&id);
                     self.previous_child_counts.remove(&id);
@@ -536,10 +539,25 @@ impl AppRuntime {
     ) {
         let has_explicit_id = blueprint_has_explicit_identity(blueprint);
         let node_id = blueprint_node_identity_hash(parent_hash, child_index, blueprint);
-        new_base_styles.insert(node_id, node.style.clone());
-        new_node_paths.insert(node_id, path.clone());
-        new_path_node_ids.insert(path.clone(), node_id);
-        new_child_counts.insert(node_id, node.children.len());
+        let track_style = !node.style.transitions.is_empty()
+            || !node.style.animations.is_empty()
+            || node.style.starting_style.is_some()
+            || transition_manager.has_node_transitions(node_id)
+            || animation_manager.has_node_animations(node_id);
+        if track_style {
+            new_base_styles.insert(node_id, node.style.clone());
+            new_node_paths.insert(node_id, path.clone());
+        }
+        let has_transitioning_child = node
+            .children
+            .iter()
+            .any(|c| !c.style.transitions.is_empty() || !c.style.animations.is_empty());
+        if track_style || has_transitioning_child {
+            new_child_counts.insert(node_id, node.children.len());
+        }
+        if track_style || has_explicit_id {
+            new_path_node_ids.insert(path.clone(), node_id);
+        }
 
         let unkeyed_list_shifted = parent_child_count_changed && !has_explicit_id;
         if unkeyed_list_shifted && transition_manager.has_node_transitions(node_id) {
@@ -676,6 +694,7 @@ impl AppRuntime {
             None,
             &self.path_node_ids,
             &mut self.base_node_styles,
+            &mut self.inherited_color_bases,
             &mut self.previous_node_styles,
             &mut self.transition_manager,
             &self.animation_manager,
@@ -699,13 +718,21 @@ impl AppRuntime {
         inherited_color_override: Option<(strata_style::types::Color, strata_style::types::Color)>,
         path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
         base_node_styles: &mut std::collections::HashMap<u64, ComputedStyle>,
+        inherited_color_bases: &mut std::collections::HashMap<u64, strata_style::types::Color>,
         previous_node_styles: &mut std::collections::HashMap<u64, ComputedStyle>,
         transition_manager: &mut strata_style::transition::TransitionManager,
         animation_manager: &strata_style::animation::AnimationManager,
         trans_events: &mut Vec<strata_style::transition::TransitionLifecycleEvent>,
     ) {
         let own_base_color = node.style.color;
-        if let Some(&node_id) = path_node_ids.get(path) {
+        let node_id = path_node_ids
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| path_to_node_id(path));
+        let tracked_in_base = base_node_styles.contains_key(&node_id)
+            || !node.style.transitions.is_empty()
+            || transition_manager.has_node_transitions(node_id);
+        if tracked_in_base {
             let old_style = base_node_styles
                 .get(&node_id)
                 .or_else(|| previous_node_styles.get(&node_id))
@@ -724,6 +751,7 @@ impl AppRuntime {
             // diffs against the post-hover base style rather than the stale pre-hover style.
             previous_node_styles.insert(node_id, new_base.clone());
             base_node_styles.insert(node_id, new_base);
+            inherited_color_bases.remove(&node_id);
             if let Some((anc_base_color, anc_anim_color)) = inherited_color_override {
                 if own_base_color == anc_base_color {
                     node.style.color = anc_anim_color;
@@ -734,8 +762,13 @@ impl AppRuntime {
             node.active_transitions = transition_manager.has_node_transitions(node_id);
         } else if let Some((anc_base_color, anc_anim_color)) = inherited_color_override {
             if own_base_color == anc_base_color {
+                inherited_color_bases.insert(node_id, own_base_color);
                 node.style.color = anc_anim_color;
+            } else {
+                inherited_color_bases.remove(&node_id);
             }
+        } else {
+            inherited_color_bases.remove(&node_id);
         }
         let next_color_override = if node.style.color != own_base_color {
             Some((own_base_color, node.style.color))
@@ -751,6 +784,7 @@ impl AppRuntime {
                 next_color_override,
                 path_node_ids,
                 base_node_styles,
+                inherited_color_bases,
                 previous_node_styles,
                 transition_manager,
                 animation_manager,
@@ -765,7 +799,7 @@ impl AppRuntime {
     /// reconciliation and subsequent animation syncs diff and reuse real target styles rather
     /// than in-flight interpolated values.
     pub(crate) fn restore_base_styles_to_layout_tree(&mut self) {
-        if self.base_node_styles.is_empty() {
+        if self.base_node_styles.is_empty() && self.inherited_color_bases.is_empty() {
             return;
         }
         let mut path = Vec::new();
@@ -774,7 +808,9 @@ impl AppRuntime {
             &mut path,
             &self.path_node_ids,
             &self.base_node_styles,
+            &self.inherited_color_bases,
         );
+        self.inherited_color_bases.clear();
     }
 
     fn restore_base_styles_rec(
@@ -782,6 +818,7 @@ impl AppRuntime {
         path: &mut Vec<usize>,
         path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
         base_styles: &std::collections::HashMap<u64, ComputedStyle>,
+        inherited_color_bases: &std::collections::HashMap<u64, strata_style::types::Color>,
     ) {
         let node_id = path_node_ids
             .get(path)
@@ -789,12 +826,20 @@ impl AppRuntime {
             .unwrap_or_else(|| path_to_node_id(path));
         if let Some(base) = base_styles.get(&node_id) {
             node.style = base.clone();
+        } else if let Some(&orig_color) = inherited_color_bases.get(&node_id) {
+            node.style.color = orig_color;
         }
         node.transition_layout_width_px = None;
         node.transition_layout_height_px = None;
         for (idx, child) in node.children.iter_mut().enumerate() {
             path.push(idx);
-            Self::restore_base_styles_rec(child, path, path_node_ids, base_styles);
+            Self::restore_base_styles_rec(
+                child,
+                path,
+                path_node_ids,
+                base_styles,
+                inherited_color_bases,
+            );
             path.pop();
         }
     }
@@ -816,6 +861,7 @@ impl AppRuntime {
             &mut path,
             &self.path_node_ids,
             &mut self.base_node_styles,
+            &mut self.inherited_color_bases,
             &mut self.previous_node_styles,
         );
     }
@@ -825,12 +871,19 @@ impl AppRuntime {
         path: &mut Vec<usize>,
         path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
         base_node_styles: &mut std::collections::HashMap<u64, ComputedStyle>,
+        inherited_color_bases: &mut std::collections::HashMap<u64, strata_style::types::Color>,
         previous_node_styles: &mut std::collections::HashMap<u64, ComputedStyle>,
     ) {
-        if let Some(&node_id) = path_node_ids.get(path) {
+        let node_id = path_node_ids
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| path_to_node_id(path));
+        if base_node_styles.contains_key(&node_id) {
             let s = node.style.clone();
             previous_node_styles.insert(node_id, s.clone());
             base_node_styles.insert(node_id, s);
+        } else if let Some(c) = inherited_color_bases.get_mut(&node_id) {
+            *c = node.style.color;
         }
         for (idx, child) in node.children.iter().enumerate() {
             path.push(idx);
@@ -839,6 +892,7 @@ impl AppRuntime {
                 path,
                 path_node_ids,
                 base_node_styles,
+                inherited_color_bases,
                 previous_node_styles,
             );
             path.pop();
@@ -860,12 +914,16 @@ impl AppRuntime {
             &mut path,
             &self.path_node_ids,
             &self.base_node_styles,
+            &mut self.inherited_color_bases,
             &self.transition_manager,
             &self.animation_manager,
             None,
             (self.viewport_width, self.viewport_height),
             (self.viewport_width, self.viewport_height),
         );
+        if !has_anims {
+            self.inherited_color_bases.clear();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -874,6 +932,7 @@ impl AppRuntime {
         path: &mut Vec<usize>,
         path_node_ids: &std::collections::HashMap<Vec<usize>, u64>,
         base_styles: &std::collections::HashMap<u64, ComputedStyle>,
+        inherited_color_bases: &mut std::collections::HashMap<u64, strata_style::types::Color>,
         transition_manager: &strata_style::transition::TransitionManager,
         animation_manager: &strata_style::animation::AnimationManager,
         inherited_color_override: Option<(strata_style::types::Color, strata_style::types::Color)>,
@@ -884,12 +943,21 @@ impl AppRuntime {
             .get(path)
             .copied()
             .unwrap_or_else(|| path_to_node_id(path));
-        if let Some(base) = base_styles.get(&node_id) {
+        let in_base_styles = if let Some(base) = base_styles.get(&node_id) {
             node.style = base.clone();
-        }
+            true
+        } else {
+            if let Some(&orig_color) = inherited_color_bases.get(&node_id) {
+                node.style.color = orig_color;
+            }
+            false
+        };
         let own_base_color = node.style.color;
         if let Some((anc_base_color, anc_anim_color)) = inherited_color_override {
             if own_base_color == anc_base_color {
+                if !in_base_styles {
+                    inherited_color_bases.insert(node_id, own_base_color);
+                }
                 node.style.color = anc_anim_color;
             }
         }
@@ -929,6 +997,7 @@ impl AppRuntime {
                 path,
                 path_node_ids,
                 base_styles,
+                inherited_color_bases,
                 transition_manager,
                 animation_manager,
                 next_color_override,
@@ -1179,13 +1248,13 @@ impl AppRuntime {
                     pre_damage_rects = None;
                 }
             }
-            if !self.try_patch_display_list_for_restyled_paths(&paths, pre_damage_rects) {
+            if !self.try_patch_display_list_for_restyled_paths(&paths, pre_damage_rects.clone()) {
                 strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
-                self.compile_display_list();
+                self.compile_display_list_preserving_damage(pre_damage_rects, true);
             }
         } else {
             strata_layout::box_model::refresh_inline_fragment_styles(&mut self.layout_root);
-            self.compile_display_list();
+            self.compile_display_list_preserving_damage(None, true);
         }
 
         true
@@ -1376,5 +1445,40 @@ impl AppRuntime {
     /// Registers a single compiled `@keyframes` rule into the runtime animation registry.
     pub fn register_keyframe_rule(&mut self, rule: &strata_style::KeyframeRule) {
         self.animation_manager.registry_mut().register_rule(rule);
+    }
+}
+
+#[cfg(test)]
+mod perf_fast_path_tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[test]
+    fn unchanged_update_view_skips_layout_and_tracks_only_animated_nodes() {
+        let make_view = || {
+            rsx! {
+                <div class="flex flex-col w-[400px] h-[300px]">
+                    <div class="w-[100px] h-[20px]">"Static A"</div>
+                    <div class="w-[100px] h-[20px]">"Static B"</div>
+                    <div id="anim-box" class="w-[100px] h-[20px] bg-blue-500 transition-colors duration-150">"Animated"</div>
+                </div>
+            }
+        };
+
+        let mut rt = AppRuntime::new(make_view(), 400.0, 300.0, 1.0);
+        rt.compile_display_list();
+        assert_eq!(
+            rt.base_node_styles.len(),
+            1,
+            "sync_tree_animations should only retain style clones for transitioning/animated nodes"
+        );
+
+        let layouts_before = rt.layout_compute_count();
+        rt.update_view(make_view());
+        assert_eq!(
+            rt.layout_compute_count(),
+            layouts_before,
+            "unchanged update_view must skip compute_layout_rebuild"
+        );
     }
 }

@@ -330,6 +330,400 @@ impl AppRuntime {
         sheets
     }
 
+    /// Computes a deterministic 64-bit FNV-1a hash of a `<style>` element's concatenated CSS text
+    /// without allocating a temporary `String` unless needed.
+    pub(crate) fn hash_style_element_children(children: &[NodeBlueprint]) -> u64 {
+        fn feed_bytes(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x00000100000001B3);
+            }
+        }
+        fn walk(children: &[NodeBlueprint], h: &mut u64, depth: usize) {
+            if depth >= 64 {
+                return;
+            }
+            for child in children {
+                match child {
+                    NodeBlueprint::Text(s) => feed_bytes(h, s.as_bytes()),
+                    NodeBlueprint::DynamicText(f) => feed_bytes(h, f().as_bytes()),
+                    NodeBlueprint::Fragment(inner) => walk(inner, h, depth + 1),
+                    _ => {}
+                }
+            }
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        walk(children, &mut h, 0);
+        h
+    }
+
+    /// Collects all `<style>` elements in document order along with their tree paths and CSS text
+    /// hashes so subsequent `update_view()` passes can validate stylesheet invariance in O(k)
+    /// without walking the entire DOM or deep-comparing parsed `StyleSheet` ASTs.
+    pub(crate) fn collect_stylesheets_with_paths(
+        blueprint: &NodeBlueprint,
+    ) -> (
+        Vec<std::sync::Arc<strata_style::StyleSheet>>,
+        Vec<(Vec<usize>, u64)>,
+    ) {
+        fn walk(
+            bp: &NodeBlueprint,
+            path: &mut Vec<usize>,
+            sheets: &mut Vec<std::sync::Arc<strata_style::StyleSheet>>,
+            entries: &mut Vec<(Vec<usize>, u64)>,
+            depth: usize,
+        ) {
+            if depth >= 256 {
+                return;
+            }
+            match bp {
+                NodeBlueprint::Element { tag, children, .. } => {
+                    if AppRuntime::is_style_tag(tag) {
+                        let hash = AppRuntime::hash_style_element_children(children);
+                        entries.push((path.clone(), hash));
+                        let mut css = String::new();
+                        AppRuntime::extract_style_element_text(children, &mut css);
+                        if let Some(sheet) = AppRuntime::parse_cached_stylesheet(&css) {
+                            sheets.push(sheet);
+                        }
+                    } else {
+                        let mut flat_idx = 0usize;
+                        let mut flat = Vec::new();
+                        for child in children {
+                            AppRuntime::flatten_blueprints(child, &mut flat);
+                        }
+                        for child in flat {
+                            path.push(flat_idx);
+                            walk(child, path, sheets, entries, depth + 1);
+                            path.pop();
+                            flat_idx += 1;
+                        }
+                    }
+                }
+                NodeBlueprint::Fragment(children) => {
+                    let mut flat = Vec::new();
+                    for child in children {
+                        AppRuntime::flatten_blueprints(child, &mut flat);
+                    }
+                    for (flat_idx, child) in flat.into_iter().enumerate() {
+                        path.push(flat_idx);
+                        walk(child, path, sheets, entries, depth + 1);
+                        path.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut sheets = Vec::new();
+        let mut entries = Vec::new();
+        let mut path = Vec::new();
+        walk(blueprint, &mut path, &mut sheets, &mut entries, 0);
+        (sheets, entries)
+    }
+
+    /// Verifies in O(k) (where `k` is the number of mounted `<style>` tags) that every cached
+    /// `<style>` element still exists at its recorded path with an identical CSS text hash.
+    pub(crate) fn cached_stylesheets_match_at_paths(
+        blueprint: &NodeBlueprint,
+        cached_entries: &[(Vec<usize>, u64)],
+    ) -> bool {
+        for (path, expected_hash) in cached_entries {
+            let Some(bp) = Self::find_blueprint_at_path(blueprint, path) else {
+                return false;
+            };
+            let NodeBlueprint::Element { tag, children, .. } = bp else {
+                return false;
+            };
+            if !Self::is_style_tag(tag) {
+                return false;
+            }
+            if Self::hash_style_element_children(children) != *expected_hash {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if `blueprint` is or contains any `<style>` element (checked only on newly
+    /// inserted or structurally replaced subtrees during reconciliation).
+    pub(crate) fn subtree_contains_style_tag(blueprint: &NodeBlueprint) -> bool {
+        let mut stack = vec![blueprint];
+        while let Some(bp) = stack.pop() {
+            match bp {
+                NodeBlueprint::Element { tag, children, .. } => {
+                    if Self::is_style_tag(tag) {
+                        return true;
+                    }
+                    for child in children {
+                        stack.push(child);
+                    }
+                }
+                NodeBlueprint::Fragment(children) => {
+                    for child in children {
+                        stack.push(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Compares two cached stylesheet slices in O(k) via `Arc::ptr_eq` first before falling back
+    /// to structural equality only when distinct `Arc` instances are present.
+    pub(crate) fn stylesheets_arc_eq(
+        a: &[std::sync::Arc<strata_style::StyleSheet>],
+        b: &[std::sync::Arc<strata_style::StyleSheet>],
+    ) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| std::sync::Arc::ptr_eq(x, y) || x == y)
+    }
+
+    /// Precomputes [`LayoutNode::interaction_flags`] (`NODE_*` bitmask) in a single pass over
+    /// `classes`, `attributes`, `style`, and `stylesheets` during layout tree construction so
+    /// hover, active, cursor, and per-node paint slot checks never re-tokenize class strings on
+    /// `MouseMove`.
+    pub(crate) fn compute_element_interaction_flags(
+        tag: &Tag,
+        classes: &strata_dom::ClassList,
+        attributes: &[strata_dom::Attribute],
+        style: &ComputedStyle,
+        stylesheets: &[std::sync::Arc<strata_style::StyleSheet>],
+    ) -> u16 {
+        let mut flags: u16 = strata_layout::NODE_INTERACTION_FLAGS_VALID;
+
+        if !style.transitions.is_empty() || !style.animations.is_empty() {
+            flags |= strata_layout::NODE_HAS_TRANSITION_OR_ANIM;
+        }
+
+        // Single pass over Tailwind utility tokens.
+        for cls in classes.iter() {
+            for tok in strata_style::tailwind::tokenize_classes(cls) {
+                if tok == "group" {
+                    flags |= strata_layout::NODE_HAS_GROUP_MARKER;
+                    continue;
+                }
+                if !tok.contains(':') {
+                    continue;
+                }
+                let mut cur = tok;
+                let mut has_hover = false;
+                let mut has_active = false;
+                let mut has_group_hover = false;
+                let mut has_group_active = false;
+                while let (Some(m), rest) = strata_style::tailwind::split_modifier(cur) {
+                    match m {
+                        "hover" => has_hover = true,
+                        "active" => has_active = true,
+                        "group-hover" => has_group_hover = true,
+                        "group-active" => has_group_active = true,
+                        _ => {}
+                    }
+                    cur = rest;
+                }
+                if has_hover {
+                    flags |= strata_layout::NODE_HAS_HOVER_EFFECT;
+                    if !Self::hover_token_is_paint_only(cur) {
+                        flags |= strata_layout::NODE_HOVER_AFFECTS_LAYOUT;
+                    }
+                }
+                if has_active || has_group_active {
+                    flags |= strata_layout::NODE_HAS_ACTIVE_EFFECT;
+                }
+                if has_group_hover || has_group_active {
+                    flags |= strata_layout::NODE_SELF_GROUP_HOVER
+                        | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT;
+                }
+            }
+        }
+
+        // Single pass over DOM attributes & event listeners.
+        for attr in attributes {
+            match attr {
+                strata_dom::Attribute::EventListener { event, .. } => match event {
+                    strata_dom::EventType::MouseEnter | strata_dom::EventType::MouseLeave => {
+                        flags |= strata_layout::NODE_HAS_HOVER_BOUNDARY_LISTENER;
+                    }
+                    strata_dom::EventType::MouseOver | strata_dom::EventType::MouseOut => {
+                        flags |= strata_layout::NODE_HAS_BUBBLING_HOVER_LISTENER;
+                    }
+                    strata_dom::EventType::MouseMove | strata_dom::EventType::PointerMove => {
+                        flags |= strata_layout::NODE_HAS_POINTER_MOVE_LISTENER;
+                    }
+                    strata_dom::EventType::Click
+                    | strata_dom::EventType::DblClick
+                    | strata_dom::EventType::MouseDown
+                    | strata_dom::EventType::PointerDown
+                    | strata_dom::EventType::ContextMenu
+                    | strata_dom::EventType::Wheel => {
+                        flags |= strata_layout::NODE_HAS_CLICK_LISTENER;
+                    }
+                    _ => {}
+                },
+                strata_dom::Attribute::Property { key, value } => {
+                    if (key == "data-portal-backdrop"
+                        || key == "data-dismiss-backdrop"
+                        || key == "data-strata-portal-backdrop")
+                        && value == "true"
+                    {
+                        flags |= strata_layout::NODE_IS_PORTAL_BACKDROP;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Check mounted `<style>` rules for `:hover` / `:active` only when stylesheets exist.
+        if !stylesheets.is_empty() && !Self::is_style_tag(tag) {
+            let any_sheet_interactive = stylesheets.iter().any(|sheet| {
+                sheet.rules.iter().any(|rule| {
+                    rule.selectors.iter().any(|sel| {
+                        sel.has_any_hover_pseudo()
+                            || sel.target.parts.iter().any(|p| {
+                                matches!(
+                                    p,
+                                    strata_style::selector::SelectorPart::PseudoClass(n)
+                                        if n.eq_ignore_ascii_case("active")
+                                )
+                            })
+                            || sel.steps.iter().any(|(_, c)| {
+                                c.parts.iter().any(|p| {
+                                    matches!(
+                                        p,
+                                        strata_style::selector::SelectorPart::PseudoClass(n)
+                                            if n.eq_ignore_ascii_case("active")
+                                    )
+                                })
+                            })
+                    })
+                })
+            });
+            if any_sheet_interactive {
+                let tag_str = Self::tag_as_str(tag);
+                let (class_vec, id_val, attr_vec) =
+                    Self::extract_element_selector_meta(classes, attributes);
+                let probe_hover = strata_style::selector::PseudoState {
+                    is_hovered: true,
+                    ..Default::default()
+                };
+                let probe_hover_dark = strata_style::selector::PseudoState {
+                    is_hovered: true,
+                    is_dark: true,
+                    ..Default::default()
+                };
+                let probe_active = strata_style::selector::PseudoState {
+                    is_hovered: true,
+                    is_active: true,
+                    ..Default::default()
+                };
+                let probe_active_dark = strata_style::selector::PseudoState {
+                    is_hovered: true,
+                    is_active: true,
+                    is_dark: true,
+                    ..Default::default()
+                };
+                let compound_has_pseudo =
+                    |comp: &strata_style::selector::CompoundSelector, needle: &str| {
+                        comp.parts.iter().any(|p| match p {
+                            strata_style::selector::SelectorPart::PseudoClass(name) => {
+                                let n = name.trim().to_ascii_lowercase();
+                                n == needle || n.contains(&format!(":{needle}"))
+                            }
+                            _ => false,
+                        })
+                    };
+                let matches_any_mode = |comp: &strata_style::selector::CompoundSelector,
+                                        st_light: &strata_style::selector::PseudoState,
+                                        st_dark: &strata_style::selector::PseudoState| {
+                    comp.matches_with_context(
+                        tag_str,
+                        &class_vec,
+                        id_val.as_deref(),
+                        &attr_vec,
+                        st_light,
+                        &[],
+                        Some(true),
+                        Some(true),
+                        &[],
+                    ) || comp.matches_with_context(
+                        tag_str,
+                        &class_vec,
+                        id_val.as_deref(),
+                        &attr_vec,
+                        st_dark,
+                        &[],
+                        Some(true),
+                        Some(true),
+                        &[],
+                    )
+                };
+                for sheet in stylesheets {
+                    for rule in &sheet.rules {
+                        let mut matched_hover_rule = false;
+                        let mut matched_active_rule = false;
+                        for sel in &rule.selectors {
+                            if !matched_hover_rule && sel.has_any_hover_pseudo() {
+                                let hit_target = compound_has_pseudo(&sel.target, "hover")
+                                    && matches_any_mode(
+                                        &sel.target,
+                                        &probe_hover,
+                                        &probe_hover_dark,
+                                    );
+                                let hit_step = !hit_target
+                                    && sel.steps.iter().any(|(_, c)| {
+                                        compound_has_pseudo(c, "hover")
+                                            && matches_any_mode(c, &probe_hover, &probe_hover_dark)
+                                    });
+                                if hit_target || hit_step {
+                                    matched_hover_rule = true;
+                                }
+                            }
+                            if !matched_active_rule {
+                                let hit_target = compound_has_pseudo(&sel.target, "active")
+                                    && matches_any_mode(
+                                        &sel.target,
+                                        &probe_active,
+                                        &probe_active_dark,
+                                    );
+                                let hit_step = !hit_target
+                                    && sel.steps.iter().any(|(_, c)| {
+                                        compound_has_pseudo(c, "active")
+                                            && matches_any_mode(
+                                                c,
+                                                &probe_active,
+                                                &probe_active_dark,
+                                            )
+                                    });
+                                if hit_target || hit_step {
+                                    matched_active_rule = true;
+                                }
+                            }
+                        }
+                        if matched_hover_rule {
+                            flags |= strata_layout::NODE_HAS_HOVER_EFFECT;
+                            if rule
+                                .declarations
+                                .iter()
+                                .any(|d| !Self::css_declaration_is_paint_only(&d.property))
+                            {
+                                flags |= strata_layout::NODE_HOVER_AFFECTS_LAYOUT;
+                            }
+                        }
+                        if matched_active_rule {
+                            flags |= strata_layout::NODE_HAS_ACTIVE_EFFECT;
+                        }
+                    }
+                }
+            }
+        }
+
+        flags
+    }
+
     fn collect_stylesheets_rec(
         blueprint: &NodeBlueprint,
         out: &mut Vec<std::sync::Arc<strata_style::StyleSheet>>,
@@ -631,12 +1025,21 @@ impl AppRuntime {
 
                 Self::apply_top_layer_position_override(tag, attributes, &mut style);
 
+                let own_interaction_flags = Self::compute_element_interaction_flags(
+                    tag,
+                    classes,
+                    attributes,
+                    &style,
+                    stylesheets,
+                );
+
                 // 1. Vector SVG handling (runs AFTER full cascade so inherited `color`, `w-*`/`h-*`,
                 // custom properties, and `:hover` overrides apply to `<svg stroke="currentColor">`).
                 if matches!(tag, Tag::Svg | Tag::Path) {
                     if let Some(mut svg_node) =
                         Self::try_build_svg_leaf_node(blueprint, attributes, &mut style, entity_id)
                     {
+                        svg_node.interaction_flags = own_interaction_flags;
                         Self::apply_portal_and_anchor_metadata(&mut svg_node, tag, attributes);
                         return svg_node;
                     }
@@ -651,6 +1054,7 @@ impl AppRuntime {
                         *style,
                         entity_id,
                     );
+                    input_node.interaction_flags = own_interaction_flags;
                     Self::apply_portal_and_anchor_metadata(&mut input_node, tag, attributes);
                     return input_node;
                 }
@@ -661,6 +1065,7 @@ impl AppRuntime {
                     if let Some(mut img_node) =
                         Self::try_build_img_leaf_node(attributes, &mut style, entity_id)
                     {
+                        img_node.interaction_flags = own_interaction_flags;
                         Self::apply_portal_and_anchor_metadata(&mut img_node, tag, attributes);
                         return img_node;
                     }
@@ -695,6 +1100,7 @@ impl AppRuntime {
                     && Self::apply_canvas3d_sizing_and_check_leaf(attributes, children, &mut style)
                 {
                     let mut canvas_node = LayoutNode::new(*style).with_entity_id(entity_id);
+                    canvas_node.interaction_flags = own_interaction_flags;
                     if let Some(payload) = canvas2d_payload {
                         canvas_node.scene_3d = Some(strata_layout::ViewportSceneHandle(payload));
                     } else if let Some(scene_arc) =
@@ -708,22 +1114,23 @@ impl AppRuntime {
 
                 Self::apply_single_text_inline_intrinsic_sizing(&mut style, children);
 
-                let child_group_state = if Self::classes_have_group_marker(classes) {
-                    let self_hovered = ctx
-                        .hovered_path
-                        .is_some_and(|h| h.starts_with(current_path));
-                    let self_focused = ctx
-                        .focused_path
-                        .is_some_and(|f| f.starts_with(current_path));
-                    let self_active = self_hovered && ctx.is_mouse_down;
-                    (
-                        group_state.0 || self_hovered,
-                        group_state.1 || self_focused,
-                        group_state.2 || self_active,
-                    )
-                } else {
-                    group_state
-                };
+                let child_group_state =
+                    if (own_interaction_flags & strata_layout::NODE_HAS_GROUP_MARKER) != 0 {
+                        let self_hovered = ctx
+                            .hovered_path
+                            .is_some_and(|h| h.starts_with(current_path));
+                        let self_focused = ctx
+                            .focused_path
+                            .is_some_and(|f| f.starts_with(current_path));
+                        let self_active = self_hovered && ctx.is_mouse_down;
+                        (
+                            group_state.0 || self_hovered,
+                            group_state.1 || self_focused,
+                            group_state.2 || self_active,
+                        )
+                    } else {
+                        group_state
+                    };
 
                 let pushed_ancestor = if let Some(meta) = current_meta_opt {
                     ancestors.push(meta);
@@ -746,8 +1153,24 @@ impl AppRuntime {
                     ancestors.pop();
                 }
 
+                let mut node_flags = own_interaction_flags;
+                let mut child_has_group_hover = false;
+                for c in &child_nodes {
+                    if (c.interaction_flags & strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT) != 0 {
+                        child_has_group_hover = true;
+                        break;
+                    }
+                }
+                if child_has_group_hover {
+                    node_flags |= strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT;
+                    if (node_flags & strata_layout::NODE_HAS_GROUP_MARKER) != 0 {
+                        node_flags |= strata_layout::NODE_HAS_HOVER_EFFECT;
+                    }
+                }
+
                 let mut node =
                     LayoutNode::with_children(*style, child_nodes).with_entity_id(entity_id);
+                node.interaction_flags = node_flags;
                 if let Some(payload) = canvas2d_payload {
                     node.scene_3d = Some(strata_layout::ViewportSceneHandle(payload));
                 } else if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {

@@ -307,3 +307,110 @@ fn portal_hover_css_transition_ticks_patch_only_portal_slot() {
     assert!(!tick_damage.is_empty());
     assert!(tick_damage.iter().all(|r| r.width < 240.0 && r.height < 100.0));
 }
+
+#[test]
+fn anchored_portal_scroll_container_preserves_scroll_on_hover_and_relayout() {
+    let items: Vec<NodeBlueprint> = (0..18)
+        .map(|i| {
+            let item_id = format!("dd-item-{i}");
+            let label = format!("Option {i}");
+            rsx! {
+                <button
+                    id={item_id}
+                    class="w-[220px] h-[30px] shrink-0 text-left px-2 bg-[#18181b] hover:bg-[#2563eb] text-white"
+                >
+                    {label}
+                </button>
+            }
+            .root
+        })
+        .collect();
+
+    let dropdown = rsx! {
+        <div
+            data-portal="true"
+            data-portal-anchor="dd-trigger"
+            data-portal-placement="bottom-start"
+            data-portal-min-width="true"
+            class="rounded border border-[#3f3f46] bg-[#18181b]"
+        >
+            <div id="dd-scroll" class="flex flex-col max-h-[150px] overflow-y-auto">
+                {NodeBlueprint::Fragment(items)}
+            </div>
+        </div>
+    };
+
+    let view = rsx! {
+        <div class="relative w-[800px] h-[600px] bg-[#09090b] p-4">
+            <button id="dd-trigger" class="w-[120px] h-[32px] bg-[#27272a] text-white">
+                "Open"
+            </button>
+            {dropdown}
+        </div>
+    };
+
+    let mut runtime = AppRuntime::new(view, 800.0, 600.0, 1.0);
+    runtime.compile_display_list();
+
+    let scroll_rect = find_rect(&runtime, "dd-scroll");
+    let px = scroll_rect.x + scroll_rect.width * 0.5;
+    let py = scroll_rect.y + scroll_rect.height * 0.5;
+
+    // Scroll down to the bottom of the dropdown list.
+    let (_wheel_handled, changed) =
+        runtime.dispatch_scroll_input(px, py, 0.0, 1000.0, true, false, Duration::from_millis(16));
+    assert!(changed, "dropdown list must scroll");
+    let scroll_y_after_wheel = runtime
+        .scroll_offsets_by_id
+        .get("dd-scroll")
+        .copied()
+        .map(|(_, y)| y)
+        .unwrap_or(0.0);
+    assert!(scroll_y_after_wheel > 100.0, "expected scrolled down offset, got {scroll_y_after_wheel}");
+    let last_item_y_before = find_rect(&runtime, "dd-item-17").y;
+
+    // Hover over bottom items multiple times (triggers hover fast path / portal patch).
+    for idx in [16, 17, 15, 17] {
+        let r = find_rect(&runtime, &format!("dd-item-{idx}"));
+        let _ = runtime.update_hover(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        assert_eq!(
+            runtime
+                .scroll_offsets_by_id
+                .get("dd-scroll")
+                .copied()
+                .map(|(_, y)| y)
+                .unwrap_or(0.0),
+            scroll_y_after_wheel,
+            "hover on dd-item-{idx} must not alter stored scroll offset"
+        );
+        let last_y = find_rect(&runtime, "dd-item-17").y;
+        assert!(
+            (last_y - last_item_y_before).abs() < 0.01,
+            "hover on dd-item-{idx} shifted dd-item-17 from {last_item_y_before} to {last_y}"
+        );
+    }
+
+    // Re-running resolve_top_layer_portals + apply_scroll_offsets must remain strictly idempotent.
+    runtime.resolve_top_layer_portals();
+    runtime.apply_scroll_offsets();
+    let last_y_after_resolve = find_rect(&runtime, "dd-item-17").y;
+    assert!(
+        (last_y_after_resolve - last_item_y_before).abs() < 0.01,
+        "resolve_top_layer_portals/apply_scroll_offsets shifted dd-item-17 from {last_item_y_before} to {last_y_after_resolve}"
+    );
+    let saved_y = runtime
+        .scroll_offsets_by_id
+        .get("dd-scroll")
+        .copied()
+        .map(|(_, y)| y)
+        .unwrap_or(0.0);
+    assert!((saved_y - scroll_y_after_wheel).abs() < 0.01);
+
+    // Full layout rebuild (e.g. triggered by a hover-layout change or state repaint) also preserves scroll.
+    runtime.rebuild_layout_tree();
+    let last_y_after_rebuild = find_rect(&runtime, "dd-item-17").y;
+    assert!(
+        (last_y_after_rebuild - last_item_y_before).abs() < 0.01,
+        "rebuild_layout_tree shifted dd-item-17 from {last_item_y_before} to {last_y_after_rebuild}"
+    );
+}

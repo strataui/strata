@@ -257,6 +257,9 @@ pub struct WindowConfig {
     /// GPU `backdrop-filter` blur strategy (`ExactPerPanel` default, or `SharedQuarterRes` for
     /// 1/4-resolution Dual-Kawase cached glassmorphism across docked panels).
     pub backdrop_blur_mode: strata_render::BackdropBlurMode,
+    /// Optional explicit toggle for direct GPU 2D+3D single-pass swapchain presentation
+    /// (`Wgpu2DRenderer` + `SharedQuarterRes` blur). `None` follows `STRATA_GPU_2D` / platform default.
+    pub gpu_2d: Option<bool>,
     /// Pointer dwell delay before native hover tooltips (`title` / `alt`) become visible.
     pub tooltip_delay: std::time::Duration,
     /// Visual styling and offset configuration for native hover tooltips.
@@ -304,9 +307,16 @@ impl WindowConfig {
         self
     }
 
-    /// Configures GPU `backdrop-filter` blur mode (`ExactPerPanel` default vs `SharedQuarterRes`).
+    /// Configures GPU `backdrop-filter` blur mode (`SharedQuarterRes` default vs `ExactPerPanel`).
     pub fn with_backdrop_blur_mode(mut self, mode: strata_render::BackdropBlurMode) -> Self {
         self.backdrop_blur_mode = mode;
+        self
+    }
+
+    /// Explicitly enables or disables direct GPU 2D swapchain presentation (`Wgpu2DRenderer` +
+    /// single-pass 2D+3D compositing + `SharedQuarterRes` blur) on supported platforms (R6).
+    pub fn with_gpu_2d(mut self, enabled: bool) -> Self {
+        self.gpu_2d = Some(enabled);
         self
     }
 
@@ -457,7 +467,8 @@ impl Default for WindowConfig {
             present_mode: crate::surface::PresentMode::Fifo,
             text_input_present_mode: None,
             msaa_samples: 1,
-            backdrop_blur_mode: strata_render::BackdropBlurMode::ExactPerPanel,
+            backdrop_blur_mode: strata_render::BackdropBlurMode::SharedQuarterRes,
+            gpu_2d: None,
             tooltip_delay: std::time::Duration::from_millis(450),
             tooltip_style: HoverTooltipStyle::default(),
             click_slop_px: 6.0,

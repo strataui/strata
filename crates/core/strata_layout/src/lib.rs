@@ -51,7 +51,11 @@ pub use tree::{
     solve_anchored_position, AnchorPlacement, FillRule, ImageResource, LayoutDepthGuard,
     LayoutNode, PortalAnchorSpec, StrokeLineCap, StrokeLineJoin, SvgGradientStop,
     SvgGradientUnits, SvgItem, SvgLinearGradient, SvgSpreadMethod, SvgTextData,
-    ViewportSceneHandle, MAX_LAYOUT_DEPTH,
+    ViewportSceneHandle, MAX_LAYOUT_DEPTH, NODE_HAS_ACTIVE_EFFECT,
+    NODE_HAS_BUBBLING_HOVER_LISTENER, NODE_HAS_CLICK_LISTENER, NODE_HAS_GROUP_HOVER_DESCENDANT,
+    NODE_HAS_GROUP_MARKER, NODE_HAS_HOVER_BOUNDARY_LISTENER, NODE_HAS_HOVER_EFFECT,
+    NODE_HAS_POINTER_MOVE_LISTENER, NODE_HAS_TRANSITION_OR_ANIM, NODE_HOVER_AFFECTS_LAYOUT,
+    NODE_INTERACTION_FLAGS_VALID, NODE_IS_PORTAL_BACKDROP, NODE_SELF_GROUP_HOVER,
 };
 pub use typography::{
     apply_small_caps, bidi_mirror, can_break_between_chars, classify_line_break, is_prohibited_end,

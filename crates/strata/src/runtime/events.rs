@@ -1430,6 +1430,50 @@ impl AppRuntime {
 
     /// Dispatches pointer move at (px, py), returning detailed action result.
     pub fn dispatch_pointer_move_action(&mut self, px: f32, py: f32) -> PointerMoveAction {
+        let shared_hit = if self
+            .pointer_capture_target
+            .as_ref()
+            .is_some_and(|c| c.explicit)
+        {
+            None
+        } else {
+            Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
+        };
+        self.dispatch_pointer_move_action_with_hit(px, py, shared_hit.as_deref())
+    }
+
+    /// O(depth) precomputed-bitflag check indicating whether any node along `path` may carry an
+    /// `onpointermove` / `onmousemove` listener.
+    #[inline]
+    fn layout_path_may_have_pointer_move_listener(&self, path: &[usize]) -> bool {
+        let mut cur = &self.layout_root;
+        if (cur.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) == 0
+            || (cur.interaction_flags & strata_layout::NODE_HAS_POINTER_MOVE_LISTENER) != 0
+        {
+            return true;
+        }
+        for &idx in path {
+            let Some(child) = cur.children.get(idx) else {
+                break;
+            };
+            cur = child;
+            if (cur.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) == 0
+                || (cur.interaction_flags & strata_layout::NODE_HAS_POINTER_MOVE_LISTENER) != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Shared-hit variant of [`Self::dispatch_pointer_move_action`] reusing a single visual
+    /// hit-test path across both `PointerMove` and `MouseMove` waves (R2).
+    pub fn dispatch_pointer_move_action_with_hit(
+        &mut self,
+        px: f32,
+        py: f32,
+        shared_hit: Option<&[usize]>,
+    ) -> PointerMoveAction {
         let mut selection_dragged = false;
         if self.drag_selection_active {
             let is_password = self
@@ -1555,6 +1599,8 @@ impl AppRuntime {
             };
         let move_button: i16 = if self.is_mouse_down { 0 } else { -1 };
         let mut released_capture_meta: Option<(Vec<usize>, i16, i32)> = None;
+        let path_may_listen = shared_hit
+            .is_some_and(|p| self.layout_path_may_have_pointer_move_listener(p));
         for ev_type in [
             strata_dom::EventType::PointerMove,
             strata_dom::EventType::MouseMove,
@@ -1594,17 +1640,22 @@ impl AppRuntime {
                     }
                 }
                 Some((ref cap_path, false, _, cap_pid)) => {
-                    let outcome = self.dispatch_bubbling_event_detailed_at(
-                        ev_type,
-                        px,
-                        py,
-                        move_button,
-                        0,
-                        |ev| {
-                            ev.movement_x = movement_x;
-                            ev.movement_y = movement_y;
-                        },
-                    );
+                    let outcome = if let Some(hit_path) = shared_hit.filter(|_| path_may_listen) {
+                        self.dispatch_bubbling_event_from_path(
+                            ev_type,
+                            hit_path,
+                            px,
+                            py,
+                            move_button,
+                            0,
+                            |ev| {
+                                ev.movement_x = movement_x;
+                                ev.movement_y = movement_y;
+                            },
+                        )
+                    } else {
+                        BubblingOutcome::default()
+                    };
                     if outcome.handled {
                         dom_handled = true;
                         if let Some(pos) = outcome.cursor_warp_requested {
@@ -1649,21 +1700,24 @@ impl AppRuntime {
                     }
                 }
                 None => {
-                    let outcome = self.dispatch_bubbling_event_detailed_at(
-                        ev_type,
-                        px,
-                        py,
-                        move_button,
-                        0,
-                        |ev| {
-                            ev.movement_x = movement_x;
-                            ev.movement_y = movement_y;
-                        },
-                    );
-                    if outcome.handled {
-                        dom_handled = true;
-                        if let Some(pos) = outcome.cursor_warp_requested {
-                            requested_warp = Some(pos);
+                    if let Some(hit_path) = shared_hit.filter(|_| path_may_listen) {
+                        let outcome = self.dispatch_bubbling_event_from_path(
+                            ev_type,
+                            hit_path,
+                            px,
+                            py,
+                            move_button,
+                            0,
+                            |ev| {
+                                ev.movement_x = movement_x;
+                                ev.movement_y = movement_y;
+                            },
+                        );
+                        if outcome.handled {
+                            dom_handled = true;
+                            if let Some(pos) = outcome.cursor_warp_requested {
+                                requested_warp = Some(pos);
+                            }
                         }
                     }
                 }
@@ -2701,6 +2755,31 @@ impl AppRuntime {
         if self.tracked_retained_3d.is_empty() {
             return false;
         }
+        if let Some(ref cap) = self.pointer_capture_target {
+            if let CaptureResolution::Resolved(cap_path) = self.resolve_pointer_capture(cap) {
+                return self.path_is_retained_canvas3d(&cap_path);
+            }
+        }
+        Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
+            .as_deref()
+            .is_some_and(|p| self.path_is_retained_canvas3d(p))
+    }
+
+    /// Shared-hit variant of [`Self::target_is_retained_canvas3d`] reusing a precomputed visual
+    /// hit-test path (R2).
+    pub fn target_is_retained_canvas3d_with_hit(&self, shared_hit: Option<&[usize]>) -> bool {
+        if self.tracked_retained_3d.is_empty() {
+            return false;
+        }
+        if let Some(ref cap) = self.pointer_capture_target {
+            if let CaptureResolution::Resolved(cap_path) = self.resolve_pointer_capture(cap) {
+                return self.path_is_retained_canvas3d(&cap_path);
+            }
+        }
+        shared_hit.is_some_and(|p| self.path_is_retained_canvas3d(p))
+    }
+
+    fn path_is_retained_canvas3d(&self, path: &[usize]) -> bool {
         let payload_is_retained = |any: &std::sync::Arc<dyn std::any::Any + Send + Sync>| -> bool {
             let scene_ref = any
                 .downcast_ref::<strata_render::scene3d::Scene3D>()
@@ -2737,31 +2816,21 @@ impl AppRuntime {
             }
             false
         };
-        let path_is_retained_canvas = |path: &[usize]| -> bool {
-            // Walk from deepest hit node upward so an overlay <Canvas3D> determines its own
-            // retained status rather than inheriting an ancestor canvas's retained handle.
-            for len in (0..=path.len()).rev() {
-                let prefix = &path[..len];
-                if let Some((bp, layout)) =
-                    Self::find_node_by_path(&self.root_blueprint, &self.layout_root, prefix)
-                {
-                    if let NodeBlueprint::Element { tag, .. } = bp {
-                        if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
-                            return bp_is_retained_canvas(bp, Some(layout));
-                        }
+        // Walk from deepest hit node upward so an overlay <Canvas3D> determines its own
+        // retained status rather than inheriting an ancestor canvas's retained handle.
+        for len in (0..=path.len()).rev() {
+            let prefix = &path[..len];
+            if let Some((bp, layout)) =
+                Self::find_node_by_path(&self.root_blueprint, &self.layout_root, prefix)
+            {
+                if let NodeBlueprint::Element { tag, .. } = bp {
+                    if matches!(tag, Tag::Canvas | Tag::Custom("Canvas3D")) {
+                        return bp_is_retained_canvas(bp, Some(layout));
                     }
                 }
             }
-            false
-        };
-        if let Some(ref cap) = self.pointer_capture_target {
-            if let CaptureResolution::Resolved(cap_path) = self.resolve_pointer_capture(cap) {
-                return path_is_retained_canvas(&cap_path);
-            }
         }
-        Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
-            .as_deref()
-            .is_some_and(path_is_retained_canvas)
+        false
     }
 
     /// Resolves the root-to-target `(NodeBlueprint, LayoutNode)` ancestor chain at `(px, py)`

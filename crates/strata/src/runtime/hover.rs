@@ -575,6 +575,19 @@ impl AppRuntime {
                 .children
                 .iter()
                 .any(|c| (c.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_HOISTED) != 0);
+        if !need_hoisted {
+            if !inherited_allows {
+                return None;
+            }
+            if (layout.subtree_hit_flags
+                & (strata_layout::tree::SUBTREE_META_VALID
+                    | strata_layout::tree::SUBTREE_HAS_TRANSFORM))
+                == strata_layout::tree::SUBTREE_META_VALID
+                && !layout.subtree_bounds.contains_point(px, py)
+            {
+                return None;
+            }
+        }
         let mut negative_z = Vec::new();
         if need_hoisted {
             let mut base_steps = Vec::with_capacity(eff_inherited.len() + 1);
@@ -599,8 +612,20 @@ impl AppRuntime {
             negative_z.sort_by_key(|(_, l, _, _)| l.style.z_index.unwrap_or(0));
             positive_z.sort_by_key(|(_, l, _, _)| l.style.z_index.unwrap_or(0));
 
+            let can_prune_by_bounds = |c_layout: &LayoutNode| -> bool {
+                (c_layout.subtree_hit_flags
+                    & (strata_layout::tree::SUBTREE_META_VALID
+                        | strata_layout::tree::SUBTREE_HAS_TRANSFORM
+                        | strata_layout::tree::SUBTREE_HAS_HOISTED))
+                    == strata_layout::tree::SUBTREE_META_VALID
+                    && !c_layout.subtree_bounds.contains_point(px, py)
+            };
+
             // Layer 7: positive z-index child stacking contexts
             for (c_bp, c_layout, c_path, c_steps) in positive_z.into_iter().rev() {
+                if can_prune_by_bounds(c_layout) {
+                    continue;
+                }
                 let mut path_buf = c_path;
                 if let Some(res) =
                     Self::hit_test_node_path_sc(c_bp, c_layout, px, py, &c_steps, &mut path_buf)
@@ -611,6 +636,9 @@ impl AppRuntime {
 
             // Layer 6: positioned auto/0 z-index descendants
             for (c_bp, c_layout, c_path, is_sc, c_steps) in auto_or_zero_z.into_iter().rev() {
+                if can_prune_by_bounds(c_layout) {
+                    continue;
+                }
                 let mut path_buf = c_path;
                 let hit = if is_sc {
                     Self::hit_test_node_path_sc(c_bp, c_layout, px, py, &c_steps, &mut path_buf)
@@ -641,6 +669,15 @@ impl AppRuntime {
 
         // Layer 2: negative z-index child stacking contexts
         for (c_bp, c_layout, c_path, c_steps) in negative_z.into_iter().rev() {
+            if (c_layout.subtree_hit_flags
+                & (strata_layout::tree::SUBTREE_META_VALID
+                    | strata_layout::tree::SUBTREE_HAS_TRANSFORM
+                    | strata_layout::tree::SUBTREE_HAS_HOISTED))
+                == strata_layout::tree::SUBTREE_META_VALID
+                && !c_layout.subtree_bounds.contains_point(px, py)
+            {
+                continue;
+            }
             let mut path_buf = c_path;
             if let Some(res) =
                 Self::hit_test_node_path_sc(c_bp, c_layout, px, py, &c_steps, &mut path_buf)
@@ -1140,12 +1177,210 @@ impl AppRuntime {
         }
     }
 
+    /// Checks if a single blueprint node has visual hover utility classes (`hover:*`, `dark:hover:*`,
+    /// or `.group` descendants with `group-hover:*`), strictly excluding boundary event listeners.
+    pub(crate) fn node_has_visual_hover_effects(node: &NodeBlueprint) -> bool {
+        match node {
+            NodeBlueprint::Element { classes, .. } => {
+                let has_hover_class = classes.iter().any(|c| {
+                    strata_style::tailwind::tokenize_classes(c)
+                        .into_iter()
+                        .any(|tok| {
+                            let mut cur = tok;
+                            while let (Some(m), rest) = strata_style::tailwind::split_modifier(cur)
+                            {
+                                if m == "hover" {
+                                    return true;
+                                }
+                                cur = rest;
+                            }
+                            false
+                        })
+                });
+                has_hover_class || Self::subtree_has_group_hover_effects(node)
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolves the front-most visual hit-tested node path at `(px, py)` so a single `MouseMove`
+    /// can share one hit-test across retained-3D detection, pointer/mouse move listeners, hover
+    /// updates, and cursor resolution (R2).
+    #[inline]
+    pub fn hit_test_visual_path(&self, px: f32, py: f32) -> Option<Vec<usize>> {
+        Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py)
+    }
+
+    /// O(depth) precomputed-bitflag check for whether any node strictly below `shared_prefix_len`
+    /// along `path` has visual `:hover` styles (Tailwind `hover:*`, `.group` with `group-hover:*`,
+    /// or matching stylesheet `:hover` rule) — never triggering on bare event listeners.
+    pub(crate) fn layout_path_has_visual_hover_effects_from_depth(
+        &self,
+        path: &[usize],
+        shared_prefix_len: Option<usize>,
+    ) -> bool {
+        let mut cur_layout = &self.layout_root;
+        let check_root = shared_prefix_len.is_none();
+        if check_root {
+            if (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                if (cur_layout.interaction_flags & strata_layout::NODE_HAS_HOVER_EFFECT) != 0 {
+                    return true;
+                }
+            } else if Self::node_has_visual_hover_effects(&self.root_blueprint)
+                || Self::single_node_matches_stylesheet_hover(
+                    &self.root_blueprint,
+                    &self.cached_stylesheets,
+                    &self.stylesheet_index,
+                )
+            {
+                return true;
+            }
+        }
+        let mut fallback_needed = false;
+        for (step_idx, &idx) in path.iter().enumerate() {
+            let Some(child) = cur_layout.children.get(idx) else {
+                break;
+            };
+            cur_layout = child;
+            let depth = step_idx + 1;
+            if shared_prefix_len.is_some_and(|shared| depth <= shared) {
+                continue;
+            }
+            if (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                if (cur_layout.interaction_flags & strata_layout::NODE_HAS_HOVER_EFFECT) != 0 {
+                    return true;
+                }
+            } else {
+                fallback_needed = true;
+            }
+        }
+        if !fallback_needed {
+            return false;
+        }
+        // Fallback only when a node lacks precomputed flags (e.g., manually constructed trees).
+        let mut cur_bp = &self.root_blueprint;
+        for (step_idx, &idx) in path.iter().enumerate() {
+            let mut flat = Vec::new();
+            match cur_bp {
+                NodeBlueprint::Element { children, .. } | NodeBlueprint::Fragment(children) => {
+                    for c in children {
+                        Self::flatten_blueprints(c, &mut flat);
+                    }
+                }
+                _ => break,
+            }
+            let Some(&next_bp) = flat.get(idx) else {
+                break;
+            };
+            cur_bp = next_bp;
+            let depth = step_idx + 1;
+            if shared_prefix_len.is_some_and(|shared| depth <= shared) {
+                continue;
+            }
+            if Self::node_has_visual_hover_effects(cur_bp)
+                || Self::single_node_matches_stylesheet_hover(
+                    cur_bp,
+                    &self.cached_stylesheets,
+                    &self.stylesheet_index,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// O(depth) precomputed-bitflag check for whether any node strictly below `shared_prefix_len`
+    /// along `path` has `:hover` styles that can alter layout geometry.
+    pub(crate) fn layout_path_hover_affects_layout_from_depth(
+        &self,
+        path: &[usize],
+        shared_prefix_len: Option<usize>,
+    ) -> bool {
+        let mut cur_layout = &self.layout_root;
+        let check_root = shared_prefix_len.is_none();
+        let mut needs_group_check_depths: Vec<usize> = Vec::new();
+        let mut fallback_needed = false;
+
+        if check_root {
+            if (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                if (cur_layout.interaction_flags & strata_layout::NODE_HOVER_AFFECTS_LAYOUT) != 0 {
+                    return true;
+                }
+                if (cur_layout.interaction_flags
+                    & (strata_layout::NODE_HAS_GROUP_MARKER
+                        | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT))
+                    == (strata_layout::NODE_HAS_GROUP_MARKER
+                        | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT)
+                {
+                    needs_group_check_depths.push(0);
+                }
+            } else {
+                fallback_needed = true;
+            }
+        }
+        for (step_idx, &idx) in path.iter().enumerate() {
+            let Some(child) = cur_layout.children.get(idx) else {
+                break;
+            };
+            cur_layout = child;
+            let depth = step_idx + 1;
+            if shared_prefix_len.is_some_and(|shared| depth <= shared) {
+                continue;
+            }
+            if (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                if (cur_layout.interaction_flags & strata_layout::NODE_HOVER_AFFECTS_LAYOUT) != 0 {
+                    return true;
+                }
+                if (cur_layout.interaction_flags
+                    & (strata_layout::NODE_HAS_GROUP_MARKER
+                        | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT))
+                    == (strata_layout::NODE_HAS_GROUP_MARKER
+                        | strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT)
+                {
+                    needs_group_check_depths.push(depth);
+                }
+            } else {
+                fallback_needed = true;
+            }
+        }
+        if fallback_needed {
+            return Self::path_hover_affects_layout_with_sheets(
+                &self.root_blueprint,
+                path,
+                &self.cached_stylesheets,
+                &self.stylesheet_index,
+            );
+        }
+        for depth in needs_group_check_depths {
+            if let Some(bp) = Self::find_blueprint_at_path(&self.root_blueprint, &path[..depth]) {
+                if Self::subtree_group_hover_affects_layout(bp) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Continuously updates hover state from pointer coordinates.
-    /// Dispatches boundary events and rebuilds layout tree if the hovered element changed and has hover effects.
-    /// Returns true if the hover target changed and an interactive frame rebuild is required.
+    /// Dispatches boundary events and restyles paint-only hover subtrees without rebuilding on no-op listeners.
+    /// Returns true if the hover target changed and a repaint or rebuild is required.
     pub fn update_hover(&mut self, px: f32, py: f32) -> bool {
-        self.last_mouse_pos = (px, py);
         let new_path = Self::hit_test_node_path(&self.root_blueprint, &self.layout_root, px, py);
+        self.update_hover_with_hit(px, py, new_path)
+    }
+
+    /// Shared-hit variant of [`Self::update_hover`] that reuses a precomputed visual hit-test path
+    /// (R2) and evaluates hover boundary listeners in a signal-aware manner (R1) so no-op
+    /// `onmouseenter`/`onmouseleave`/`onmouseover`/`onmouseout` handlers never trigger full rebuilds
+    /// or fail `HoverFastPath`.
+    pub fn update_hover_with_hit(
+        &mut self,
+        px: f32,
+        py: f32,
+        new_path: Option<Vec<usize>>,
+    ) -> bool {
+        self.last_mouse_pos = (px, py);
         if new_path == self.current_hover_path {
             if self.hover_tooltip_since.is_some() && !self.hover_tooltip_visible {
                 self.hover_tooltip_anchor = (px, py);
@@ -1156,7 +1391,23 @@ impl AppRuntime {
         let old_path = self.current_hover_path.take();
         self.current_hover_path = new_path.clone();
 
+        let signals_before = strata_dom::reactive::has_dirty_signals();
+        let focus_cmds_before = strata_dom::has_pending_focus_commands();
+        let canvas2d_before = strata_dom::has_canvas2d_dirty();
+
+        let listener_start = std::time::Instant::now();
         self.dispatch_boundary_events(old_path.as_deref(), new_path.as_deref(), px, py);
+        self.frame_profile.dom_listener += listener_start.elapsed();
+
+        let signals_mutated = !signals_before && strata_dom::reactive::has_dirty_signals();
+        let focus_mutated = !focus_cmds_before && strata_dom::has_pending_focus_commands();
+        let canvas2d_mutated = !canvas2d_before && strata_dom::has_canvas2d_dirty();
+        let dynamic_text_mutated = self.sync_dynamic_text();
+        if canvas2d_mutated {
+            self.mark_canvas2d_dirty();
+        }
+        let listener_mutated_app = signals_mutated || focus_mutated || dynamic_text_mutated;
+
         let tooltip_changed = self.sync_hover_tooltip(px, py);
 
         // When both old and new hover paths exist and no sibling `:hover` combinator is active,
@@ -1170,67 +1421,32 @@ impl AppRuntime {
             _ => None,
         };
 
-        let old_has_effects = old_path.as_deref().is_some_and(|p| {
-            Self::node_path_has_hover_effects_from_depth(
-                &self.root_blueprint,
-                p,
-                shared_prefix_len,
-                &self.cached_stylesheets,
-                &self.stylesheet_index,
-            )
-        });
-        let new_has_effects = new_path.as_deref().is_some_and(|p| {
-            Self::node_path_has_hover_effects_from_depth(
-                &self.root_blueprint,
-                p,
-                shared_prefix_len,
-                &self.cached_stylesheets,
-                &self.stylesheet_index,
-            )
-        });
+        let restyle_start = std::time::Instant::now();
+        let old_has_effects = old_path
+            .as_deref()
+            .is_some_and(|p| self.layout_path_has_visual_hover_effects_from_depth(p, shared_prefix_len));
+        let new_has_effects = new_path
+            .as_deref()
+            .is_some_and(|p| self.layout_path_has_visual_hover_effects_from_depth(p, shared_prefix_len));
 
         if old_has_effects || new_has_effects {
-            let has_listeners = old_path.as_deref().is_some_and(|p| {
-                Self::path_has_hover_listeners_from_depth(
-                    &self.root_blueprint,
-                    p,
-                    shared_prefix_len,
-                )
-            }) || new_path.as_deref().is_some_and(|p| {
-                Self::path_has_hover_listeners_from_depth(
-                    &self.root_blueprint,
-                    p,
-                    shared_prefix_len,
-                )
-            });
             let layout_required = old_path.as_deref().is_some_and(|p| {
-                Self::path_hover_affects_layout_with_sheets(
-                    &self.root_blueprint,
-                    p,
-                    &self.cached_stylesheets,
-                    &self.stylesheet_index,
-                )
+                self.layout_path_hover_affects_layout_from_depth(p, shared_prefix_len)
             }) || new_path.as_deref().is_some_and(|p| {
-                Self::path_hover_affects_layout_with_sheets(
-                    &self.root_blueprint,
-                    p,
-                    &self.cached_stylesheets,
-                    &self.stylesheet_index,
-                )
+                self.layout_path_hover_affects_layout_from_depth(p, shared_prefix_len)
             });
-            if layout_required || has_listeners {
+            if layout_required {
                 self.hover_paint_only = false;
                 self.last_hover_fast_path_used = false;
-                let reason = if layout_required {
-                    "HoverAffectsLayout"
-                } else {
-                    "HoverListenersPresent"
-                };
-                self.last_hover_fast_path_bailout = Some(reason.to_string());
-                self.last_rebuild_reason = RebuildReason::HoverFastPathFailed(reason.to_string());
+                self.last_hover_fast_path_bailout = Some("HoverAffectsLayout".to_string());
+                self.last_rebuild_reason =
+                    RebuildReason::HoverFastPathFailed("HoverAffectsLayout".to_string());
                 self.rebuild_layout_tree();
+                self.frame_profile.hover_restyle += restyle_start.elapsed();
             } else {
-                self.hover_paint_only = true;
+                // Paint-only hover (even if boundary listeners existed, as long as they did not
+                // mutate layout-affecting app state; if they mutated signals, caller runs update_view).
+                self.hover_paint_only = !listener_mutated_app;
                 let hover_start = std::time::Instant::now();
                 let fast_ok = self.restyle_hover_subtrees_fast_with_skip(
                     if old_has_effects {
@@ -1249,15 +1465,16 @@ impl AppRuntime {
                 if fast_ok {
                     self.last_hover_fast_path_bailout = None;
                     self.last_rebuild_reason = RebuildReason::HoverFastPath;
-                    self.frame_profile.style_cascade += hover_start.elapsed();
                 } else {
                     if let Some(ref reason) = self.last_hover_fast_path_bailout {
                         self.last_rebuild_reason =
                             RebuildReason::HoverFastPathFailed(reason.clone());
                     }
                     self.restyle_for_hover_paint();
-                    self.frame_profile.style_cascade += hover_start.elapsed();
                 }
+                let elapsed = hover_start.elapsed();
+                self.frame_profile.style_cascade += elapsed;
+                self.frame_profile.hover_restyle += restyle_start.elapsed();
                 if perf_logging_enabled() {
                     perf_log_ms(
                         "hover_repaint",
@@ -1271,9 +1488,14 @@ impl AppRuntime {
                 }
             }
             true
+        } else if listener_mutated_app {
+            self.hover_paint_only = false;
+            self.frame_profile.hover_restyle += restyle_start.elapsed();
+            true
         } else if tooltip_changed {
             self.hover_paint_only = true;
-            self.compile_display_list();
+            self.compile_display_list_preserving_damage(None, true);
+            self.frame_profile.hover_restyle += restyle_start.elapsed();
             true
         } else {
             self.hover_paint_only = false;
@@ -1327,7 +1549,7 @@ impl AppRuntime {
             self.apply_scroll_offsets();
         }
         self.sync_active_input_layout();
-        self.compile_display_list();
+        self.compile_display_list_preserving_damage(None, transplanted && !has_layout_transition);
     }
 
     /// Returns true if a single blueprint element matches any `:hover` rule in `stylesheets`
@@ -1361,6 +1583,7 @@ impl AppRuntime {
     }
 
     /// Bloom-filter-accelerated variant of [`Self::node_path_has_hover_effects_with_sheets`].
+    #[allow(dead_code)]
     pub(crate) fn node_path_has_hover_effects_with_index(
         blueprint: &NodeBlueprint,
         path: &[usize],
@@ -1373,6 +1596,7 @@ impl AppRuntime {
     /// Checks whether any node along `path` whose `:hover` state actually changed (strictly below
     /// `shared_prefix_len` when both old and new paths share an unchanged hovered ancestor prefix,
     /// or from root when `None`) has hover styles, `group-hover:` effects, or boundary listeners.
+    #[allow(dead_code)]
     pub(crate) fn node_path_has_hover_effects_from_depth(
         blueprint: &NodeBlueprint,
         path: &[usize],
@@ -1431,6 +1655,7 @@ impl AppRuntime {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn node_has_bubbling_hover_listeners(node: &NodeBlueprint) -> bool {
         match node {
             NodeBlueprint::Element { attributes, .. } => attributes.iter().any(|attr| match attr {
@@ -1486,8 +1711,16 @@ impl AppRuntime {
         shared_prefix_len: Option<usize>,
     ) -> bool {
         let root_hover_flipped = include_active || shared_prefix_len.is_none();
-        if root_hover_flipped
-            && (Self::node_has_hover_effects(&self.root_blueprint)
+        let root_has_effect = if (self.layout_root.interaction_flags
+            & strata_layout::NODE_INTERACTION_FLAGS_VALID)
+            != 0
+        {
+            (self.layout_root.interaction_flags & strata_layout::NODE_HAS_HOVER_EFFECT) != 0
+                || (include_active
+                    && (self.layout_root.interaction_flags & strata_layout::NODE_HAS_ACTIVE_EFFECT)
+                        != 0)
+        } else {
+            Self::node_has_visual_hover_effects(&self.root_blueprint)
                 || Self::single_node_matches_stylesheet_hover(
                     &self.root_blueprint,
                     &self.cached_stylesheets,
@@ -1498,8 +1731,9 @@ impl AppRuntime {
                         || Self::path_nodes_match_stylesheet_active(
                             &[&self.root_blueprint],
                             &self.cached_stylesheets,
-                        ))))
-        {
+                        )))
+        };
+        if root_hover_flipped && root_has_effect {
             self.last_hover_fast_path_bailout = Some("RootHasHoverEffects".to_string());
             return false;
         }
@@ -1605,20 +1839,27 @@ impl AppRuntime {
 
                 // Skip shared unchanged hover ancestors (prefix.len() <= skip_shared_depth) so
                 // hovering between buttons inside a hoverable panel or portal only restyles the
-                // diverging buttons themselves.
+                // diverging buttons themselves. Use O(1) precomputed `interaction_flags` when valid.
+                let child_flags = cur_layout.children[idx].interaction_flags;
                 let node_has_effect = prefix.len() > skip_shared_depth
-                    && (AppRuntime::node_has_hover_effects(child_bp)
-                        || AppRuntime::single_node_matches_stylesheet_hover(
-                            child_bp,
-                            stylesheets,
-                            sheet_index,
-                        )
-                        || (include_active
-                            && (AppRuntime::node_has_active_classes(child_bp)
-                                || AppRuntime::path_nodes_match_stylesheet_active(
-                                    &[child_bp],
-                                    stylesheets,
-                                ))));
+                    && if (child_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                        (child_flags & strata_layout::NODE_HAS_HOVER_EFFECT) != 0
+                            || (include_active
+                                && (child_flags & strata_layout::NODE_HAS_ACTIVE_EFFECT) != 0)
+                    } else {
+                        AppRuntime::node_has_visual_hover_effects(child_bp)
+                            || AppRuntime::single_node_matches_stylesheet_hover(
+                                child_bp,
+                                stylesheets,
+                                sheet_index,
+                            )
+                            || (include_active
+                                && (AppRuntime::node_has_active_classes(child_bp)
+                                    || AppRuntime::path_nodes_match_stylesheet_active(
+                                        &[child_bp],
+                                        stylesheets,
+                                    )))
+                    };
                 if node_has_effect {
                     let parent_style =
                         parent_base_style.unwrap_or_else(|| cur_layout.style.clone());
@@ -1796,8 +2037,9 @@ impl AppRuntime {
         } else {
             None
         };
-        if !self.try_patch_display_list_for_restyled_paths(&restyled_only_paths, damage_opt) {
-            self.compile_display_list();
+        if !self.try_patch_display_list_for_restyled_paths(&restyled_only_paths, damage_opt.clone())
+        {
+            self.compile_display_list_preserving_damage(damage_opt, true);
         }
         true
     }
@@ -1808,6 +2050,30 @@ impl AppRuntime {
         let Some(ref path) = self.current_hover_path else {
             return false;
         };
+        let mut cur_layout = &self.layout_root;
+        let mut all_flags_valid =
+            (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0;
+        if all_flags_valid
+            && (cur_layout.interaction_flags & strata_layout::NODE_HAS_ACTIVE_EFFECT) != 0
+        {
+            return true;
+        }
+        for &idx in path {
+            let Some(child) = cur_layout.children.get(idx) else {
+                break;
+            };
+            cur_layout = child;
+            if (cur_layout.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID) != 0 {
+                if (cur_layout.interaction_flags & strata_layout::NODE_HAS_ACTIVE_EFFECT) != 0 {
+                    return true;
+                }
+            } else {
+                all_flags_valid = false;
+            }
+        }
+        if all_flags_valid {
+            return false;
+        }
         let mut path_nodes: Vec<&NodeBlueprint> = Vec::with_capacity(path.len() + 1);
         let mut cur_bp = &self.root_blueprint;
         if Self::node_has_active_classes(cur_bp) {
@@ -1879,6 +2145,7 @@ impl AppRuntime {
     }
 
     /// Returns true when any element on the path has mouse boundary listeners.
+    #[allow(dead_code)]
     pub(crate) fn path_has_hover_listeners(blueprint: &NodeBlueprint, path: &[usize]) -> bool {
         Self::path_has_hover_listeners_from_depth(blueprint, path, None)
     }
@@ -1886,6 +2153,7 @@ impl AppRuntime {
     /// Returns true when any diverging element (strictly below `shared_prefix_len`) carries
     /// `mouseenter`/`mouseleave` listeners, or any element along `path` carries bubbling
     /// `mouseover`/`mouseout` listeners.
+    #[allow(dead_code)]
     pub(crate) fn path_has_hover_listeners_from_depth(
         blueprint: &NodeBlueprint,
         path: &[usize],
@@ -1927,6 +2195,7 @@ impl AppRuntime {
         false
     }
 
+    #[allow(dead_code)]
     pub(crate) fn node_has_hover_listeners(node: &NodeBlueprint) -> bool {
         match node {
             NodeBlueprint::Element { attributes, .. } => attributes.iter().any(|attr| match attr {
@@ -1948,45 +2217,45 @@ impl AppRuntime {
         if self.current_hover_path.is_none() {
             if self.dismiss_hover_tooltip() {
                 self.hover_paint_only = true;
-                self.compile_display_list();
+                self.compile_display_list_preserving_damage(None, true);
                 return true;
             }
             return false;
         }
         let old_path = self.current_hover_path.take();
+        let signals_before = strata_dom::reactive::has_dirty_signals();
+        let focus_cmds_before = strata_dom::has_pending_focus_commands();
+        let canvas2d_before = strata_dom::has_canvas2d_dirty();
         self.dispatch_boundary_events(
             old_path.as_deref(),
             None,
             self.last_mouse_pos.0,
             self.last_mouse_pos.1,
         );
+        let signals_mutated = !signals_before && strata_dom::reactive::has_dirty_signals();
+        let focus_mutated = !focus_cmds_before && strata_dom::has_pending_focus_commands();
+        let canvas2d_mutated = !canvas2d_before && strata_dom::has_canvas2d_dirty();
+        let dynamic_text_mutated = self.sync_dynamic_text();
+        if canvas2d_mutated {
+            self.mark_canvas2d_dirty();
+        }
+        let listener_mutated_app = signals_mutated || focus_mutated || dynamic_text_mutated;
+
         let tooltip_dismissed = self.dismiss_hover_tooltip();
-        let old_has_effects = old_path.as_deref().is_some_and(|p| {
-            Self::node_path_has_hover_effects_with_index(
-                &self.root_blueprint,
-                p,
-                &self.cached_stylesheets,
-                &self.stylesheet_index,
-            )
-        });
+        let old_has_effects = old_path
+            .as_deref()
+            .is_some_and(|p| self.layout_path_has_visual_hover_effects_from_depth(p, None));
         if old_has_effects {
-            let has_listeners = old_path
+            let layout_required = old_path
                 .as_deref()
-                .is_some_and(|p| Self::path_has_hover_listeners(&self.root_blueprint, p));
-            let layout_required = old_path.as_deref().is_some_and(|p| {
-                Self::path_hover_affects_layout_with_sheets(
-                    &self.root_blueprint,
-                    p,
-                    &self.cached_stylesheets,
-                    &self.stylesheet_index,
-                )
-            });
-            if layout_required || has_listeners {
+                .is_some_and(|p| self.layout_path_hover_affects_layout_from_depth(p, None));
+            if layout_required {
                 self.hover_paint_only = false;
                 self.last_hover_fast_path_used = false;
+                self.last_hover_fast_path_bailout = Some("HoverAffectsLayout".to_string());
                 self.rebuild_layout_tree();
             } else {
-                self.hover_paint_only = true;
+                self.hover_paint_only = !listener_mutated_app;
                 let hover_start = std::time::Instant::now();
                 let fast_ok = self.restyle_hover_subtrees_fast(old_path.as_deref(), None);
                 self.last_hover_fast_path_used = fast_ok;
@@ -2007,9 +2276,12 @@ impl AppRuntime {
                 }
             }
             true
+        } else if listener_mutated_app {
+            self.hover_paint_only = false;
+            true
         } else if tooltip_dismissed {
             self.hover_paint_only = true;
-            self.compile_display_list();
+            self.compile_display_list_preserving_damage(None, true);
             true
         } else {
             self.hover_paint_only = false;
@@ -2245,28 +2517,55 @@ impl AppRuntime {
         let max_text_w = (self.viewport_width - pad_x * 2.0 - margin * 2.0)
             .clamp(24.0_f32.min(max_allowed_w), max_allowed_w);
 
-        // Add a small subpixel width slack (+2.0 px) so single-line tooltips never spuriously
-        // wrap their last word due to measurer vs renderer advance rounding.
-        const WIDTH_SLACK: f32 = 2.0;
-        let (tw, th) = strata_layout::measure_text_bounds_styled_with_family(
+        // Use generous width slack and check natural unwrapped width against both the styled
+        // family measurer and the CPU proportional glyph advance so short single-line tooltips
+        // never spuriously wrap their trailing token onto a second line.
+        const WIDTH_SLACK: f32 = 6.0;
+        let single_line_h =
+            strata_render::compositor::effective_draw_text_line_height(font_size, line_height);
+        let scale = (font_size / 16.0).max(0.65);
+        let (unwrapped_tw, unwrapped_th) = strata_layout::measure_text_bounds_styled_with_family(
             text,
             font_size,
             line_height,
-            Some(max_text_w),
+            None,
             false,
             font_family,
             font_weight,
             strata_style::types::FontStyle::Normal,
         );
-        let text_w = (tw + WIDTH_SLACK).max(12.0).min(max_text_w);
-        let box_w = (text_w + pad_x * 2.0)
-            .ceil()
-            .min((self.viewport_width - margin * 2.0).max(24.0));
-        let inner_w = (box_w - pad_x * 2.0).max(1.0);
-        // Re-measure wrapped height at the final `inner_w` whenever the tooltip is width-clamped
-        // so `box_h` always covers all wrapped lines cleanly inside the rounded background.
-        let wrapped_h = if inner_w + 0.01 < tw + WIDTH_SLACK || text.contains('\n') {
-            strata_layout::measure_text_bounds_styled_with_family(
+        let cpu_single_w: f32 = text
+            .chars()
+            .map(|ch| strata_render::font::proportional_glyph_advance(ch, scale))
+            .sum();
+        let natural_w = unwrapped_tw.max(cpu_single_w);
+        let is_single_line = !text.contains('\n') && natural_w + WIDTH_SLACK <= max_text_w;
+
+        let (box_w, draw_bounds_w, text_h) = if is_single_line {
+            let text_w = (natural_w.max(12.0) + WIDTH_SLACK).min(max_text_w);
+            let bw = (text_w + pad_x * 2.0)
+                .ceil()
+                .min((self.viewport_width - margin * 2.0).max(24.0));
+            // Left-aligned DrawText uses bounds_width purely as a wrap threshold, so passing
+            // `max_text_w` prevents measurer-vs-renderer advance differences from wrapping.
+            (bw, max_text_w, unwrapped_th.max(single_line_h))
+        } else {
+            let (tw, th) = strata_layout::measure_text_bounds_styled_with_family(
+                text,
+                font_size,
+                line_height,
+                Some(max_text_w),
+                false,
+                font_family,
+                font_weight,
+                strata_style::types::FontStyle::Normal,
+            );
+            let text_w = (tw + WIDTH_SLACK).max(12.0).min(max_text_w);
+            let bw = (text_w + pad_x * 2.0)
+                .ceil()
+                .min((self.viewport_width - margin * 2.0).max(24.0));
+            let inner_w = (bw - pad_x * 2.0).max(1.0);
+            let wrapped_h = strata_layout::measure_text_bounds_styled_with_family(
                 text,
                 font_size,
                 line_height,
@@ -2276,13 +2575,22 @@ impl AppRuntime {
                 font_weight,
                 strata_style::types::FontStyle::Normal,
             )
-            .1
-        } else {
-            th
+            .1;
+            let (cpu_lines, _) = strata_render::compositor::layout_draw_text_lines(
+                text,
+                Some(inner_w),
+                None,
+                font_size,
+                line_height,
+                strata_style::TextAlign::Left,
+                |ch| strata_render::font::proportional_glyph_advance(ch, scale),
+            );
+            let final_h = th
+                .max(wrapped_h)
+                .max(cpu_lines.len() as f32 * single_line_h)
+                .max(single_line_h);
+            (bw, inner_w, final_h)
         };
-        let single_line_h =
-            strata_render::compositor::effective_draw_text_line_height(font_size, line_height);
-        let text_h = th.max(wrapped_h).max(single_line_h);
         let box_h = (text_h + pad_y * 2.0)
             .ceil()
             .min((self.viewport_height - margin * 2.0).max(22.0));
@@ -2333,7 +2641,7 @@ impl AppRuntime {
         self.display_list
             .push(strata_render::compositor::DrawCommand::DrawText {
                 origin: (x + pad_x, y + pad_y),
-                bounds_width: Some((box_w - pad_x * 2.0).max(1.0)),
+                bounds_width: Some(draw_bounds_w),
                 bounds_height: Some((box_h - pad_y * 2.0).max(1.0)),
                 text_align: strata_style::TextAlign::Left,
                 text: text.clone(),

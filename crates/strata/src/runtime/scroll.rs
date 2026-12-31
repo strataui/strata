@@ -84,6 +84,75 @@ impl AppRuntime {
         Some(current)
     }
 
+    pub(crate) fn unapply_scroll_offsets_for_prefix(&mut self, prefix: &[usize]) {
+        if self.applied_scroll_offsets.is_empty() {
+            return;
+        }
+        let matching: Vec<(Vec<usize>, (f32, f32))> = self
+            .applied_scroll_offsets
+            .iter()
+            .filter(|(p, _)| p.starts_with(prefix))
+            .map(|(p, &off)| (p.clone(), off))
+            .collect();
+        for (path, (applied_x, applied_y)) in matching {
+            self.applied_scroll_offsets.remove(&path);
+            if applied_x.abs() > 0.0001 || applied_y.abs() > 0.0001 {
+                if let Some(target) = Self::get_layout_node_mut(&mut self.layout_root, &path) {
+                    if Self::is_multiline_text_scroll_leaf(target) {
+                        target.geometry.scroll_offset.y = 0.0;
+                    } else {
+                        let target_fixed_cb = target.style.establishes_fixed_containing_block();
+                        let target_abs_cb = target.style.position
+                            != strata_style::types::Position::Static
+                            || target_fixed_cb;
+                        for child in &mut target.children {
+                            child.translate_scrolled(
+                                applied_x,
+                                applied_y,
+                                target_abs_cb,
+                                target_fixed_cb,
+                            );
+                        }
+                        for line in &mut target.line_boxes {
+                            line.bounds.x += applied_x;
+                            line.bounds.y += applied_y;
+                            for frag in &mut line.text_fragments {
+                                frag.bounds.x += applied_x;
+                                frag.bounds.y += applied_y;
+                                frag.baseline_y += applied_y;
+                            }
+                            for atomic in &mut line.atomic_fragments {
+                                atomic.bounds.x += applied_x;
+                                atomic.bounds.y += applied_y;
+                            }
+                        }
+                        target.geometry.scroll_offset = strata_layout::Point::ZERO;
+                        target.geometry.scroll_offset_applied_to_children = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-applies scroll offsets strictly within the subtree rooted at `prefix` after an
+    /// isolated boundary relayout (R5).
+    pub(crate) fn apply_scroll_offsets_for_prefix(&mut self, prefix: &[usize]) {
+        if let (Some(bp), Some(layout_node)) = (
+            Self::find_blueprint_at_path(&self.root_blueprint, prefix),
+            Self::get_layout_node_mut(&mut self.layout_root, prefix),
+        ) {
+            let mut path = prefix.to_vec();
+            Self::apply_scroll_walk(
+                bp,
+                layout_node,
+                &mut path,
+                &self.scroll_offsets,
+                &self.scroll_offsets_by_id,
+                &mut self.applied_scroll_offsets,
+            );
+        }
+    }
+
     /// Restores any scrollable containers and anchored `<Portal>` nodes previously translated by
     /// `apply_scroll_offsets` back to their baseline unshifted coordinates so layout computations
     /// and metric measurements remain invariant.
@@ -688,6 +757,7 @@ impl AppRuntime {
                 && spec.match_width
                 && (active_box.width - anchor_rect.width).abs() > 0.5
             {
+                self.unapply_scroll_offsets_for_prefix(&portal_path);
                 let prior = self
                     .applied_portal_offsets
                     .remove(&portal_path)
@@ -713,17 +783,10 @@ impl AppRuntime {
                 } else {
                     anchor_rect.width
                 };
-                let existing_min_px =
-                    match Self::get_layout_node_mut(&mut self.layout_root, &portal_path)
-                        .map(|n| n.style.min_width)
-                    {
-                        Some(strata_style::types::Dimension::Px(px)) => px,
-                        _ => 0.0,
-                    };
-                let needs_min_resize = active_box.width + 0.5 < target_min_w
-                    || (existing_min_px - target_min_w).abs() > 0.5;
+                let needs_min_resize = active_box.width + 0.5 < target_min_w;
                 let needs_max_cap = max_vp_width > 0.0 && active_box.width > max_vp_width + 0.5;
                 if needs_min_resize || needs_max_cap {
+                    self.unapply_scroll_offsets_for_prefix(&portal_path);
                     let prior = self
                         .applied_portal_offsets
                         .remove(&portal_path)
@@ -752,6 +815,18 @@ impl AppRuntime {
                         );
                         active_box = target.geometry.border_box;
                         portal_relayout = true;
+                    }
+                } else if let Some(target) =
+                    Self::get_layout_node_mut(&mut self.layout_root, &portal_path)
+                {
+                    target.style.min_width = strata_style::types::Dimension::Px(target_min_w);
+                    if max_vp_width > 0.0
+                        && matches!(
+                            target.style.max_width,
+                            strata_style::types::Dimension::Auto
+                        )
+                    {
+                        target.style.max_width = strata_style::types::Dimension::Px(max_vp_width);
                     }
                 }
             }
@@ -859,8 +934,14 @@ impl AppRuntime {
         };
 
         if is_scroll_y || is_scroll_x {
+            let is_text_leaf = Self::is_multiline_text_scroll_leaf(layout);
+            let (cur_x, cur_y) = if !is_text_leaf && layout.geometry.scroll_offset_applied_to_children {
+                (layout.geometry.scroll_offset.x, layout.geometry.scroll_offset.y)
+            } else {
+                (0.0, 0.0)
+            };
             let (_, _, max_scroll_x, max_scroll_y) =
-                Self::compute_container_scroll_extents(layout, 0.0, 0.0);
+                Self::compute_container_scroll_extents(layout, cur_x, cur_y);
 
             let (stored_x, stored_y) = if let Some(ref id) = elem_id {
                 scroll_offsets_by_id
@@ -882,39 +963,46 @@ impl AppRuntime {
                 strata_dom::hooks::set_live_scroll_offset(id, clamped_x, clamped_y);
             }
 
-            if Self::is_multiline_text_scroll_leaf(layout) {
+            if is_text_leaf {
                 layout.geometry.scroll_offset.y = clamped_y;
                 if clamped_y > 0.0 {
                     applied_scroll_offsets.insert(current_path.clone(), (0.0, clamped_y));
+                } else {
+                    applied_scroll_offsets.remove(current_path);
                 }
-            } else if clamped_x > 0.0 || clamped_y > 0.0 {
-                let target_fixed_cb = layout.style.establishes_fixed_containing_block();
-                let target_abs_cb = layout.style.position != strata_style::types::Position::Static
-                    || target_fixed_cb;
-                for child in &mut layout.children {
-                    child.translate_scrolled(
-                        -clamped_x,
-                        -clamped_y,
-                        target_abs_cb,
-                        target_fixed_cb,
-                    );
-                }
-                for line in &mut layout.line_boxes {
-                    line.bounds.x -= clamped_x;
-                    line.bounds.y -= clamped_y;
-                    for frag in &mut line.text_fragments {
-                        frag.bounds.x -= clamped_x;
-                        frag.bounds.y -= clamped_y;
-                        frag.baseline_y -= clamped_y;
+            } else {
+                let dx = clamped_x - cur_x;
+                let dy = clamped_y - cur_y;
+                if dx.abs() > 0.0001 || dy.abs() > 0.0001 {
+                    let target_fixed_cb = layout.style.establishes_fixed_containing_block();
+                    let target_abs_cb =
+                        layout.style.position != strata_style::types::Position::Static
+                            || target_fixed_cb;
+                    for child in &mut layout.children {
+                        child.translate_scrolled(-dx, -dy, target_abs_cb, target_fixed_cb);
                     }
-                    for atomic in &mut line.atomic_fragments {
-                        atomic.bounds.x -= clamped_x;
-                        atomic.bounds.y -= clamped_y;
+                    for line in &mut layout.line_boxes {
+                        line.bounds.x -= dx;
+                        line.bounds.y -= dy;
+                        for frag in &mut line.text_fragments {
+                            frag.bounds.x -= dx;
+                            frag.bounds.y -= dy;
+                            frag.baseline_y -= dy;
+                        }
+                        for atomic in &mut line.atomic_fragments {
+                            atomic.bounds.x -= dx;
+                            atomic.bounds.y -= dy;
+                        }
                     }
                 }
                 layout.geometry.scroll_offset = strata_layout::Point::new(clamped_x, clamped_y);
-                layout.geometry.scroll_offset_applied_to_children = true;
-                applied_scroll_offsets.insert(current_path.clone(), (clamped_x, clamped_y));
+                layout.geometry.scroll_offset_applied_to_children =
+                    clamped_x != 0.0 || clamped_y != 0.0;
+                if clamped_x > 0.0 || clamped_y > 0.0 {
+                    applied_scroll_offsets.insert(current_path.clone(), (clamped_x, clamped_y));
+                } else {
+                    applied_scroll_offsets.remove(current_path);
+                }
             }
         }
 

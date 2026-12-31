@@ -90,6 +90,15 @@ pub(crate) struct RuntimePortalPaintSlot {
     pub(crate) slot: strata_render::compositor::PortalPaintSlot,
 }
 
+/// Cached per-node paint slot annotated with its stable tree path so hover, active, and
+/// transition-colors updates patch ONLY the 1–2 affected node slices in place (< 50 us)
+/// without recompiling an entire `<Portal>` or full document display list (R4).
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeNodePaintSlot {
+    pub(crate) path: Vec<usize>,
+    pub(crate) slot: strata_render::compositor::NodePaintSlot,
+}
+
 /// Coalesced 1:1 continuous/high-resolution scroll delta queued for the next VSync frame.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingDirectScroll {
@@ -141,18 +150,30 @@ pub struct AppRuntime {
     /// Number of display-list updates satisfied by splicing ONLY Top-Layer `<Portal>` slots without
     /// recompiling the underlying document or 3D viewports.
     pub portal_display_list_patches: u64,
+    /// Number of display-list updates satisfied by patching ONLY 1–2 per-node paint slices
+    /// (zero-splice in-place overwrite or localized splice) without recompiling portals or the document (R4).
+    pub node_display_list_patches: u64,
     /// Cached isolated stacking context command slices recorded on the last full display-list compile.
     pub(crate) isolated_paint_slots: Vec<RuntimeIsolatedPaintSlot>,
     /// Cached scrollable container command slices recorded on the last full display-list compile.
     pub(crate) scroll_paint_slots: Vec<RuntimeScrollPaintSlot>,
     /// Cached Top-Layer `<Portal>` command slices recorded on the last display-list compile.
     pub(crate) portal_paint_slots: Vec<RuntimePortalPaintSlot>,
+    /// Cached per-node hoverable/transitionable command slices recorded on the last compile (R4).
+    pub(crate) node_paint_slots: Vec<RuntimeNodePaintSlot>,
     /// Localized screen-space dirty rectangles produced by an in-place portal or hover patch
     /// so overlay uploaders and GTK `queue_draw_area` touch only the mutated regions.
     pub(crate) pending_overlay_damage_rects: Option<Vec<strata_layout::Rect>>,
     /// True when the most recent display-list mutation patched ONLY Top-Layer `<Portal>` slots
     /// without altering the underlying document or 3D viewport commands.
     pub(crate) last_repaint_portal_only: bool,
+    /// True when the most recent display-list mutation touched only 2D paint/hover/transition/
+    /// scroll/portal/Canvas2D state without mutating 3D viewports or document layout (R3).
+    pub(crate) last_repaint_2d_paint_only: bool,
+    /// Whether the most recent presented frame reused the offscreen 3D scene cache (R3/R7).
+    pub(crate) last_overlay_only_reuse_3d: bool,
+    /// Display-list compilation/patching mode used for the most recent update (R7).
+    pub(crate) last_display_list_patch_mode: &'static str,
     /// Cached callback-driven `<Canvas2D>` draw slots for lightweight in-place re-rasterization.
     pub(crate) canvas_2d_paint_slots: Vec<strata_render::compositor::Canvas2DPaintSlot>,
     /// True when callback-driven `Canvas2D` canvases need lightweight in-place repainting.
@@ -244,6 +265,9 @@ pub struct AppRuntime {
     pub animation_manager: strata_style::animation::AnimationManager,
     /// Base un-animated computed styles for all layout tree nodes keyed by deterministic node ID.
     pub base_node_styles: std::collections::HashMap<u64, ComputedStyle>,
+    /// True cascaded base `color` for non-transitioning descendants (e.g. `<svg stroke="currentColor">`
+    /// or text leaves) currently inheriting an ancestor's active `color` transition.
+    pub(crate) inherited_color_bases: std::collections::HashMap<u64, strata_style::types::Color>,
     /// Previous frame's computed styles for transition diffing.
     pub previous_node_styles: std::collections::HashMap<u64, ComputedStyle>,
     /// Previous frame's solved border-box `(width, height)` keyed by animation node ID
@@ -297,6 +321,9 @@ pub struct AppRuntime {
     pub(crate) frame_profile_hook: Option<FrameProfileHook>,
     /// Cached `<style>` stylesheets collected from `root_blueprint`.
     pub(crate) cached_stylesheets: Vec<std::sync::Arc<strata_style::StyleSheet>>,
+    /// Cached `(path, css_text_hash)` entries for mounted `<style>` elements enabling O(k)
+    /// stylesheet invariance checks without full-tree walks or deep AST equality (R5).
+    pub(crate) cached_style_entries: Vec<(Vec<usize>, u64)>,
     /// Precomputed Bloom-filter and exact tag/class/id dependency index over `cached_stylesheets`.
     pub(crate) stylesheet_index: StylesheetSelectorIndex,
     /// Cached document-root inherited style (`:root` / `html` / `body` custom properties & defaults).
@@ -349,6 +376,10 @@ pub struct AppRuntime {
     pub(crate) pending_click: Option<PendingMouseClick>,
     /// Value of `is_mouse_down` when `layout_root` was last built/restyled, so `:active` clears on `MouseUp` rebuilds.
     pub(crate) last_built_is_mouse_down: bool,
+    /// Hover path active when `layout_root` was last built/reconciled, enabling sibling subtree fast-skip.
+    pub(crate) last_built_hover_path: Option<Vec<usize>>,
+    /// Focus path active when `layout_root` was last built/reconciled, enabling sibling subtree fast-skip.
+    pub(crate) last_built_focus_path: Option<Vec<usize>>,
     /// Monotonically incremented each time `compile_display_list()` produces a new display list.
     pub(crate) display_list_generation: u64,
     /// Application/window-level `pointerup` / `mouseup` listeners guaranteed to fire even if the capturing node unmounts.
@@ -514,11 +545,16 @@ impl AppRuntime {
             isolated_display_list_patches: 0,
             scroll_display_list_patches: 0,
             portal_display_list_patches: 0,
+            node_display_list_patches: 0,
             isolated_paint_slots: Vec::new(),
             scroll_paint_slots: Vec::new(),
             portal_paint_slots: Vec::new(),
+            node_paint_slots: Vec::new(),
             pending_overlay_damage_rects: None,
             last_repaint_portal_only: false,
+            last_repaint_2d_paint_only: false,
+            last_overlay_only_reuse_3d: false,
+            last_display_list_patch_mode: "None",
             canvas_2d_paint_slots: Vec::new(),
             canvas_2d_dirty: false,
             deferred_rebuild: false,
@@ -566,6 +602,7 @@ impl AppRuntime {
             transition_manager: strata_style::transition::TransitionManager::new(),
             animation_manager: strata_style::animation::AnimationManager::new(),
             base_node_styles: std::collections::HashMap::new(),
+            inherited_color_bases: std::collections::HashMap::new(),
             previous_node_styles: std::collections::HashMap::new(),
             previous_node_sizes: std::collections::HashMap::new(),
             node_paths: std::collections::HashMap::new(),
@@ -593,6 +630,7 @@ impl AppRuntime {
             compiles_skipped: 0,
             frame_profile_hook: None,
             cached_stylesheets: Vec::new(),
+            cached_style_entries: Vec::new(),
             stylesheet_index: StylesheetSelectorIndex::default(),
             cached_root_inherited_style: None,
             gpu_2d_paths_enabled: strata_platform::gtk_gpu_2d_enabled(),
@@ -618,6 +656,8 @@ impl AppRuntime {
             previous_child_counts: std::collections::HashMap::new(),
             pending_click: None,
             last_built_is_mouse_down: false,
+            last_built_hover_path: None,
+            last_built_focus_path: None,
             display_list_generation: 0,
             window_pointer_up_listeners: WindowPointerListeners::default(),
             window_pointer_cancel_listeners: WindowPointerListeners::default(),
@@ -627,7 +667,8 @@ impl AppRuntime {
 
         runtime.has_resize_listeners =
             Self::blueprint_has_resize_listeners(&runtime.root_blueprint);
-        let initial_sheets = Self::collect_stylesheets_from_blueprint(&runtime.root_blueprint);
+        let (initial_sheets, initial_style_entries) =
+            Self::collect_stylesheets_with_paths(&runtime.root_blueprint);
         for sheet in &initial_sheets {
             runtime.register_keyframes_stylesheet(sheet);
         }
@@ -643,6 +684,7 @@ impl AppRuntime {
             None
         };
         runtime.cached_stylesheets = initial_sheets;
+        runtime.cached_style_entries = initial_style_entries;
         runtime.sync_tree_animations(0.0);
         runtime.apply_viewport_clamps();
         runtime.apply_scroll_offsets();
@@ -858,19 +900,29 @@ impl AppRuntime {
         &self.display_list
     }
 
-    fn subtree_has_scrollable_or_portal(node: &LayoutNode) -> bool {
+    fn subtree_has_top_layer_portal(node: &LayoutNode) -> bool {
         let mut stack = vec![node];
         while let Some(curr) = stack.pop() {
-            if curr.is_top_layer
-                || matches!(
-                    curr.style.overflow_x,
-                    strata_style::types::Overflow::Scroll | strata_style::types::Overflow::Auto
-                )
-                || matches!(
-                    curr.style.overflow_y,
-                    strata_style::types::Overflow::Scroll | strata_style::types::Overflow::Auto
-                )
-            {
+            if curr.is_top_layer {
+                return true;
+            }
+            for child in &curr.children {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    fn subtree_has_scrollable(node: &LayoutNode) -> bool {
+        let mut stack = vec![node];
+        while let Some(curr) = stack.pop() {
+            if matches!(
+                curr.style.overflow_x,
+                strata_style::types::Overflow::Scroll | strata_style::types::Overflow::Auto
+            ) || matches!(
+                curr.style.overflow_y,
+                strata_style::types::Overflow::Scroll | strata_style::types::Overflow::Auto
+            ) {
                 return true;
             }
             for child in &curr.children {
@@ -1011,12 +1063,17 @@ impl AppRuntime {
                 return false;
             };
 
-            let (sub_list, mut new_sub_slots, mut new_canvas2d_slots) =
-                strata_render::compositor::Compositor::paint_isolated_slot_with_canvases(
-                    boundary_node,
-                    &rslot.slot,
-                    &[],
-                );
+            let (
+                sub_list,
+                mut new_sub_slots,
+                mut new_scroll_slots,
+                mut new_canvas2d_slots,
+                mut new_node_slots,
+            ) = strata_render::compositor::Compositor::paint_isolated_slot_with_all_slots(
+                boundary_node,
+                &rslot.slot,
+                &[],
+            );
 
             let old_start = rslot.slot.start;
             let old_end = rslot.slot.end;
@@ -1054,6 +1111,16 @@ impl AppRuntime {
                     }
                 }
             }
+            for s in &mut new_scroll_slots {
+                s.start += old_start;
+                s.end += old_start;
+                if let Some(ref mut tidx) = s.thumb_cmd_idx {
+                    *tidx += old_start;
+                }
+            }
+            let bound_scroll = Self::bind_scroll_paint_slots(boundary_node, bp_path, new_scroll_slots);
+            self.scroll_paint_slots.extend(bound_scroll);
+
             self.canvas_2d_paint_slots
                 .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
             for s in &mut self.canvas_2d_paint_slots {
@@ -1072,9 +1139,27 @@ impl AppRuntime {
             let bound_sub_slots =
                 Self::bind_isolated_paint_slots(boundary_node, bp_path, new_sub_slots);
             self.isolated_paint_slots.extend(bound_sub_slots);
+            self.node_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.node_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
+            for s in &mut new_node_slots {
+                s.start += old_start;
+                s.end += old_start;
+            }
+            let bound_nodes = Self::bind_node_paint_slots(boundary_node, bp_path, new_node_slots);
+            self.node_paint_slots.extend(bound_nodes);
             for s in &mut self.portal_paint_slots {
                 if s.slot.start >= old_end {
                     s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
                     s.slot.end = (s.slot.end as isize + delta) as usize;
                 }
             }
@@ -1097,6 +1182,8 @@ impl AppRuntime {
         self.pending_scroll_blit = None;
         self.pending_overlay_damage_rects = None;
         self.last_repaint_portal_only = false;
+        self.last_repaint_2d_paint_only = true;
+        self.last_display_list_patch_mode = "IsolatedSlice";
         self.frame_profile.compile += compile_start.elapsed();
         self.paint_dirty = false;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
@@ -1250,12 +1337,17 @@ impl AppRuntime {
             Vec::new()
         };
 
-        let (sub_list, mut new_iso_slots, mut new_scroll_slots, mut new_canvas2d_slots) =
-            strata_render::compositor::Compositor::paint_scroll_slot_with_canvases(
-                scroll_node,
-                &rslot.slot,
-                &local_scrollbars,
-            );
+        let (
+            sub_list,
+            mut new_iso_slots,
+            mut new_scroll_slots,
+            mut new_canvas2d_slots,
+            mut new_node_slots,
+        ) = strata_render::compositor::Compositor::paint_scroll_slot_with_all_slots(
+            scroll_node,
+            &rslot.slot,
+            &local_scrollbars,
+        );
 
         let old_start = rslot.slot.start;
         let old_end = rslot.slot.end;
@@ -1355,9 +1447,28 @@ impl AppRuntime {
         }
         self.scroll_paint_slots.extend(bound_scroll);
 
+        self.node_paint_slots
+            .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+        for s in &mut self.node_paint_slots {
+            if s.slot.start >= old_end {
+                s.slot.start = (s.slot.start as isize + delta) as usize;
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            }
+        }
+        for s in &mut new_node_slots {
+            s.start += old_start;
+            s.end += old_start;
+        }
+        let bound_nodes = Self::bind_node_paint_slots(scroll_node, path, new_node_slots);
+        self.node_paint_slots.extend(bound_nodes);
+
         for s in &mut self.portal_paint_slots {
             if s.slot.start >= old_end {
                 s.slot.start = (s.slot.start as isize + delta) as usize;
+                s.slot.end = (s.slot.end as isize + delta) as usize;
+            } else if s.slot.start <= old_start && s.slot.end >= old_end {
                 s.slot.end = (s.slot.end as isize + delta) as usize;
             }
         }
@@ -1379,6 +1490,8 @@ impl AppRuntime {
 
         self.pending_overlay_damage_rects = None;
         self.last_repaint_portal_only = false;
+        self.last_repaint_2d_paint_only = true;
+        self.last_display_list_patch_mode = "ScrollSlice";
         self.frame_profile.compile += compile_start.elapsed();
         self.paint_dirty = false;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
@@ -1450,14 +1563,9 @@ impl AppRuntime {
     }
 
     /// Computes a conservative screen-space paint damage rectangle for `node`, returning `None`
-    /// if transforms or backdrop-filters may paint outside `node`'s local bounds.
+    /// if transforms may paint outside `node`'s local bounds.
     pub(crate) fn compute_node_paint_damage_rect(node: &LayoutNode) -> Option<strata_layout::Rect> {
         if !node.style.transform.is_empty()
-            || node
-                .style
-                .backdrop_filter
-                .as_ref()
-                .is_some_and(|bf| !bf.is_empty())
             || (node.subtree_hit_flags & strata_layout::tree::SUBTREE_HAS_TRANSFORM) != 0
         {
             return None;
@@ -1496,15 +1604,19 @@ impl AppRuntime {
             pad_r = pad_r.max(out_pad);
             pad_b = pad_b.max(out_pad);
         }
-        if let Some(ref filter) = node.style.filter {
+        let expand_filter_padding = |filter: &strata_style::effects::BackdropFilter,
+                                     pad_l: &mut f32,
+                                     pad_t: &mut f32,
+                                     pad_r: &mut f32,
+                                     pad_b: &mut f32| {
             for op in &filter.operations {
                 match *op {
                     strata_style::effects::FilterOp::Blur(r) => {
-                        let b = r * 3.0 + 4.0;
-                        pad_l = pad_l.max(b);
-                        pad_t = pad_t.max(b);
-                        pad_r = pad_r.max(b);
-                        pad_b = pad_b.max(b);
+                        let b = r.max(0.0).ceil() * 3.0 + 4.0;
+                        *pad_l = pad_l.max(b);
+                        *pad_t = pad_t.max(b);
+                        *pad_r = pad_r.max(b);
+                        *pad_b = pad_b.max(b);
                     }
                     strata_style::effects::FilterOp::DropShadow {
                         offset_x,
@@ -1512,15 +1624,27 @@ impl AppRuntime {
                         blur_radius,
                         ..
                     } => {
-                        let b = blur_radius * 3.0 + 4.0;
-                        pad_l = pad_l.max((b - offset_x).max(0.0));
-                        pad_r = pad_r.max((b + offset_x).max(0.0));
-                        pad_t = pad_t.max((b - offset_y).max(0.0));
-                        pad_b = pad_b.max((b + offset_y).max(0.0));
+                        let b = blur_radius.max(0.0).ceil() * 3.0 + 4.0;
+                        *pad_l = pad_l.max((b - offset_x).max(0.0));
+                        *pad_r = pad_r.max((b + offset_x).max(0.0));
+                        *pad_t = pad_t.max((b - offset_y).max(0.0));
+                        *pad_b = pad_b.max((b + offset_y).max(0.0));
                     }
                     _ => {}
                 }
             }
+        };
+        if let Some(ref filter) = node.style.filter {
+            expand_filter_padding(filter, &mut pad_l, &mut pad_t, &mut pad_r, &mut pad_b);
+        }
+        if let Some(ref backdrop_filter) = node.style.backdrop_filter {
+            expand_filter_padding(
+                backdrop_filter,
+                &mut pad_l,
+                &mut pad_t,
+                &mut pad_r,
+                &mut pad_b,
+            );
         }
         Some(strata_layout::Rect::new(
             rect.x - pad_l,
@@ -1530,6 +1654,326 @@ impl AppRuntime {
         ))
     }
 
+    /// Resolves raw compositor [`NodePaintSlot`]s into tree-path-annotated runtime slots (R4).
+    fn bind_node_paint_slots(
+        root: &LayoutNode,
+        prefix: &[usize],
+        raw_slots: Vec<strata_render::compositor::NodePaintSlot>,
+    ) -> Vec<RuntimeNodePaintSlot> {
+        if raw_slots.is_empty() {
+            return Vec::new();
+        }
+        let mut by_eid: std::collections::HashMap<strata_primitives::EntityId, Vec<usize>> =
+            std::collections::HashMap::with_capacity(raw_slots.len());
+        for (idx, s) in raw_slots.iter().enumerate() {
+            if s.entity_id.is_valid() {
+                by_eid.entry(s.entity_id).or_default().push(idx);
+            }
+        }
+        if by_eid.is_empty() {
+            return Vec::new();
+        }
+        let mut resolved: Vec<Option<Vec<usize>>> = vec![None; raw_slots.len()];
+        let mut path_buf = prefix.to_vec();
+        fn walk(
+            node: &LayoutNode,
+            path_buf: &mut Vec<usize>,
+            by_eid: &std::collections::HashMap<strata_primitives::EntityId, Vec<usize>>,
+            resolved: &mut [Option<Vec<usize>>],
+        ) {
+            if node.entity_id.is_valid() {
+                if let Some(indices) = by_eid.get(&node.entity_id) {
+                    for &slot_idx in indices {
+                        resolved[slot_idx] = Some(path_buf.clone());
+                    }
+                }
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                path_buf.push(i);
+                walk(child, path_buf, by_eid, resolved);
+                path_buf.pop();
+            }
+        }
+        walk(root, &mut path_buf, &by_eid, &mut resolved);
+        raw_slots
+            .into_iter()
+            .zip(resolved)
+            .filter_map(|(slot, path_opt)| {
+                path_opt.map(|path| RuntimeNodePaintSlot { path, slot })
+            })
+            .collect()
+    }
+
+    /// Patches ONLY the 1–2 mutated [`RuntimeNodePaintSlot`] command slices in `self.display_list`
+    /// without recompiling an entire `<Portal>` or full document (R4).
+    ///
+    /// When a node's repainted command slice has the exact same length as its recorded slice (the
+    /// common case for `hover:bg-*`, `hover:text-*`, `active:*`, and `transition-colors`), this
+    /// overwrites the commands strictly in place with zero `Vec::splice` shifting (`"InPlaceNode"`).
+    /// Otherwise it splices only that node's slice (`"NodeSlice"`) and remaps affected slots.
+    pub(crate) fn patch_display_list_for_nodes(
+        &mut self,
+        paths: &[Vec<usize>],
+        damage_rects: Option<Vec<strata_layout::Rect>>,
+    ) -> bool {
+        if self.node_paint_slots.is_empty()
+            || paths.is_empty()
+            || self.display_list_overlay_tail_start > self.display_list.commands.len()
+        {
+            return false;
+        }
+
+        // Collapse nested paths so we never patch both an ancestor and its descendant slice.
+        let mut sorted: Vec<&[usize]> = paths.iter().map(|p| p.as_slice()).collect();
+        sorted.sort_unstable();
+        let mut collapsed: Vec<&[usize]> = Vec::with_capacity(sorted.len());
+        for p in sorted {
+            if p.is_empty() {
+                return false;
+            }
+            if collapsed.last().is_some_and(|prev| p.starts_with(prev)) {
+                continue;
+            }
+            collapsed.push(p);
+        }
+
+        let mut targets: Vec<(usize, usize, &[usize])> = Vec::with_capacity(collapsed.len());
+        for &n_path in &collapsed {
+            let Some(node) = Self::get_layout_node(&self.layout_root, n_path) else {
+                return false;
+            };
+            if node.is_top_layer || Self::subtree_has_scene_3d(node) {
+                return false;
+            }
+            let mut matched: Option<(usize, usize)> = None;
+            let mut match_count = 0usize;
+            for rslot in &self.node_paint_slots {
+                if rslot.path.as_slice() == n_path {
+                    match_count += 1;
+                    if rslot.slot.start <= rslot.slot.end
+                        && rslot.slot.end <= self.display_list_overlay_tail_start
+                    {
+                        matched = Some((rslot.slot.start, rslot.slot.end));
+                    }
+                }
+            }
+            let Some((start, end)) = matched else {
+                return false;
+            };
+            if match_count != 1 {
+                return false;
+            }
+            targets.push((start, end, n_path));
+        }
+
+        // Sort descending by start index so disjoint slices are patched right-to-left safely.
+        targets.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        // Ensure target command ranges are strictly disjoint (no overlapping slices).
+        for win in targets.windows(2) {
+            // Since sorted descending: win[0].start >= win[1].start; disjoint requires win[1].end <= win[0].start
+            if win[1].1 > win[0].0 {
+                return false;
+            }
+        }
+
+        let compile_start = std::time::Instant::now();
+        let scrollbar_overlays = self.build_scrollbar_overlays();
+        let mut all_in_place = true;
+
+        for (_orig_start, _orig_end, n_path) in targets {
+            let Some(slot_pos) = self
+                .node_paint_slots
+                .iter()
+                .position(|s| s.path.as_slice() == n_path)
+            else {
+                return false;
+            };
+            let rslot = self.node_paint_slots[slot_pos].clone();
+            let Some(node) = Self::get_layout_node(&self.layout_root, n_path) else {
+                return false;
+            };
+
+            let (
+                sub_list,
+                mut new_iso_slots,
+                mut new_scroll_slots,
+                mut new_canvas2d_slots,
+                mut new_node_slots,
+            ) = strata_render::compositor::Compositor::paint_node_slot_full(
+                node,
+                &rslot.slot,
+                &scrollbar_overlays,
+            );
+
+            let old_start = rslot.slot.start;
+            let old_end = rslot.slot.end;
+            let old_len = old_end - old_start;
+            let new_len = sub_list.commands.len();
+
+            if new_len == old_len {
+                // Fast path: zero-splice in-place command overwrite (no Vec memmove or slot shift!).
+                for (dst, src) in self.display_list.commands[old_start..old_end]
+                    .iter_mut()
+                    .zip(sub_list.commands)
+                {
+                    *dst = src;
+                }
+                if !new_canvas2d_slots.is_empty() {
+                    self.canvas_2d_paint_slots
+                        .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
+                    for s in &mut new_canvas2d_slots {
+                        s.cmd_idx += old_start;
+                    }
+                    self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
+                }
+                if new_node_slots.len() > 1 {
+                    self.node_paint_slots
+                        .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+                    for s in &mut new_node_slots {
+                        s.start += old_start;
+                        s.end += old_start;
+                    }
+                    let bound = Self::bind_node_paint_slots(node, n_path, new_node_slots);
+                    self.node_paint_slots.extend(bound);
+                }
+            } else {
+                all_in_place = false;
+                let delta = new_len as isize - old_len as isize;
+                self.display_list
+                    .commands
+                    .splice(old_start..old_end, sub_list.commands);
+
+                // Update node_paint_slots
+                self.node_paint_slots
+                    .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+                for s in &mut self.node_paint_slots {
+                    if s.slot.start >= old_end {
+                        s.slot.start = (s.slot.start as isize + delta) as usize;
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    }
+                }
+                for s in &mut new_node_slots {
+                    s.start += old_start;
+                    s.end += old_start;
+                }
+                let bound_nodes = Self::bind_node_paint_slots(node, n_path, new_node_slots);
+                self.node_paint_slots.extend(bound_nodes);
+
+                // Update portal_paint_slots
+                for s in &mut self.portal_paint_slots {
+                    if s.slot.start >= old_end {
+                        s.slot.start = (s.slot.start as isize + delta) as usize;
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    }
+                }
+
+                // Update isolated_paint_slots
+                self.isolated_paint_slots
+                    .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+                for s in &mut self.isolated_paint_slots {
+                    if s.slot.start >= old_end {
+                        s.slot.start = (s.slot.start as isize + delta) as usize;
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    }
+                }
+                for s in &mut new_iso_slots {
+                    s.start += old_start;
+                    s.end += old_start;
+                }
+                let bound_iso = Self::bind_isolated_paint_slots(node, n_path, new_iso_slots);
+                self.isolated_paint_slots.extend(bound_iso);
+
+                // Update scroll_paint_slots
+                self.scroll_paint_slots
+                    .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+                for s in &mut self.scroll_paint_slots {
+                    if s.slot.start >= old_end {
+                        s.slot.start = (s.slot.start as isize + delta) as usize;
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                        s.slot.end = (s.slot.end as isize + delta) as usize;
+                    }
+                    if let Some(ref mut tidx) = s.slot.thumb_cmd_idx {
+                        if *tidx >= old_end {
+                            *tidx = (*tidx as isize + delta) as usize;
+                        }
+                    }
+                }
+                for s in &mut new_scroll_slots {
+                    s.start += old_start;
+                    s.end += old_start;
+                    if let Some(ref mut tidx) = s.thumb_cmd_idx {
+                        *tidx += old_start;
+                    }
+                }
+                let bound_scroll = Self::bind_scroll_paint_slots(node, n_path, new_scroll_slots);
+                self.scroll_paint_slots.extend(bound_scroll);
+
+                // Update canvas_2d_paint_slots
+                self.canvas_2d_paint_slots
+                    .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
+                for s in &mut self.canvas_2d_paint_slots {
+                    if s.cmd_idx >= old_end {
+                        s.cmd_idx = (s.cmd_idx as isize + delta) as usize;
+                    }
+                }
+                for s in &mut new_canvas2d_slots {
+                    s.cmd_idx += old_start;
+                }
+                self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
+
+                self.display_list_overlay_tail_start =
+                    (self.display_list_overlay_tail_start as isize + delta) as usize;
+            }
+        }
+
+        // Refresh transient top-of-list caret / hover tooltip tail commands cleanly.
+        if self.active_focus.is_some()
+            || self.hover_tooltip_visible
+            || self.display_list.commands.len() > self.display_list_overlay_tail_start
+        {
+            self.display_list
+                .commands
+                .truncate(self.display_list_overlay_tail_start);
+            self.render_active_input_caret();
+            self.render_hover_tooltip();
+        }
+
+        if self.gpu_2d_paths_enabled {
+            self.gpu_path_pipeline
+                .resize(self.viewport_width, self.viewport_height);
+            self.gpu_path_pipeline
+                .compile_frame(&self.display_list, None);
+        }
+
+        let all_in_portals = collapsed
+            .iter()
+            .all(|p| self.owning_top_layer_portal_path(p).is_some());
+        self.pending_scroll_blit = None;
+        self.pending_overlay_damage_rects = damage_rects;
+        self.last_repaint_portal_only = all_in_portals;
+        self.last_repaint_2d_paint_only = true;
+        self.last_display_list_patch_mode = if all_in_place {
+            "InPlaceNode"
+        } else {
+            "NodeSlice"
+        };
+        if all_in_portals {
+            self.portal_display_list_patches += 1;
+        }
+        self.node_display_list_patches += 1;
+        self.frame_profile.compile += compile_start.elapsed();
+        self.paint_dirty = false;
+        self.display_list_generation = self.display_list_generation.wrapping_add(1);
+        true
+    }
+
     /// Splices freshly painted draw commands strictly for the specified Top-Layer `<Portal>` root
     /// slots into `self.display_list` without touching document chrome or underlying 3D viewports.
     pub(crate) fn patch_display_list_for_portals(
@@ -1537,8 +1981,7 @@ impl AppRuntime {
         portal_paths: &[Vec<usize>],
         damage_rects: Option<Vec<strata_layout::Rect>>,
     ) -> bool {
-        if self.gpu_2d_paths_enabled
-            || self.portal_paint_slots.is_empty()
+        if self.portal_paint_slots.is_empty()
             || portal_paths.is_empty()
             || self.display_list_overlay_tail_start > self.display_list.commands.len()
         {
@@ -1592,12 +2035,17 @@ impl AppRuntime {
                 return false;
             };
 
-            let (sub_list, mut new_canvas2d_slots) =
-                strata_render::compositor::Compositor::paint_portal_slot_with_canvases(
-                    portal_node,
-                    &rslot.slot,
-                    &scrollbar_overlays,
-                );
+            let (
+                sub_list,
+                mut new_iso_slots,
+                mut new_scroll_slots,
+                mut new_canvas2d_slots,
+                mut new_node_slots,
+            ) = strata_render::compositor::Compositor::paint_portal_slot_full_with_nodes(
+                portal_node,
+                &rslot.slot,
+                &scrollbar_overlays,
+            );
 
             let old_start = rslot.slot.start;
             let old_end = rslot.slot.end;
@@ -1617,6 +2065,48 @@ impl AppRuntime {
                     s.slot.end = (s.slot.end as isize + delta) as usize;
                 }
             }
+            self.isolated_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.isolated_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
+            for s in &mut new_iso_slots {
+                s.start += old_start;
+                s.end += old_start;
+            }
+            let bound_iso = Self::bind_isolated_paint_slots(portal_node, p_path, new_iso_slots);
+            self.isolated_paint_slots.extend(bound_iso);
+
+            self.scroll_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.scroll_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+                if let Some(ref mut tidx) = s.slot.thumb_cmd_idx {
+                    if *tidx >= old_end {
+                        *tidx = (*tidx as isize + delta) as usize;
+                    }
+                }
+            }
+            for s in &mut new_scroll_slots {
+                s.start += old_start;
+                s.end += old_start;
+                if let Some(ref mut tidx) = s.thumb_cmd_idx {
+                    *tidx += old_start;
+                }
+            }
+            let bound_scroll = Self::bind_scroll_paint_slots(portal_node, p_path, new_scroll_slots);
+            self.scroll_paint_slots.extend(bound_scroll);
+
             self.canvas_2d_paint_slots
                 .retain(|s| !(s.cmd_idx >= old_start && s.cmd_idx < old_end));
             for s in &mut self.canvas_2d_paint_slots {
@@ -1628,6 +2118,22 @@ impl AppRuntime {
                 s.cmd_idx += old_start;
             }
             self.canvas_2d_paint_slots.extend(new_canvas2d_slots);
+            self.node_paint_slots
+                .retain(|s| !(s.slot.start >= old_start && s.slot.end <= old_end));
+            for s in &mut self.node_paint_slots {
+                if s.slot.start >= old_end {
+                    s.slot.start = (s.slot.start as isize + delta) as usize;
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                } else if s.slot.start <= old_start && s.slot.end >= old_end {
+                    s.slot.end = (s.slot.end as isize + delta) as usize;
+                }
+            }
+            for s in &mut new_node_slots {
+                s.start += old_start;
+                s.end += old_start;
+            }
+            let bound_nodes = Self::bind_node_paint_slots(portal_node, p_path, new_node_slots);
+            self.node_paint_slots.extend(bound_nodes);
             self.display_list_overlay_tail_start =
                 (self.display_list_overlay_tail_start as isize + delta) as usize;
         }
@@ -1644,9 +2150,18 @@ impl AppRuntime {
             self.render_hover_tooltip();
         }
 
+        if self.gpu_2d_paths_enabled {
+            self.gpu_path_pipeline
+                .resize(self.viewport_width, self.viewport_height);
+            self.gpu_path_pipeline
+                .compile_frame(&self.display_list, None);
+        }
+
         self.pending_scroll_blit = None;
         self.pending_overlay_damage_rects = damage_rects;
         self.last_repaint_portal_only = true;
+        self.last_repaint_2d_paint_only = true;
+        self.last_display_list_patch_mode = "PortalSlice";
         self.frame_profile.compile += compile_start.elapsed();
         self.paint_dirty = false;
         self.display_list_generation = self.display_list_generation.wrapping_add(1);
@@ -1654,9 +2169,9 @@ impl AppRuntime {
         true
     }
 
-    /// Attempts to satisfy a paint-only restyle of `paths` by splicing ONLY the affected Top-Layer
-    /// `<Portal>` slots (or isolated stacking-context slots) in place rather than running a full
-    /// document display-list compile.
+    /// Attempts to satisfy a paint-only restyle of `paths` by patching ONLY the 1–2 affected
+    /// per-node slices (R4), falling back to Top-Layer `<Portal>` slots or isolated stacking-context
+    /// slots before running a full document display-list compile.
     pub(crate) fn try_patch_display_list_for_restyled_paths(
         &mut self,
         paths: &[Vec<usize>],
@@ -1665,6 +2180,12 @@ impl AppRuntime {
         if paths.is_empty() {
             return false;
         }
+        // 0. Priority fast path (R4): per-node display-list slice patching (zero-splice in-place
+        //    overwrite when command count is unchanged, eliminating full portal & document recompiles).
+        if self.patch_display_list_for_nodes(paths, damage_rects.clone()) {
+            return true;
+        }
+
         // 1. Check if EVERY mutated path belongs to a Top-Layer `<Portal>`.
         let mut portal_roots: Vec<Vec<usize>> = Vec::with_capacity(paths.len());
         let mut all_in_portals = true;
@@ -1755,6 +2276,37 @@ impl AppRuntime {
     ///
     /// Returns `true` when all boundaries were relaid out cleanly in isolation, or `false`
     /// when a fallback to full [`Self::tick_frame`] is required.
+    /// Returns `true` when the most recent display-list mutation touched only 2D paint/hover/
+    /// transition/scroll/portal/Canvas2D state without modifying 3D viewports or layout (R3).
+    #[inline]
+    pub fn last_repaint_was_2d_paint_only(&self) -> bool {
+        self.last_repaint_2d_paint_only
+    }
+
+    /// Number of display-list updates satisfied by per-node slice/in-place patching (R4).
+    #[inline]
+    pub fn node_display_list_patches(&self) -> u64 {
+        self.node_display_list_patches
+    }
+
+    /// Display-list compilation/patching mode recorded for the most recent frame (R7).
+    #[inline]
+    pub fn last_display_list_patch_mode(&self) -> &'static str {
+        self.last_display_list_patch_mode
+    }
+
+    /// Records whether the current presented frame reused the offscreen 3D scene cache (R3/R7).
+    #[inline]
+    pub fn set_last_overlay_only_reuse_3d(&mut self, reuse: bool) {
+        self.last_overlay_only_reuse_3d = reuse;
+    }
+
+    /// Recomputes layout strictly for the specified isolated / size-invariant boundaries (e.g.
+    /// `position: fixed` HUD overlays, `contain: strict` panels, or clipped/scrollable
+    /// size-invariant panes) without invalidating or running full root layout across clean siblings.
+    ///
+    /// Returns `true` when all boundaries were relaid out cleanly in isolation, or `false`
+    /// when a fallback to full [`Self::tick_frame`] is required.
     pub(crate) fn tick_isolated_boundaries(&mut self, boundaries: &[Vec<usize>]) -> bool {
         if boundaries.is_empty() {
             return false;
@@ -1775,33 +2327,50 @@ impl AppRuntime {
         }
 
         // Pre-validate every boundary so we never partially mutate before falling back.
+        let mut any_scrollable = false;
         for &bp_path in &roots {
             if self
-                .applied_scroll_offsets
+                .applied_portal_offsets
                 .keys()
                 .any(|p| p.starts_with(bp_path))
-                || self
-                    .applied_portal_offsets
-                    .keys()
-                    .any(|p| p.starts_with(bp_path))
             {
                 return false;
             }
             let Some(node) = Self::get_layout_node(&self.layout_root, bp_path) else {
                 return false;
             };
-            if !node.is_isolated_relayout_root() || Self::subtree_has_scrollable_or_portal(node) {
+            if Self::subtree_has_top_layer_portal(node) {
                 return false;
+            }
+            if !node.is_isolated_relayout_root()
+                && !self.layout_root.is_size_invariant_boundary_at_path(bp_path)
+            {
+                return false;
+            }
+            if Self::subtree_has_scrollable(node)
+                || self
+                    .applied_scroll_offsets
+                    .keys()
+                    .any(|p| p.starts_with(bp_path))
+            {
+                any_scrollable = true;
             }
         }
 
         let compute_start = std::time::Instant::now();
         for &bp_path in &roots {
+            if any_scrollable {
+                self.unapply_scroll_offsets_for_prefix(bp_path);
+            }
             if !self.layout_root.recompute_isolated_boundary_at_path(
                 bp_path,
                 self.viewport_width,
                 self.viewport_height,
             ) {
+                if any_scrollable {
+                    self.apply_scroll_offsets_for_prefix(bp_path);
+                    self.rebuild_active_scrollbars();
+                }
                 return false;
             }
             if let (Some(bp), Some(layout_node)) = (
@@ -1810,6 +2379,15 @@ impl AppRuntime {
             ) {
                 Self::clamp_walk(bp, layout_node, self.viewport_width, self.viewport_height);
             }
+            if any_scrollable {
+                self.apply_scroll_offsets_for_prefix(bp_path);
+            }
+        }
+        if any_scrollable {
+            self.rebuild_active_scrollbars();
+        }
+        if self.has_anchored_portals {
+            self.resolve_top_layer_portals();
         }
 
         self.frame_count += 1;
@@ -1853,7 +2431,9 @@ impl AppRuntime {
         }
         self.update_accessibility_tree_for_isolated_boundaries();
         if !self.patch_display_list_for_isolated_boundaries(&roots) {
-            self.compile_display_list();
+            if roots.len() != 1 || !self.patch_display_list_for_scroll(roots[0], None) {
+                self.compile_display_list();
+            }
         }
         true
     }
@@ -2498,6 +3078,20 @@ impl AppRuntime {
     ///   layout caches are preserved intact!),
     /// - `Some(ReconcileOutcome::MutatedInFlow)` if normal-flow layout caches must be invalidated.
     #[allow(clippy::too_many_arguments)]
+    fn sync_entity_ids_recursive(new_bp: &NodeBlueprint, layout_node: &mut LayoutNode) -> u32 {
+        if let Some(eid) = new_bp.entity_id() {
+            layout_node.entity_id = eid;
+        }
+        let mut count = 1u32;
+        if let NodeBlueprint::Element { children, .. } = new_bp {
+            for (c_bp, c_lo) in children.iter().zip(layout_node.children.iter_mut()) {
+                count += Self::sync_entity_ids_recursive(c_bp, c_lo);
+            }
+        }
+        count
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_layout_subtree<'a>(
         old_bp: &NodeBlueprint,
         new_bp: &'a NodeBlueprint,
@@ -2507,6 +3101,8 @@ impl AppRuntime {
         ancestor_selector_changed: bool,
         force_restyle_self: bool,
         active_state_changed: bool,
+        old_hover: Option<&[usize]>,
+        old_focus: Option<&[usize]>,
         path_buf: &mut Vec<usize>,
         ancestor_stack: &mut Vec<(&'a NodeBlueprint, (bool, bool, bool))>,
         sibling_bps: &[NodeBlueprint],
@@ -2518,6 +3114,8 @@ impl AppRuntime {
         ctx: &crate::runtime::InteractionContext,
         stats: &mut ReconcileStats,
         isolated_boundaries: &mut Vec<Vec<usize>>,
+        mutated_in_flow_paths: &mut Vec<(Vec<usize>, bool)>,
+        style_tag_mutated: &mut bool,
     ) -> Option<ReconcileOutcome> {
         let active_restyle_self =
             active_state_changed && ctx.hovered_path.is_some_and(|h| h.starts_with(path_buf));
@@ -2530,6 +3128,7 @@ impl AppRuntime {
                 } else {
                     *layout_node = Self::build_text_leaf_layout_node(t2.clone(), parent_style);
                     stats.rebuilt_nodes += 1;
+                    mutated_in_flow_paths.push((path_buf.clone(), false));
                     Some(ReconcileOutcome::MutatedInFlow)
                 }
             }
@@ -2537,9 +3136,21 @@ impl AppRuntime {
                 stats.reused_subtrees += 1;
                 Some(ReconcileOutcome::Unchanged)
             }
-            (NodeBlueprint::Element { tag: t1, .. }, NodeBlueprint::Element { tag: t2, .. })
-                if t1 == t2 && Self::is_style_tag(t1) =>
-            {
+            (
+                NodeBlueprint::Element {
+                    tag: t1,
+                    children: c1,
+                    ..
+                },
+                NodeBlueprint::Element {
+                    tag: t2,
+                    children: c2,
+                    ..
+                },
+            ) if t1 == t2 && Self::is_style_tag(t1) => {
+                if Self::hash_style_element_children(c1) != Self::hash_style_element_children(c2) {
+                    *style_tag_mutated = true;
+                }
                 if let Some(eid) = new_bp.entity_id() {
                     layout_node.entity_id = eid;
                 }
@@ -2596,7 +3207,47 @@ impl AppRuntime {
                     && layout_node.style.position == strata_style::types::Position::Fixed
                     && layout_node.style.display != strata_style::types::Display::None
                     && !layout_node.is_top_layer;
+                let interaction_inside =
+                    |p: Option<&[usize]>| p.is_some_and(|x| x.starts_with(path_buf));
+                let hover_unchanged_here = (!interaction_inside(old_hover)
+                    && !interaction_inside(ctx.hovered_path))
+                    || old_hover == ctx.hovered_path;
+                let focus_unchanged_here = (!interaction_inside(old_focus)
+                    && !interaction_inside(ctx.focused_path))
+                    || old_focus == ctx.focused_path;
+                // R5: O(1) fast-path skip for unchanged signal-scoped `memo_view` subtrees
+                // (avoids recursive `blueprint_visually_equal` and `sync_entity_ids_recursive` walks).
+                if !parent_inherited_changed
+                    && !ancestor_selector_changed
+                    && !force_restyle_self
+                    && !active_state_changed
+                    && hover_unchanged_here
+                    && focus_unchanged_here
+                {
+                    if let (Some(s1), Some(s2)) = (
+                        Self::element_attr_value(a1, strata_dom::STRATA_MEMO_STAMP_ATTR),
+                        Self::element_attr_value(a2, strata_dom::STRATA_MEMO_STAMP_ATTR),
+                    ) {
+                        if s1 == s2 && c1.len() == c2.len() {
+                            stats.reused_subtrees += 1 + layout_node.children.len() as u32;
+                            return Some(ReconcileOutcome::Unchanged);
+                        }
+                    }
+                }
                 let self_props_changed = cls1 != cls2 || !Self::attributes_visually_equal(a1, a2);
+                if !self_props_changed
+                    && !parent_inherited_changed
+                    && !ancestor_selector_changed
+                    && !force_restyle_self
+                    && !active_state_changed
+                    && hover_unchanged_here
+                    && focus_unchanged_here
+                    && c1.len() == c2.len()
+                    && Self::blueprint_visually_equal(old_bp, new_bp)
+                {
+                    stats.reused_subtrees += Self::sync_entity_ids_recursive(new_bp, layout_node);
+                    return Some(ReconcileOutcome::Unchanged);
+                }
                 let single_text_changed = c1.len() == 1
                     && c2.len() == 1
                     && matches!(
@@ -2684,7 +3335,8 @@ impl AppRuntime {
                     || group_marker_changed
                     || (self_props_changed && sheet_index.has_descendant_combinator_rules);
 
-                let parent_style_for_children = layout_node.style.clone();
+                let parent_style_for_children = &layout_node.style;
+                let layout_children = &mut layout_node.children;
                 let child_count_changed = c1.len() != c2.len();
                 let mut children_mutated_in_flow = child_count_changed;
                 let mut children_mutated_isolated = false;
@@ -2719,12 +3371,14 @@ impl AppRuntime {
                     match Self::reconcile_layout_subtree(
                         &c1[i],
                         &c2[i],
-                        &mut layout_node.children[i],
-                        Some(&parent_style_for_children),
+                        &mut layout_children[i],
+                        Some(parent_style_for_children),
                         child_inherited_changed,
                         next_ancestor_selector_changed,
                         child_force_restyle,
                         active_state_changed,
+                        old_hover,
+                        old_focus,
                         path_buf,
                         ancestor_stack,
                         c2,
@@ -2736,6 +3390,8 @@ impl AppRuntime {
                         ctx,
                         stats,
                         isolated_boundaries,
+                        mutated_in_flow_paths,
+                        style_tag_mutated,
                     ) {
                         Some(ReconcileOutcome::Unchanged) => {}
                         Some(ReconcileOutcome::MutatedIsolatedBoundary) => {
@@ -2748,6 +3404,11 @@ impl AppRuntime {
                             }
                         }
                         None => {
+                            if Self::subtree_contains_style_tag(&c1[i])
+                                || Self::subtree_contains_style_tag(&c2[i])
+                            {
+                                *style_tag_mutated = true;
+                            }
                             let mut ancestors_meta = Self::materialize_ancestor_metas(
                                 ancestor_stack,
                                 path_buf,
@@ -2765,9 +3426,9 @@ impl AppRuntime {
                                 stylesheets,
                                 sheet_index,
                             );
-                            layout_node.children[i] = Self::build_layout_tree_full(
+                            layout_children[i] = Self::build_layout_tree_full(
                                 &c2[i],
-                                Some(&parent_style_for_children),
+                                Some(parent_style_for_children),
                                 path_buf,
                                 ctx,
                                 stylesheets,
@@ -2778,6 +3439,7 @@ impl AppRuntime {
                             );
                             stats.rebuilt_nodes += 1;
                             children_mutated_in_flow = true;
+                            mutated_in_flow_paths.push((path_buf.clone(), false));
                             if sheet_index.has_sibling_combinator_or_positional_rules {
                                 preceding_sibling_mutated = true;
                             }
@@ -2787,9 +3449,15 @@ impl AppRuntime {
                 }
 
                 if c2.len() < c1.len() {
-                    layout_node.children.truncate(c2.len());
+                    if c1[common..].iter().any(Self::subtree_contains_style_tag) {
+                        *style_tag_mutated = true;
+                    }
+                    layout_children.truncate(c2.len());
                 } else if c2.len() > c1.len() {
                     for (offset, nc) in c2[common..].iter().enumerate() {
+                        if Self::subtree_contains_style_tag(nc) {
+                            *style_tag_mutated = true;
+                        }
                         let idx = common + offset;
                         path_buf.push(idx);
                         let is_last_child = last_elem_idx.map_or(idx + 1 == c2.len(), |l| l == idx);
@@ -2810,9 +3478,9 @@ impl AppRuntime {
                             stylesheets,
                             sheet_index,
                         );
-                        layout_node.children.push(Self::build_layout_tree_full(
+                        layout_children.push(Self::build_layout_tree_full(
                             nc,
-                            Some(&parent_style_for_children),
+                            Some(parent_style_for_children),
                             path_buf,
                             ctx,
                             stylesheets,
@@ -2828,6 +3496,33 @@ impl AppRuntime {
                 ancestor_stack.pop();
 
                 if self_rewritten || children_mutated_in_flow {
+                    // Refresh bottom-up group-hover descendant flag after child reconciliation.
+                    if (layout_node.interaction_flags & strata_layout::NODE_INTERACTION_FLAGS_VALID)
+                        != 0
+                    {
+                        let child_has_gh = layout_node.children.iter().any(|c| {
+                            (c.interaction_flags & strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT)
+                                != 0
+                        });
+                        if child_has_gh
+                            || (layout_node.interaction_flags & strata_layout::NODE_SELF_GROUP_HOVER)
+                                != 0
+                        {
+                            layout_node.interaction_flags |=
+                                strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT;
+                            if (layout_node.interaction_flags & strata_layout::NODE_HAS_GROUP_MARKER)
+                                != 0
+                                && child_has_gh
+                            {
+                                layout_node.interaction_flags |=
+                                    strata_layout::NODE_HAS_HOVER_EFFECT;
+                            }
+                        } else {
+                            layout_node.interaction_flags &=
+                                !strata_layout::NODE_HAS_GROUP_HOVER_DESCENDANT;
+                        }
+                    }
+
                     layout_node.inline_items.clear();
                     layout_node.line_boxes.clear();
                     layout_node.invalidate_self_caches();
@@ -2842,9 +3537,17 @@ impl AppRuntime {
                         && layout_node.is_layout_boundary()
                         && !layout_node.is_top_layer;
                     if is_isolated_fixed_mutation || is_isolated_containment_mutation {
+                        // Remove descendant in-flow mutation markers now subsumed by this boundary.
+                        mutated_in_flow_paths
+                            .retain(|(p, _)| !p.starts_with(path_buf.as_slice()));
                         isolated_boundaries.push(path_buf.clone());
                         Some(ReconcileOutcome::MutatedIsolatedBoundary)
                     } else {
+                        if self_rewritten {
+                            mutated_in_flow_paths.push((path_buf.clone(), false));
+                        } else if child_count_changed {
+                            mutated_in_flow_paths.push((path_buf.clone(), true));
+                        }
                         Some(ReconcileOutcome::MutatedInFlow)
                     }
                 } else if children_mutated_isolated {
@@ -2902,20 +3605,30 @@ impl AppRuntime {
             }
         }
 
-        let sheets = Self::collect_stylesheets_from_blueprint(&self.root_blueprint);
-        let sheets_unchanged = self.cached_stylesheets == sheets;
-        if !sheets_unchanged {
-            for sheet in &sheets {
-                self.register_keyframes_stylesheet(sheet);
+        // R5: O(k) stylesheet invariance verification at cached `<style>` paths (zero full-tree
+        // DOM walk or deep `StyleSheet::eq` AST comparison on steady-state frames).
+        let fast_sheets_ok =
+            Self::cached_stylesheets_match_at_paths(&self.root_blueprint, &self.cached_style_entries);
+        let mut sheets_unchanged = fast_sheets_ok;
+        if !fast_sheets_ok {
+            let (sheets, style_entries) = Self::collect_stylesheets_with_paths(&self.root_blueprint);
+            sheets_unchanged = Self::stylesheets_arc_eq(&self.cached_stylesheets, &sheets);
+            self.cached_style_entries = style_entries;
+            if !sheets_unchanged {
+                for sheet in &sheets {
+                    self.register_keyframes_stylesheet(sheet);
+                }
+                self.stylesheet_index = StylesheetSelectorIndex::from_stylesheets(&sheets);
+                self.cached_stylesheets = sheets;
             }
-            self.stylesheet_index = StylesheetSelectorIndex::from_stylesheets(&sheets);
-            self.cached_stylesheets = sheets;
         }
         self.capture_previous_node_sizes();
         let build_start = std::time::Instant::now();
         let mut stats = ReconcileStats::default();
         let mut bailout_reason: Option<String> = None;
         let mut isolated_boundaries: Vec<Vec<usize>> = Vec::new();
+        let mut mutated_in_flow_paths: Vec<(Vec<usize>, bool)> = Vec::new();
+        let mut style_tag_mutated = false;
 
         let hovered_owned = self.current_hover_path.clone();
         let focused_owned = self.current_focus_path.clone();
@@ -2942,9 +3655,11 @@ impl AppRuntime {
             _ => true,
         };
 
-        let reconcile_outcome = if sheets_unchanged {
+        let mut reconcile_outcome = if sheets_unchanged {
             let mut path_buf = Vec::new();
             let mut ancestor_stack = Vec::new();
+            let old_hover = self.last_built_hover_path.clone();
+            let old_focus = self.last_built_focus_path.clone();
             let outcome = Self::reconcile_layout_subtree(
                 &old_blueprint,
                 &self.root_blueprint,
@@ -2954,6 +3669,8 @@ impl AppRuntime {
                 false,
                 false,
                 active_state_changed,
+                old_hover.as_deref(),
+                old_focus.as_deref(),
                 &mut path_buf,
                 &mut ancestor_stack,
                 &[],
@@ -2965,6 +3682,8 @@ impl AppRuntime {
                 &ctx,
                 &mut stats,
                 &mut isolated_boundaries,
+                &mut mutated_in_flow_paths,
+                &mut style_tag_mutated,
             );
             if outcome.is_none() {
                 bailout_reason = Some("RootStructuralMismatch".to_string());
@@ -2974,6 +3693,67 @@ impl AppRuntime {
             bailout_reason = Some("StylesheetsChanged".to_string());
             None
         };
+
+        // If a newly inserted, removed, or modified `<style>` element was discovered during
+        // reconciliation, re-collect stylesheets and force a full rebuild when sheets actually differ.
+        if style_tag_mutated {
+            let (sheets, style_entries) = Self::collect_stylesheets_with_paths(&self.root_blueprint);
+            let same = Self::stylesheets_arc_eq(&self.cached_stylesheets, &sheets);
+            self.cached_style_entries = style_entries;
+            if !same {
+                for sheet in &sheets {
+                    self.register_keyframes_stylesheet(sheet);
+                }
+                self.stylesheet_index = StylesheetSelectorIndex::from_stylesheets(&sheets);
+                self.cached_stylesheets = sheets;
+                reconcile_outcome = None;
+                bailout_reason = Some("StylesheetsChanged".to_string());
+            }
+        }
+
+        // R5: Promote in-flow mutations strictly contained inside size-invariant layout boundaries
+        // (e.g. clipped/scrollable `flex-1 min-h-0 overflow-y-auto` panes and fixed sidebars)
+        // into isolated boundary relayouts so clean sibling panes skip full root layout.
+        if matches!(reconcile_outcome, Some(ReconcileOutcome::MutatedInFlow))
+            && !mutated_in_flow_paths.is_empty()
+            && !root_inherited_changed
+            && !active_state_changed
+            && !animations_were_active
+            && !self.had_active_animations
+            && !self.has_active_animations()
+        {
+            let mut promoted: Vec<Vec<usize>> = Vec::with_capacity(mutated_in_flow_paths.len());
+            let mut all_contained = true;
+            for (p, inclusive) in &mutated_in_flow_paths {
+                let search_path: &[usize] = if *inclusive {
+                    p.as_slice()
+                } else if p.is_empty() {
+                    &[]
+                } else {
+                    &p[..p.len() - 1]
+                };
+                if let Some(boundary) = self
+                    .layout_root
+                    .find_size_invariant_layout_boundary_path(search_path)
+                {
+                    let owned = boundary.to_vec();
+                    if !promoted.contains(&owned) {
+                        promoted.push(owned);
+                    }
+                } else {
+                    all_contained = false;
+                    break;
+                }
+            }
+            if all_contained && !promoted.is_empty() {
+                for bp in promoted {
+                    if !isolated_boundaries.contains(&bp) {
+                        isolated_boundaries.push(bp);
+                    }
+                }
+                reconcile_outcome = Some(ReconcileOutcome::MutatedIsolatedBoundary);
+            }
+        }
         let reconciled = reconcile_outcome.is_some();
         self.cached_root_inherited_style = next_root_inherited;
 
@@ -2990,6 +3770,8 @@ impl AppRuntime {
             self.reconciled_updates_count += 1;
         }
         self.last_built_is_mouse_down = self.is_mouse_down;
+        self.last_built_hover_path = self.current_hover_path.clone();
+        self.last_built_focus_path = self.current_focus_path.clone();
         self.last_update_reconciled = reconciled;
         self.last_reconcile_stats = stats;
         self.last_reconcile_bailout = bailout_reason;
@@ -3011,6 +3793,21 @@ impl AppRuntime {
         }
         let active_input_reconciled = self.reconcile_active_input_from_blueprint();
         self.sync_active_input_layout();
+
+        if matches!(reconcile_outcome, Some(ReconcileOutcome::Unchanged))
+            && !root_inherited_changed
+            && !active_state_changed
+            && !animations_were_active
+            && !self.had_active_animations
+            && !self.has_active_animations()
+            && !active_input_reconciled
+        {
+            self.reconcile_pointer_capture_after_view_update();
+            self.refresh_hover_tooltip_after_view_update();
+            self.apply_initial_mount_autofocus();
+            self.flush_pending_focus_commands();
+            return;
+        }
 
         let can_try_isolated = matches!(
             reconcile_outcome,
@@ -3348,6 +4145,9 @@ impl AppRuntime {
                     .compile_frame(&self.display_list, None);
             }
             self.pending_scroll_blit = None;
+            self.pending_overlay_damage_rects = Some(dirty_rects.clone());
+            self.last_repaint_2d_paint_only = true;
+            self.last_display_list_patch_mode = "Canvas2DInPlace";
             self.display_list_generation = self.display_list_generation.wrapping_add(1);
             self.frame_profile.compile += compile_start.elapsed();
         }
@@ -3428,6 +4228,17 @@ impl AppRuntime {
 
     /// Generates draw commands for all computed layout rectangles using the 7-layer CSS compositor with spatial viewport scissoring.
     pub fn compile_display_list(&mut self) {
+        self.compile_display_list_preserving_damage(None, false);
+    }
+
+    /// Compiles a full display list while optionally preserving localized overlay `damage_rects`
+    /// and marking `last_repaint_2d_paint_only` (R3) so pure 2D hover/transition fallbacks still
+    /// reuse the offscreen 3D scene cache and localize 2D rasterization to the dirty rects.
+    pub(crate) fn compile_display_list_preserving_damage(
+        &mut self,
+        preserved_damage: Option<Vec<strata_layout::Rect>>,
+        is_2d_paint_only: bool,
+    ) {
         let compile_start = std::time::Instant::now();
         let viewport = if self.viewport_width > 0.0 && self.viewport_height > 0.0 {
             Some(strata_layout::Rect::new(
@@ -3440,29 +4251,38 @@ impl AppRuntime {
             None
         };
         let scrollbar_overlays = self.build_scrollbar_overlays();
-        let (display_list, raw_slots, raw_scroll_slots, mut raw_canvas2d_slots) =
-            strata_render::compositor::Compositor::build_document_display_list_with_all_slots_and_canvases(
-                &self.layout_root,
-                viewport,
-                &scrollbar_overlays,
-            );
+        let (
+            display_list,
+            raw_slots,
+            raw_scroll_slots,
+            mut raw_canvas2d_slots,
+            mut raw_node_slots,
+        ) = strata_render::compositor::Compositor::build_document_display_list_with_all_slots_and_nodes(
+            &self.layout_root,
+            viewport,
+            &scrollbar_overlays,
+        );
         self.display_list = display_list;
         self.isolated_paint_slots =
             Self::bind_isolated_paint_slots(&self.layout_root, &[], raw_slots);
         self.scroll_paint_slots =
             Self::bind_scroll_paint_slots(&self.layout_root, &[], raw_scroll_slots);
         let raw_portal_slots =
-            strata_render::compositor::Compositor::append_top_layer_portals_with_slots(
+            strata_render::compositor::Compositor::append_top_layer_portals_with_all_slots(
                 &self.layout_root,
                 &mut self.display_list,
                 viewport,
                 &scrollbar_overlays,
                 &mut raw_canvas2d_slots,
+                &mut raw_node_slots,
             );
         self.portal_paint_slots =
             Self::bind_portal_paint_slots(&self.layout_root, &[], raw_portal_slots);
-        self.pending_overlay_damage_rects = None;
+        self.node_paint_slots = Self::bind_node_paint_slots(&self.layout_root, &[], raw_node_slots);
+        self.pending_overlay_damage_rects = preserved_damage;
         self.last_repaint_portal_only = false;
+        self.last_repaint_2d_paint_only = is_2d_paint_only;
+        self.last_display_list_patch_mode = "FullCompile";
         self.canvas_2d_paint_slots = raw_canvas2d_slots;
         self.canvas_2d_dirty = false;
         let _ = strata_dom::take_canvas2d_dirty();
@@ -3645,14 +4465,41 @@ impl AppRuntime {
             PlatformEvent::MouseMove { x, y } => {
                 self.last_mouse_pos = (*x, *y);
                 self.mark_pending_click_dragged_if_moved(*x, *y);
-                let hover_changed = self.update_hover(*x, *y);
-                let is_retained_canvas = self.target_is_retained_canvas3d(*x, *y);
-                let move_action = self.dispatch_pointer_move_action(*x, *y);
-                if move_action == PointerMoveAction::DomListenerInvoked && is_retained_canvas {
-                    self.mark_viewport_3d_dirty();
-                }
-                let move_changed = move_action.needs_redraw();
-                self.current_cursor = self.resolved_cursor_at(*x, *y);
+                let hit_start = std::time::Instant::now();
+                let shared_hit = self.hit_test_visual_path(*x, *y);
+                self.record_hit_test_time(hit_start.elapsed());
+                let is_retained_canvas =
+                    self.target_is_retained_canvas3d_with_hit(shared_hit.as_deref());
+                let signals_before = strata_dom::reactive::has_dirty_signals();
+                let focus_before = strata_dom::has_pending_focus_commands();
+                let dom_start = std::time::Instant::now();
+                let move_action =
+                    self.dispatch_pointer_move_action_with_hit(*x, *y, shared_hit.as_deref());
+                self.record_dom_listener_time(dom_start.elapsed());
+                let signals_changed = !signals_before && strata_dom::reactive::has_dirty_signals();
+                let focus_changed = !focus_before && strata_dom::has_pending_focus_commands();
+                let dynamic_changed = self.sync_dynamic_text();
+                let move_changed = if move_action == PointerMoveAction::DomListenerInvoked {
+                    if !signals_changed && is_retained_canvas {
+                        self.mark_viewport_3d_dirty();
+                        true
+                    } else if !signals_changed && strata_dom::has_canvas2d_dirty() {
+                        self.mark_canvas2d_dirty();
+                        true
+                    } else if signals_changed || focus_changed || dynamic_changed {
+                        true
+                    } else if self.poll_retained_3d_dirty() {
+                        self.mark_viewport_3d_dirty();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    move_action.needs_redraw()
+                };
+                let hover_changed = self.update_hover_with_hit(*x, *y, shared_hit.clone());
+                self.current_cursor =
+                    self.resolved_cursor_at_with_hit(*x, *y, shared_hit.as_deref());
                 move_changed || hover_changed
             }
             PlatformEvent::Touch {
@@ -3872,10 +4719,12 @@ impl AppRuntime {
                 tooltip_dismissed || res.needs_redraw() || dynamic_updated
             }
             PlatformEvent::DoubleClick { x, y, .. } => {
-                self.cancel_pending_click();
                 self.last_mouse_pos = (*x, *y);
                 let tooltip_dismissed = self.dismiss_hover_tooltip_and_repaint();
                 let dbl_handled = self.dispatch_dblclick(*x, *y);
+                if dbl_handled {
+                    self.cancel_pending_click();
+                }
                 let dynamic_updated = self.sync_dynamic_text();
                 if dbl_handled || dynamic_updated {
                     self.rebuild_layout_tree();
@@ -4011,6 +4860,21 @@ impl AppRuntime {
         self.frame_profile.input_dispatch += elapsed;
     }
 
+    /// Adds time spent in visual hit-testing (sub-phase of `input_dispatch`, R7).
+    pub fn record_hit_test_time(&mut self, elapsed: std::time::Duration) {
+        self.frame_profile.hit_test += elapsed;
+    }
+
+    /// Adds time spent invoking DOM pointer/mouse/boundary listeners (sub-phase of `input_dispatch`, R7).
+    pub fn record_dom_listener_time(&mut self, elapsed: std::time::Duration) {
+        self.frame_profile.dom_listener += elapsed;
+    }
+
+    /// Adds time spent in hover restyle checks & subtree restyling (sub-phase of `input_dispatch`, R7).
+    pub fn record_hover_restyle_time(&mut self, elapsed: std::time::Duration) {
+        self.frame_profile.hover_restyle += elapsed;
+    }
+
     /// Adds time spent draining reactive signals and flushing subscribers.
     pub fn record_signal_drain_time(&mut self, elapsed: std::time::Duration) {
         self.frame_profile.signal_drain += elapsed;
@@ -4078,17 +4942,6 @@ impl AppRuntime {
     pub fn finalize_frame_telemetry(&mut self, outcome: &'static str) -> FrameProfileRecord {
         let gpu_tel = strata_platform::gtk_last_gpu_telemetry();
         let (tiles_dirty, tiles_total) = strata_platform::gtk_last_tile_cache_stats();
-        let tile_cache_hit_pct = if tiles_total > 0 {
-            ((tiles_total.saturating_sub(tiles_dirty)) as f32 / tiles_total as f32) * 100.0
-        } else {
-            100.0
-        };
-        let s3d_total = gpu_tel.scene3d_cache_hits + gpu_tel.scene3d_cache_misses;
-        let scene3d_cache_hit_pct = if s3d_total > 0 {
-            (gpu_tel.scene3d_cache_hits as f32 / s3d_total as f32) * 100.0
-        } else {
-            100.0
-        };
         let (text_hits, text_misses) = strata_layout::text_measure_cache_stats();
         let text_total = text_hits + text_misses;
         let glyph_atlas_hit_pct = if text_total > 0 {
@@ -4119,6 +4972,9 @@ impl AppRuntime {
         };
         let style_cascade_us = done.style_cascade.as_micros() as u32;
         let input_dispatch_us = done.input_dispatch.as_micros() as u32;
+        let hit_test_us = done.hit_test.as_micros() as u32;
+        let dom_listener_us = done.dom_listener.as_micros() as u32;
+        let hover_restyle_us = done.hover_restyle.as_micros() as u32;
         let signal_drain_us = done.signal_drain.as_micros() as u32;
         let view_render_us = done.view_render.as_micros() as u32;
         let layout_us = done.layout.as_micros() as u32;
@@ -4128,6 +4984,28 @@ impl AppRuntime {
         let present_us = done.present.as_micros() as u32;
         let total_cpu_us = done.total().as_micros() as u32;
 
+        // R7: Eliminate 0/0 = 100% blind spots when rasterization or 3D work ran without cache hits.
+        let tile_cache_hit_pct = if tiles_total > 0 {
+            ((tiles_total.saturating_sub(tiles_dirty)) as f32 / tiles_total as f32) * 100.0
+        } else if raster_us > 0 {
+            0.0
+        } else {
+            100.0
+        };
+        let s3d_total = gpu_tel.scene3d_cache_hits + gpu_tel.scene3d_cache_misses;
+        let scene3d_cache_hit_pct = if s3d_total > 0 {
+            (gpu_tel.scene3d_cache_hits as f32 / s3d_total as f32) * 100.0
+        } else if done.gpu_3d_us > 0 || wgpu_3d_submit_us > 0 {
+            0.0
+        } else {
+            100.0
+        };
+
+        let overlay_only_reuse_3d = self.last_overlay_only_reuse_3d;
+        let display_list_patch_mode = self.last_display_list_patch_mode.to_string();
+        self.last_overlay_only_reuse_3d = false;
+        self.last_display_list_patch_mode = "None";
+
         let reason_str = self.last_rebuild_reason.to_string();
         let record = FrameProfileRecord {
             frame_index: self.frame_count,
@@ -4135,6 +5013,9 @@ impl AppRuntime {
             rebuild_reason: reason_str.clone(),
             outcome: outcome.to_string(),
             input_dispatch_us,
+            hit_test_us,
+            dom_listener_us,
+            hover_restyle_us,
             signal_drain_us,
             view_render_us,
             reconcile_us,
@@ -4161,6 +5042,8 @@ impl AppRuntime {
             hover_fast_path_used: self.last_hover_fast_path_used,
             hover_fast_path_bailout: self.last_hover_fast_path_bailout.clone(),
             reconcile_bailout: self.last_reconcile_bailout.clone(),
+            overlay_only_reuse_3d,
+            display_list_patch_mode,
             scene3d_cache_hits: gpu_tel.scene3d_cache_hits,
             scene3d_cache_misses: gpu_tel.scene3d_cache_misses,
             scene3d_cache_hit_pct,
@@ -4482,5 +5365,87 @@ impl AppRuntime {
             self.frame_count,
             self.layout_computations,
         );
+    }
+}
+
+#[cfg(test)]
+mod backdrop_damage_tests {
+    use super::*;
+    use strata_style::effects::{BackdropFilter, FilterOp};
+
+    #[test]
+    fn backdrop_filter_node_returns_bounded_blur_expanded_damage_rect() {
+        let mut style = ComputedStyle::default();
+        style.backdrop_filter = Some(BackdropFilter::new(vec![FilterOp::Blur(10.0)]));
+        let mut node = LayoutNode::new(style);
+        node.geometry.border_box = strata_layout::Rect::new(100.0, 80.0, 200.0, 120.0);
+
+        let rect = AppRuntime::compute_node_paint_damage_rect(&node)
+            .expect("backdrop-filter node should yield bounded damage rect");
+        let pad = 10.0f32.ceil() * 3.0 + 4.0;
+        assert_eq!(rect.x, 100.0 - pad);
+        assert_eq!(rect.y, 80.0 - pad);
+        assert_eq!(rect.width, 200.0 + pad * 2.0);
+        assert_eq!(rect.height, 120.0 + pad * 2.0);
+    }
+
+    #[test]
+    fn transformed_node_still_returns_none_for_damage_rect() {
+        let mut style = ComputedStyle::default();
+        style.transform = vec![strata_style::types::TransformOp::Translate(
+            strata_style::Dimension::Px(12.0),
+            strata_style::Dimension::Px(0.0),
+        )];
+        let mut node = LayoutNode::new(style);
+        node.geometry.border_box = strata_layout::Rect::new(10.0, 10.0, 50.0, 50.0);
+
+        assert!(AppRuntime::compute_node_paint_damage_rect(&node).is_none());
+    }
+
+    #[test]
+    fn hovering_pane_a_reuses_unchanged_sibling_pane_b_subtree() {
+        let make_view = || {
+            let pane_a = NodeBlueprint::element(
+                strata_dom::Tag::Div,
+                "w-[100px] h-[40px]",
+                vec![strata_dom::Attribute::property("id", "pane-a")],
+                vec![NodeBlueprint::element(
+                    strata_dom::Tag::Div,
+                    "w-[80px] h-[20px] hover:bg-[#333]",
+                    vec![strata_dom::Attribute::property("id", "btn-a")],
+                    vec![NodeBlueprint::text("A")],
+                )],
+            );
+            let pane_b = NodeBlueprint::element(
+                strata_dom::Tag::Div,
+                "w-[100px] h-[40px]",
+                vec![strata_dom::Attribute::property("id", "pane-b")],
+                vec![NodeBlueprint::element(
+                    strata_dom::Tag::Div,
+                    "w-[80px] h-[20px]",
+                    vec![strata_dom::Attribute::property("id", "lbl-b")],
+                    vec![NodeBlueprint::text("B")],
+                )],
+            );
+            View::new(NodeBlueprint::element(
+                strata_dom::Tag::Div,
+                "flex flex-row w-[220px] h-[40px]",
+                Vec::new(),
+                vec![pane_a, pane_b],
+            ))
+        };
+
+        let mut rt = AppRuntime::new(make_view(), 220.0, 40.0, 1.0);
+        // Hover over btn-a inside Pane A (`[0, 0]`) while leaving Pane B (`[1]`) untouched.
+        rt.current_hover_path = Some(vec![0, 0]);
+        rt.update_view(make_view());
+        assert!(rt.last_update_reconciled);
+        assert!(
+            rt.last_reconcile_stats.reused_subtrees >= 1,
+            "expected Pane B subtree reused, stats={:?}",
+            rt.last_reconcile_stats
+        );
+        // Confirm Pane B's child was never rebuilt (only root/pane-a/btn-a).
+        assert_eq!(rt.last_reconcile_stats.rebuilt_nodes, 0, "no full node rebuilds needed when hover only affects pane-a? stats={:?}", rt.last_reconcile_stats);
     }
 }

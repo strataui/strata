@@ -120,6 +120,12 @@ pub struct FrameProfile {
     pub present: Duration,
     /// Platform/MCP input event dispatch duration.
     pub input_dispatch: Duration,
+    /// Sub-phase of `input_dispatch`: visual hit-testing duration.
+    pub hit_test: Duration,
+    /// Sub-phase of `input_dispatch`: DOM pointer/mouse listener invocation duration.
+    pub dom_listener: Duration,
+    /// Sub-phase of `input_dispatch`: hover restyle and boundary update duration.
+    pub hover_restyle: Duration,
     /// Reactive signal drain and effect flushing duration.
     pub signal_drain: Duration,
     /// Host RSX view closure evaluation duration.
@@ -166,6 +172,9 @@ pub struct FrameProfileRecord {
     pub rebuild_reason: String,
     pub outcome: String,
     pub input_dispatch_us: u32,
+    pub hit_test_us: u32,
+    pub dom_listener_us: u32,
+    pub hover_restyle_us: u32,
     pub signal_drain_us: u32,
     pub view_render_us: u32,
     pub reconcile_us: u32,
@@ -192,6 +201,8 @@ pub struct FrameProfileRecord {
     pub hover_fast_path_used: bool,
     pub hover_fast_path_bailout: Option<String>,
     pub reconcile_bailout: Option<String>,
+    pub overlay_only_reuse_3d: bool,
+    pub display_list_patch_mode: String,
     pub scene3d_cache_hits: u64,
     pub scene3d_cache_misses: u64,
     pub scene3d_cache_hit_pct: f32,
@@ -242,6 +253,9 @@ pub struct PerfProfileSummary {
     pub last_frame: Option<FrameProfileRecord>,
     pub total_cpu: PerfPercentileStats,
     pub input_dispatch: PerfPercentileStats,
+    pub hit_test: PerfPercentileStats,
+    pub dom_listener: PerfPercentileStats,
+    pub hover_restyle: PerfPercentileStats,
     pub view_render: PerfPercentileStats,
     pub reconcile: PerfPercentileStats,
     pub style_cascade: PerfPercentileStats,
@@ -327,6 +341,15 @@ impl FrameProfileHistory {
             ),
             input_dispatch: PerfPercentileStats::from_samples(
                 self.records.iter().map(|r| r.input_dispatch_us).collect(),
+            ),
+            hit_test: PerfPercentileStats::from_samples(
+                self.records.iter().map(|r| r.hit_test_us).collect(),
+            ),
+            dom_listener: PerfPercentileStats::from_samples(
+                self.records.iter().map(|r| r.dom_listener_us).collect(),
+            ),
+            hover_restyle: PerfPercentileStats::from_samples(
+                self.records.iter().map(|r| r.hover_restyle_us).collect(),
             ),
             view_render: PerfPercentileStats::from_samples(
                 self.records.iter().map(|r| r.view_render_us).collect(),

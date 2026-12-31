@@ -7,9 +7,9 @@
 //! [`strata_gpu_path::font_shader::WGSL_SLUG_FONT_SHADER`].
 
 use crate::gpu_pipeline::{
-    GpuClipVertex, GpuQuadInstance, GpuUniforms, GpuVertex, Hardware2DFrame, HardwareDrawOpKind,
-    HardwareRenderItem, QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER,
-    WGSL_STENCIL_CLIP_SHADER,
+    GpuClipVertex, GpuGradientInstance, GpuQuadInstance, GpuUniforms, GpuVertex, Hardware2DFrame,
+    HardwareDrawOpKind, HardwareRenderItem, QUAD_VERTICES, SIGNED_QUAD_VERTICES,
+    WGSL_ANALYTICAL_QUAD_SHADER, WGSL_GRADIENT_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -624,6 +624,10 @@ pub struct Wgpu2DRenderer {
     quad_pipeline: wgpu::RenderPipeline,
     quad_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
 
+    gradient_shader: wgpu::ShaderModule,
+    gradient_pipeline: wgpu::RenderPipeline,
+    gradient_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
+
     path_shader: wgpu::ShaderModule,
     path_pipeline: wgpu::RenderPipeline,
     path_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
@@ -668,6 +672,8 @@ pub struct Wgpu2DRenderer {
     signed_quad_vbuf: wgpu::Buffer,
     quad_ibuf: wgpu::Buffer,
     quad_ibuf_cap_bytes: u64,
+    gradient_ibuf: wgpu::Buffer,
+    gradient_ibuf_cap_bytes: u64,
     path_seg_ibuf: wgpu::Buffer,
     path_seg_ibuf_cap_bytes: u64,
     slug_inst_ibuf: wgpu::Buffer,
@@ -741,6 +747,62 @@ fn make_unit_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
             offset: 0,
             shader_location: 0,
         }],
+    }
+}
+
+#[inline]
+fn make_gradient_instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 9] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 0,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 16,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 48,
+            shader_location: 4,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 64,
+            shader_location: 5,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 80,
+            shader_location: 6,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 96,
+            shader_location: 7,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint32x4,
+            offset: 112,
+            shader_location: 8,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint32x4,
+            offset: 128,
+            shader_location: 9,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: GpuGradientInstance::BYTE_SIZE as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRS,
     }
 }
 
@@ -1051,6 +1113,33 @@ impl Wgpu2DRenderer {
         );
         let quad_stenciled = [Some(quad_l1), None, None, None, None, None, None, None];
 
+        let gradient_inst_layout = make_gradient_instance_layout();
+        let gradient_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_2d_gradient_quad_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_GRADIENT_QUAD_SHADER.into()),
+        });
+        let gradient_pipeline = build_2d_pipeline(
+            &device,
+            "strata_2d_gradient_pipeline",
+            stencil_clip_pipeline.uniform_pipeline_layout(),
+            &gradient_shader,
+            &[unit_layout.clone(), gradient_inst_layout.clone()],
+            color_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            None,
+        );
+        let gradient_l1 = build_2d_pipeline(
+            &device,
+            "strata_2d_gradient_stenciled_pipeline",
+            stencil_clip_pipeline.uniform_pipeline_layout(),
+            &gradient_shader,
+            &[unit_layout.clone(), gradient_inst_layout],
+            color_format,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            Some(1),
+        );
+        let gradient_stenciled = [Some(gradient_l1), None, None, None, None, None, None, None];
+
         let path_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("strata_2d_analytical_path_wgsl"),
             source: wgpu::ShaderSource::Wgsl(
@@ -1138,6 +1227,12 @@ impl Wgpu2DRenderer {
         let (quad_ibuf, quad_ibuf_cap_bytes) = create_growable_buffer(
             &device,
             "strata_2d_quad_instances",
+            4096,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let (gradient_ibuf, gradient_ibuf_cap_bytes) = create_growable_buffer(
+            &device,
+            "strata_2d_gradient_instances",
             4096,
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
@@ -1438,6 +1533,9 @@ impl Wgpu2DRenderer {
             quad_shader,
             quad_pipeline,
             quad_stenciled,
+            gradient_shader,
+            gradient_pipeline,
+            gradient_stenciled,
             path_shader,
             path_pipeline,
             path_stenciled,
@@ -1478,6 +1576,8 @@ impl Wgpu2DRenderer {
             signed_quad_vbuf,
             quad_ibuf,
             quad_ibuf_cap_bytes,
+            gradient_ibuf,
+            gradient_ibuf_cap_bytes,
             path_seg_ibuf,
             path_seg_ibuf_cap_bytes,
             slug_inst_ibuf,
@@ -1653,6 +1753,18 @@ impl Wgpu2DRenderer {
                 Some(slot + 1),
             ));
         }
+        if self.gradient_stenciled[slot].is_none() {
+            self.gradient_stenciled[slot] = Some(build_2d_pipeline(
+                &self.device,
+                "strata_2d_gradient_stenciled_pipeline",
+                self.stencil_clip_pipeline.uniform_pipeline_layout(),
+                &self.gradient_shader,
+                &[make_unit_vertex_layout(), make_gradient_instance_layout()],
+                self.color_format,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                Some(slot + 1),
+            ));
+        }
         if self.path_stenciled[slot].is_none() {
             self.path_stenciled[slot] = Some(build_2d_pipeline(
                 &self.device,
@@ -1720,6 +1832,15 @@ impl Wgpu2DRenderer {
             &mut self.quad_ibuf,
             &mut self.quad_ibuf_cap_bytes,
             frame.quads.as_bytes(),
+        );
+        upload_growable(
+            &self.device,
+            &self.queue,
+            "strata_2d_gradient_instances",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            &mut self.gradient_ibuf,
+            &mut self.gradient_ibuf_cap_bytes,
+            frame.gradients.as_bytes(),
         );
         upload_growable(
             &self.device,
@@ -2011,6 +2132,26 @@ impl Wgpu2DRenderer {
                 };
 
                 match op.kind {
+                    HardwareDrawOpKind::Gradients => {
+                        let start_byte = (op.start * GpuGradientInstance::BYTE_SIZE) as u64;
+                        let end_byte = (op.end * GpuGradientInstance::BYTE_SIZE) as u64;
+                        if end_byte as usize > frame.gradients.as_bytes().len() {
+                            continue;
+                        }
+                        let pipe = if active_layers > 0 {
+                            self.gradient_stenciled[active_layers - 1]
+                                .as_ref()
+                                .unwrap_or(&self.gradient_pipeline)
+                        } else {
+                            &self.gradient_pipeline
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.unit_quad_vbuf.slice(..));
+                        pass.set_vertex_buffer(1, self.gradient_ibuf.slice(start_byte..end_byte));
+                        pass.set_stencil_reference(stencil_ref);
+                        pass.draw(0..6, 0..inst_count);
+                    }
                     HardwareDrawOpKind::Quads => {
                         let start_byte = (op.start * GpuQuadInstance::BYTE_SIZE) as u64;
                         let end_byte = (op.end * GpuQuadInstance::BYTE_SIZE) as u64;
@@ -2093,7 +2234,7 @@ impl Wgpu2DRenderer {
         logical_w: f32,
         logical_h: f32,
         clear_color: Option<[f32; 4]>,
-        damage: Option<Rect>,
+        _damage: Option<Rect>,
         effective_blur_px: f32,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -2109,15 +2250,6 @@ impl Wgpu2DRenderer {
             for ch in c {
                 ch.to_bits().hash(&mut h);
             }
-        } else {
-            0u8.hash(&mut h);
-        }
-        if let Some(d) = damage {
-            1u8.hash(&mut h);
-            d.x.to_bits().hash(&mut h);
-            d.y.to_bits().hash(&mut h);
-            d.width.to_bits().hash(&mut h);
-            d.height.to_bits().hash(&mut h);
         } else {
             0u8.hash(&mut h);
         }
@@ -2144,6 +2276,14 @@ impl Wgpu2DRenderer {
                     0u8.hash(&mut h);
                 }
                 match op.kind {
+                    HardwareDrawOpKind::Gradients => {
+                        let grad_bytes = frame.gradients.as_bytes();
+                        let s = op.start.saturating_mul(GpuGradientInstance::BYTE_SIZE);
+                        let e = op.end.saturating_mul(GpuGradientInstance::BYTE_SIZE);
+                        if s <= e && e <= grad_bytes.len() {
+                            grad_bytes[s..e].hash(&mut h);
+                        }
+                    }
                     HardwareDrawOpKind::Quads => {
                         let s = op.start.saturating_mul(GpuQuadInstance::BYTE_SIZE);
                         let e = op.end.saturating_mul(GpuQuadInstance::BYTE_SIZE);
@@ -2958,6 +3098,23 @@ impl Wgpu2DRenderer {
         }
     }
 
+    /// Returns `true` if the cached shared quarter-resolution backdrop blur pyramid matches
+    /// `key` and the requested output dimensions and color format.
+    pub fn has_matching_shared_backdrop_cache(
+        &self,
+        key: u64,
+        target_w: u32,
+        target_h: u32,
+    ) -> bool {
+        let w = target_w.max(1);
+        let h = target_h.max(1);
+        self.shared_backdrop_cache_key == Some(key)
+            && self
+                .shared_backdrop_targets
+                .as_ref()
+                .is_some_and(|t| t.width == w && t.height == h && t.format == self.color_format)
+    }
+
     /// Builds (or reuses from cache) the shared 1/4-resolution Dual-Kawase `quarter_blur_tex`
     /// inside `encoder` with zero `queue.submit()`.
     ///
@@ -3314,6 +3471,49 @@ impl Wgpu2DRenderer {
         pass.draw(0..3, 0..1);
     }
 
+    /// Records a scissored texture blit into `encoder`, optionally clearing the target first or
+    /// preserving previously rendered 2D layers outside `scissor` (used to blit cached 3D
+    /// viewports in hybrid single-pass GPU 2D+3D compositing).
+    pub fn record_blit_texture_to_view_scissored(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_bg: &wgpu::BindGroup,
+        target_view: &wgpu::TextureView,
+        clear_color: Option<[f32; 4]>,
+        scissor: [u32; 4],
+    ) {
+        if scissor[2] == 0 || scissor[3] == 0 {
+            return;
+        }
+        let load = match clear_color {
+            Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
+                r: c[0] as f64,
+                g: c[1] as f64,
+                b: c[2] as f64,
+                a: c[3] as f64,
+            }),
+            None => wgpu::LoadOp::Load,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("strata_2d_scissored_blit_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+        pass.set_pipeline(&self.backdrop_blit_pipeline);
+        pass.set_bind_group(0, src_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// Blits `src_view` directly onto `target_view` using a fullscreen triangle pass.
     pub fn blit_texture_to_view(
         &self,
@@ -3411,24 +3611,25 @@ impl Wgpu2DRenderer {
         } else {
             0.0
         };
-        let cache_key = first_blurred_idx.and_then(|first_idx| {
-            if damage.is_some() {
-                None
-            } else {
-                Some(Self::hash_2d_items_prefix(
-                    frame,
-                    first_idx,
-                    w,
-                    h,
-                    self.color_format,
-                    logical_w,
-                    logical_h,
-                    clear_color,
-                    damage,
-                    effective_blur_px,
-                ))
-            }
+        let prefix_key = first_blurred_idx.map(|first_idx| {
+            Self::hash_2d_items_prefix(
+                frame,
+                first_idx,
+                w,
+                h,
+                self.color_format,
+                logical_w,
+                logical_h,
+                clear_color,
+                damage,
+                effective_blur_px,
+            )
         });
+        let cache_key = if damage.is_none() {
+            prefix_key
+        } else {
+            prefix_key.filter(|&k| self.has_matching_shared_backdrop_cache(k, w, h))
+        };
         let mut shared_pyramid_ready = false;
 
         let mut has_drawn = false;
@@ -3462,6 +3663,16 @@ impl Wgpu2DRenderer {
                     filter,
                     clip_rect,
                 } => {
+                    let effective_clip = match damage {
+                        Some(d) => match clip_rect.intersect(d) {
+                            Some(r) => r,
+                            None => {
+                                idx += 1;
+                                continue;
+                            }
+                        },
+                        None => *clip_rect,
+                    };
                     if !has_drawn {
                         self.record_batch_slice_to_view(
                             encoder,
@@ -3503,7 +3714,7 @@ impl Wgpu2DRenderer {
                             *bounds,
                             *radius,
                             filter,
-                            *clip_rect,
+                            effective_clip,
                         );
                     } else {
                         self.record_backdrop_filter_to_target(
@@ -3517,7 +3728,7 @@ impl Wgpu2DRenderer {
                             *bounds,
                             *radius,
                             filter,
-                            *clip_rect,
+                            effective_clip,
                         );
                     }
                     idx += 1;
@@ -3725,5 +3936,126 @@ impl Wgpu2DRenderer {
         drop(data);
         off.readback.unmap();
         Ok((summary, out))
+    }
+}
+
+#[cfg(test)]
+mod backdrop_prefix_hash_tests {
+    use super::*;
+    use crate::compositor::{DisplayList, DrawCommand};
+    use strata_style::effects::{BackdropFilter, FilterOp};
+    use strata_style::types::{BorderRadius, Color};
+
+    #[test]
+    fn prefix_hash_ignores_incremental_damage_rect() {
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(0.0, 0.0, 200.0, 150.0),
+            color: Color::rgb(20, 60, 140),
+        });
+        dl.push(DrawCommand::PushBackdropFilter {
+            bounds: Rect::new(20.0, 20.0, 80.0, 60.0),
+            radius: BorderRadius::all(8.0),
+            filter: BackdropFilter::new(vec![FilterOp::Blur(12.0)]),
+        });
+        dl.push(DrawCommand::PopBackdropFilter);
+        dl.push(DrawCommand::DrawRect {
+            bounds: Rect::new(24.0, 24.0, 12.0, 12.0),
+            color: Color::rgb(255, 80, 80),
+        });
+
+        let mut collector = crate::gpu_pipeline::UnifiedGpuCollector::new(200.0, 150.0);
+        let frame = collector.collect_hardware_frame(&dl, None);
+        let first_idx = frame
+            .items
+            .iter()
+            .position(|it| matches!(it, HardwareRenderItem::BackdropFilter { .. }))
+            .expect("backdrop filter item present");
+
+        let k_none = Wgpu2DRenderer::hash_2d_items_prefix(
+            &frame,
+            first_idx,
+            200,
+            150,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            200.0,
+            150.0,
+            Some([0.0, 0.0, 0.0, 1.0]),
+            None,
+            12.0,
+        );
+        let k_damaged = Wgpu2DRenderer::hash_2d_items_prefix(
+            &frame,
+            first_idx,
+            200,
+            150,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            200.0,
+            150.0,
+            Some([0.0, 0.0, 0.0, 1.0]),
+            Some(Rect::new(24.0, 24.0, 12.0, 12.0)),
+            12.0,
+        );
+        assert_eq!(k_none, k_damaged);
+    }
+
+    #[test]
+    fn gpu_linear_and_radial_gradients_render_non_blank_pixels() {
+        use strata_style::types::ColorStop;
+
+        let instance = wgpu::Instance::default();
+        let Ok((_adapter, device, queue)) = crate::gpu_wgpu::request_working_adapter_and_device(
+            &instance,
+            None,
+            "strata_render_gradient_test_device",
+        ) else {
+            eprintln!("Skipping GPU gradient test: no wgpu adapter available");
+            return;
+        };
+        let mut renderer = Wgpu2DRenderer::from_device(
+            Arc::new(device),
+            Arc::new(queue),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let mut dl = DisplayList::new();
+        dl.push(DrawCommand::DrawLinearGradient {
+            bounds: Rect::new(0.0, 0.0, 64.0, 32.0),
+            angle_deg: 90.0,
+            stops: vec![
+                ColorStop { color: Color::rgb(255, 0, 0), position: Some(0.0) },
+                ColorStop { color: Color::rgb(0, 0, 255), position: Some(1.0) },
+            ],
+            border_radius: BorderRadius::all(0.0),
+        });
+        dl.push(DrawCommand::DrawRadialGradient {
+            bounds: Rect::new(0.0, 32.0, 64.0, 32.0),
+            center: (0.5, 0.5),
+            stops: vec![
+                ColorStop { color: Color::rgb(0, 255, 0), position: Some(0.0) },
+                ColorStop { color: Color::rgb(0, 0, 0), position: Some(1.0) },
+            ],
+            border_radius: BorderRadius::all(0.0),
+        });
+        let mut collector = crate::gpu_pipeline::UnifiedGpuCollector::new(64.0, 64.0);
+        let (_, px) = renderer
+            .render_display_list_offscreen(
+                &mut collector,
+                &dl,
+                64,
+                64,
+                1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                true,
+            )
+            .expect("gpu gradient offscreen render");
+        let lin_l = (16 * 64 + 4) * 4;
+        let lin_r = (16 * 64 + 60) * 4;
+        let rad_c = (48 * 64 + 32) * 4;
+        let rad_e = (48 * 64 + 2) * 4;
+        assert!(px[lin_l] > 180 && px[lin_l + 2] < 80, "linear left should be red: {:?}", &px[lin_l..lin_l + 4]);
+        assert!(px[lin_r + 2] > 180 && px[lin_r] < 80, "linear right should be blue: {:?}", &px[lin_r..lin_r + 4]);
+        assert!(px[rad_c + 1] > 180, "radial center should be green: {:?}", &px[rad_c..rad_c + 4]);
+        assert!(px[rad_e + 1] < 60, "radial edge should be dark: {:?}", &px[rad_e..rad_e + 4]);
     }
 }

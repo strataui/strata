@@ -2179,20 +2179,18 @@ fn declarative_scene3d_cache_fingerprint_tracks_all_material_fields() {
         metalness: 0.2,
         emissive: Some(Color::rgba(255, 64, 0, 255)),
     });
-    let phys_a = make_scene(Material3D::Physical {
-        color: Color::rgba(180, 120, 80, 255),
-        roughness: 0.4,
-        metalness: 0.2,
-        clearcoat: 0.0,
-        transmission: 0.0,
-    });
-    let phys_b = make_scene(Material3D::Physical {
-        color: Color::rgba(180, 120, 80, 255),
-        roughness: 0.4,
-        metalness: 0.2,
-        clearcoat: 1.0,
-        transmission: 0.0,
-    });
+    let phys_a = make_scene(
+        Material3D::physical(Color::rgba(180, 120, 80, 255))
+            .with_roughness(0.4)
+            .with_metalness(0.2)
+            .with_clearcoat(0.0),
+    );
+    let phys_b = make_scene(
+        Material3D::physical(Color::rgba(180, 120, 80, 255))
+            .with_roughness(0.4)
+            .with_metalness(0.2)
+            .with_clearcoat(1.0),
+    );
     let tex_a = make_scene(Material3D::Textured(TexturedMaterial3D::new(TextureId(1))));
     let tex_b = make_scene(Material3D::Textured(
         TexturedMaterial3D::new(TextureId(1))
@@ -2846,4 +2844,556 @@ fn retained_scene_render_to_texture_bgra_swizzle_and_fallback_scene_snapshot() {
         "fallback_scene CAD box must render opaque green with transparent corners, got {:?}",
         &fb_img.rgba8[c..c + 4]
     );
+}
+
+#[test]
+fn wgpu_physical_pbr_lobes_aces_alpha_mask_uv_parallax_and_instancing_parity() {
+    use strata_render::scene3d::{
+        AlphaMode3D, Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, OffscreenRenderOptions,
+        RetainedGeoInstance, RetainedMeshAsset,
+    };
+
+    let Ok(mut renderer) = Wgpu3DRenderer::new_headless_rgba8() else {
+        return;
+    };
+    let (w, h) = (96u32, 96u32);
+    let opts = OffscreenRenderOptions::new(w, h);
+    let anchor = [0.0_f64, 0.0_f64, 0.0_f64];
+    let eye = [0.0_f64, 0.0_f64, 24.0_f64];
+    let mut cam = camera_uniforms(eye, anchor, w, h);
+    cam.background = Background3D::Solid(Color::rgba(16, 20, 28, 255));
+    cam.sun_dir = [0.35, 0.45, 0.82];
+    cam.sun_color = [1.0, 1.0, 1.0];
+    cam.ambient_color = [0.25, 0.25, 0.25];
+    cam.day_night_strength = 0.0;
+
+    let quad = Arc::new(RetainedMeshAsset {
+        id: 9501,
+        revision: 1,
+        vertices: Arc::new(vec![
+            RteTileVertex::new([-6.0, -6.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0]),
+            RteTileVertex::new([6.0, -6.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0]),
+            RteTileVertex::new([6.0, 6.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0]),
+            RteTileVertex::new([-6.0, 6.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0]),
+        ]),
+        indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+
+    // Build a smooth unit sphere (radius = 6) for curved grazing/terminator/iridescence/sheen tests.
+    let (sphere_v, sphere_i) = {
+        let rings = 20u32;
+        let segs = 32u32;
+        let r = 6.0_f32;
+        let mut verts = Vec::new();
+        let mut inds = Vec::new();
+        for ring in 0..=rings {
+            let v = ring as f32 / rings as f32;
+            let phi = v * std::f32::consts::PI;
+            let sp = phi.sin();
+            let cp = phi.cos();
+            for seg in 0..=segs {
+                let u = seg as f32 / segs as f32;
+                let theta = u * std::f32::consts::TAU;
+                let nx = sp * theta.cos();
+                let ny = cp;
+                let nz = sp * theta.sin();
+                verts.push(RteTileVertex::new([nx * r, ny * r, nz * r], [nx, ny, nz], [u, v]));
+            }
+        }
+        let stride = segs + 1;
+        for ring in 0..rings {
+            for seg in 0..segs {
+                let a = ring * stride + seg;
+                let b = a + stride;
+                inds.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        (verts, inds)
+    };
+    let sphere = Arc::new(RetainedMeshAsset {
+        id: 9502,
+        revision: 1,
+        vertices: Arc::new(sphere_v),
+        indices: Arc::new(sphere_i),
+        vertex_colors: None,
+        albedo_texture: None,
+    });
+
+    let retained = RetainedScene3D::new(cam);
+    let render_inst = |renderer: &mut Wgpu3DRenderer,
+                       mesh: &Arc<RetainedMeshAsset>,
+                       inst: RetainedGeoInstance|
+     -> Vec<u8> {
+        retained.update_geo_objects(Arc::new(vec![Arc::clone(mesh)]), Arc::new(vec![inst]));
+        retained
+            .render_to_rgba8_with_renderer(renderer, &opts)
+            .unwrap()
+            .rgba8
+    };
+    let px_at = |rgba: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let sum_rgb = |rgba: &[u8]| -> u64 {
+        rgba.chunks_exact(4)
+            .map(|p| p[0] as u64 + p[1] as u64 + p[2] as u64)
+            .sum()
+    };
+
+    let base_sphere = RetainedGeoInstance {
+        mesh_id: 9502,
+        anchor_ecef: anchor,
+        base_color: [0.18, 0.22, 0.28, 1.0],
+        roughness: 0.22,
+        metalness: 0.0,
+        ..Default::default()
+    };
+
+    // 1. Dielectric IOR & specular_factor/specular_color visibly govern GGX specular reflectance.
+    let img_ior_low = render_inst(&mut renderer, &sphere, base_sphere.clone().with_ior(1.0));
+    let img_ior_high = render_inst(&mut renderer, &sphere, base_sphere.clone().with_ior(2.4));
+    assert!(
+        sum_rgb(&img_ior_high) > sum_rgb(&img_ior_low) + 4_000,
+        "higher dielectric IOR (2.4 vs 1.0) must noticeably increase GGX specular energy"
+    );
+    let img_spec_zero = render_inst(
+        &mut renderer,
+        &sphere,
+        base_sphere.clone().with_ior(2.4).with_specular(0.0, [1.0, 1.0, 1.0]),
+    );
+    assert!(
+        sum_rgb(&img_spec_zero) < sum_rgb(&img_ior_high) - 4_000,
+        "specular_factor=0.0 must suppress dielectric specular reflectance"
+    );
+
+    // 2. HDR emission + ACES Filmic tone mapping rolls off smoothly (intensity 1.0 vs 15.0).
+    let img_em1 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.05, 0.05, 0.05, 1.0],
+            ..Default::default()
+        }
+        .with_emissive_hdr([1.0, 0.30, 0.04], 1.0),
+    );
+    let img_em15 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.05, 0.05, 0.05, 1.0],
+            ..Default::default()
+        }
+        .with_emissive_hdr([1.0, 0.30, 0.04], 15.0),
+    );
+    let c_em1 = px_at(&img_em1, w / 2, h / 2);
+    let c_em15 = px_at(&img_em15, w / 2, h / 2);
+    assert!(
+        c_em15[1] > c_em1[1] + 25 && c_em15[0] >= c_em1[0],
+        "HDR emissive (15x) must brighten smoothly under ACES Filmic (1x={c_em1:?}, 15x={c_em15:?})"
+    );
+
+    // 3. Clearcoat adds crisp specular peak over matte base and clearcoat_texture masks it.
+    let matte_sphere = RetainedGeoInstance {
+        mesh_id: 9502,
+        anchor_ecef: anchor,
+        base_color: [0.10, 0.14, 0.22, 1.0],
+        roughness: 0.92,
+        metalness: 0.0,
+        ..Default::default()
+    };
+    let img_matte = render_inst(&mut renderer, &sphere, matte_sphere.clone());
+    let img_cc = render_inst(
+        &mut renderer,
+        &sphere,
+        matte_sphere
+            .clone()
+            .with_clearcoat(1.0)
+            .with_clearcoat_roughness(0.06),
+    );
+    assert!(
+        sum_rgb(&img_cc) > sum_rgb(&img_matte) + 2_000,
+        "clearcoat=1.0 over matte base must add crisp specular reflection"
+    );
+    let zero_mask = Arc::new(RetainedTileTexture {
+        id: 9601,
+        revision: 1,
+        width: 2,
+        height: 2,
+        rgba8: Arc::new([0, 0, 0, 255].repeat(4)),
+    });
+    let img_cc_masked = render_inst(
+        &mut renderer,
+        &sphere,
+        matte_sphere
+            .clone()
+            .with_clearcoat(1.0)
+            .with_clearcoat_roughness(0.06)
+            .with_clearcoat_texture(Arc::clone(&zero_mask)),
+    );
+    assert!(
+        (sum_rgb(&img_cc_masked) as i64 - sum_rgb(&img_matte) as i64).abs() < 400,
+        "black clearcoat_texture must mask clearcoat back down to matte base"
+    );
+
+    // 4. Anisotropic GGX rotation alters stretched metallic reflection lobe.
+    let metal_sphere = RetainedGeoInstance {
+        mesh_id: 9502,
+        anchor_ecef: anchor,
+        base_color: [0.85, 0.85, 0.88, 1.0],
+        roughness: 0.35,
+        metalness: 1.0,
+        ..Default::default()
+    };
+    let img_aniso_0 = render_inst(
+        &mut renderer,
+        &sphere,
+        metal_sphere.clone().with_anisotropy(0.92, 0.0),
+    );
+    let img_aniso_90 = render_inst(
+        &mut renderer,
+        &sphere,
+        metal_sphere
+            .clone()
+            .with_anisotropy(0.92, std::f32::consts::FRAC_PI_2),
+    );
+    assert_ne!(
+        img_aniso_0, img_aniso_90,
+        "rotating anisotropic GGX tangent frame by 90 deg must visibly alter reflection lobe"
+    );
+
+    // 5. Charlie Sheen adds grazing magenta retro-reflection on matte cloth/composite sphere.
+    let img_sheen = render_inst(
+        &mut renderer,
+        &sphere,
+        matte_sphere.clone().with_sheen([0.95, 0.15, 0.90], 0.35),
+    );
+    let sheen_r: u64 = img_sheen.chunks_exact(4).map(|p| p[0] as u64).sum();
+    let matte_r: u64 = img_matte.chunks_exact(4).map(|p| p[0] as u64).sum();
+    assert!(
+        sheen_r > matte_r + 3_000,
+        "magenta Charlie sheen must noticeably lift red/magenta energy (matte_r={matte_r}, sheen_r={sheen_r})"
+    );
+
+    // 6. Transmission blends over background with Beer-Lambert tint & crisp reflections.
+    let mut cam_red_bg = cam;
+    cam_red_bg.background = Background3D::Solid(Color::rgba(220, 30, 30, 255));
+    retained.update_camera(cam_red_bg);
+    let img_opaque_glass = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.10, 0.20, 0.95, 1.0],
+            roughness: 0.08,
+            metalness: 0.0,
+            ..Default::default()
+        },
+    );
+    let img_trans_glass = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.95, 0.98, 1.0, 1.0],
+            roughness: 0.08,
+            metalness: 0.0,
+            ..Default::default()
+        }
+        .with_transmission(0.92, 1.5, [0.4, 0.95, 0.85], 2.0),
+    );
+    let c_op = px_at(&img_opaque_glass, w / 2, h / 2);
+    let c_tr = px_at(&img_trans_glass, w / 2, h / 2);
+    assert!(
+        c_tr[0] > c_op[0] + 60,
+        "transmissive glass over bright red background must transmit red background (opaque={c_op:?}, glass={c_tr:?})"
+    );
+    retained.update_camera(cam);
+
+    // 7. Subsurface scattering warms & lifts shadow terminator on a side-lit sphere.
+    let mut cam_side = cam;
+    cam_side.sun_dir = [-0.85, 0.15, -0.50]; // backlit grazing terminator
+    retained.update_camera(cam_side);
+    let img_no_sss = render_inst(&mut renderer, &sphere, matte_sphere.clone());
+    let img_sss = render_inst(
+        &mut renderer,
+        &sphere,
+        matte_sphere
+            .clone()
+            .with_subsurface(0.95, [1.0, 0.25, 0.10], 1.2),
+    );
+    let no_sss_r: u64 = img_no_sss.chunks_exact(4).map(|p| p[0] as u64).sum();
+    let sss_r: u64 = img_sss.chunks_exact(4).map(|p| p[0] as u64).sum();
+    assert!(
+        sss_r > no_sss_r + 1_500,
+        "subsurface scattering must warm & brighten backlit sphere (no_sss_r={no_sss_r}, sss_r={sss_r})"
+    );
+    retained.update_camera(cam);
+
+    // 8. Thin-film iridescence shifts RGB spectral interference across film thickness (280nm vs 520nm).
+    let img_irid_a = render_inst(
+        &mut renderer,
+        &sphere,
+        metal_sphere.clone().with_iridescence(1.0, 1.5, 280.0),
+    );
+    let img_irid_b = render_inst(
+        &mut renderer,
+        &sphere,
+        metal_sphere.clone().with_iridescence(1.0, 1.5, 520.0),
+    );
+    assert_ne!(
+        img_irid_a, img_irid_b,
+        "different thin-film thicknesses (280nm vs 520nm) must produce distinct Airy interference spectra"
+    );
+
+    // 9. AlphaMode3D::Mask discards pixels below alpha_cutoff while keeping solid cutout pixels.
+    // 2x1 texture: left texel alpha=20 (discarded), right texel alpha=240 (kept green).
+    let mask_tex = Arc::new(RetainedTileTexture {
+        id: 9602,
+        revision: 1,
+        width: 2,
+        height: 1,
+        rgba8: Arc::new(vec![
+            0, 255, 0, 20, // left: below 0.5 cutoff -> discard
+            0, 255, 0, 240, // right: above 0.5 cutoff -> keep
+        ]),
+    });
+    let img_mask = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            unlit: true,
+            ..Default::default()
+        }
+        .with_albedo_texture(mask_tex)
+        .with_alpha_mode(AlphaMode3D::Mask, 0.5),
+    );
+    let left_px = px_at(&img_mask, w / 2 - 12, h / 2);
+    let right_px = px_at(&img_mask, w / 2 + 12, h / 2);
+    assert_eq!(
+        &left_px[..3],
+        &[16, 20, 28],
+        "AlphaMode3D::Mask must discard pixels below cutoff, exposing background, got {left_px:?}"
+    );
+    assert!(
+        right_px[1] > 200,
+        "AlphaMode3D::Mask must keep pixels above cutoff opaque green, got {right_px:?}"
+    );
+
+    // 10. UV affine offset, AO strength, normal_scale, and parallax height_texture all take effect.
+    // 2x1 half-red / half-blue albedo texture.
+    let split_tex = Arc::new(RetainedTileTexture {
+        id: 9603,
+        revision: 1,
+        width: 2,
+        height: 1,
+        rgba8: Arc::new(vec![240, 20, 20, 255, 20, 20, 240, 255]),
+    });
+    let img_uv0 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            unlit: true,
+            ..Default::default()
+        }
+        .with_albedo_texture(Arc::clone(&split_tex)),
+    );
+    let img_uv_shift = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            unlit: true,
+            ..Default::default()
+        }
+        .with_albedo_texture(Arc::clone(&split_tex))
+        .with_uv_transform([0.5, 0.0], [1.0, 1.0], 0.0),
+    );
+    let p_uv0 = px_at(&img_uv0, w / 2 - 12, h / 2);
+    let p_uvs = px_at(&img_uv_shift, w / 2 - 12, h / 2);
+    assert!(
+        p_uv0[0] > 180 && p_uvs[2] > 180,
+        "uv_offset=[0.5, 0.0] must shift sampled red half to blue half (uv0={p_uv0:?}, shifted={p_uvs:?})"
+    );
+
+    // AO strength = 0.0 neutralizes dark AO map; AO strength = 1.0 darkens it.
+    let dark_ao = Arc::new(RetainedTileTexture {
+        id: 9604,
+        revision: 1,
+        width: 2,
+        height: 2,
+        rgba8: Arc::new([12, 12, 12, 255].repeat(4)),
+    });
+    let img_ao0 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.7, 0.7, 0.7, 1.0],
+            roughness: 0.7,
+            metalness: 0.0,
+            ..Default::default()
+        }
+        .with_ao_texture(Arc::clone(&dark_ao))
+        .with_ao_strength(0.0),
+    );
+    let img_ao1 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.7, 0.7, 0.7, 1.0],
+            roughness: 0.7,
+            metalness: 0.0,
+            ..Default::default()
+        }
+        .with_ao_texture(dark_ao)
+        .with_ao_strength(1.0),
+    );
+    assert!(
+        px_at(&img_ao0, w / 2, h / 2)[0] > px_at(&img_ao1, w / 2, h / 2)[0] + 15,
+        "ao_strength=1.0 must darken more than ao_strength=0.0"
+    );
+
+    // Parallax height_texture shifts UVs under angled view, and normal_scale amplifies tangent normal tilt.
+    let tilted_normal = Arc::new(RetainedTileTexture {
+        id: 9605,
+        revision: 1,
+        width: 2,
+        height: 2,
+        rgba8: Arc::new([250, 128, 160, 255].repeat(4)),
+    });
+    let height_map = Arc::new(RetainedTileTexture {
+        id: 9606,
+        revision: 1,
+        width: 2,
+        height: 2,
+        rgba8: Arc::new([20, 20, 20, 255].repeat(4)),
+    });
+    let img_n0 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.7, 0.7, 0.7, 1.0],
+            roughness: 0.6,
+            metalness: 0.0,
+            ..Default::default()
+        }
+        .with_normal_texture(Arc::clone(&tilted_normal))
+        .with_normal_scale(0.0),
+    );
+    let img_n2 = render_inst(
+        &mut renderer,
+        &quad,
+        RetainedGeoInstance {
+            mesh_id: 9501,
+            anchor_ecef: anchor,
+            base_color: [0.7, 0.7, 0.7, 1.0],
+            roughness: 0.6,
+            metalness: 0.0,
+            ..Default::default()
+        }
+        .with_normal_texture(tilted_normal)
+        .with_normal_scale(2.5)
+        .with_height_texture(height_map, 0.12),
+    );
+    assert_ne!(
+        img_n0, img_n2,
+        "normal_scale & parallax height_texture must alter surface shading cleanly"
+    );
+
+    // 11. Material3D::Physical studio preview parity & cache fingerprint sensitivity.
+    let mk_studio = |mat: Material3D| {
+        let mut s =
+            Scene3D::new().with_background(Background3D::Solid(Color::rgba(16, 20, 28, 255)));
+        s.camera = Camera3D::Perspective {
+            fov_horizontal_deg: 45.0,
+            near: 0.1,
+            far: 100.0,
+            position: [0.0, 0.0, 4.5],
+            target: [0.0, 0.0, 0.0],
+        };
+        s.lights.push(Light3D::Directional {
+            position: [0.5, 0.6, 0.8],
+            color: Color::rgba(255, 255, 255, 255),
+            intensity: 1.4,
+            cast_shadow: false,
+        });
+        s.meshes.push(Mesh3D::new(
+            Geometry3D::Sphere {
+                radius: 1.3,
+                width_segments: 24,
+                height_segments: 16,
+            },
+            mat,
+        ));
+        s
+    };
+    let s_base = mk_studio(Material3D::physical(Color::rgba(200, 200, 210, 255)));
+    let s_ext = mk_studio(
+        Material3D::physical(Color::rgba(200, 200, 210, 255))
+            .with_ior(2.1)
+            .with_clearcoat(0.9)
+            .with_clearcoat_roughness(0.08)
+            .with_anisotropy(0.7, 0.4)
+            .with_sheen([0.8, 0.3, 0.9], 0.4)
+            .with_iridescence(0.85, 1.4, 480.0)
+            .with_subsurface(0.3, [1.0, 0.4, 0.2], 0.6)
+            .with_emissive_hdr([0.2, 0.6, 1.0], 2.5),
+    );
+    assert_ne!(
+        s_base.cache_fingerprint(),
+        s_ext.cache_fingerprint(),
+        "extended Material3D::Physical fields must contribute to Scene3D::cache_fingerprint"
+    );
+    let fb_px_base = renderer.render_offscreen(&s_base, w, h, true, true).unwrap();
+    let fb_px_ext = renderer.render_offscreen(&s_ext, w, h, true, true).unwrap();
+    assert_ne!(
+        fb_px_base, fb_px_ext,
+        "Scene3D Material3D::Physical preview must forward extended PBR fields to the GPU shader"
+    );
+
+    // 12. Batched instancing: 32 instances with distinct PBR scalars share 1 mesh with 0 extra textures.
+    let batch_insts: Vec<RetainedGeoInstance> = (0..32)
+        .map(|i| {
+            let t = i as f32 / 31.0;
+            RetainedGeoInstance {
+                mesh_id: 9502,
+                anchor_ecef: [((i % 8) as f64 - 3.5) * 2.2, ((i / 8) as f64 - 1.5) * 2.2, 0.0],
+                model_cols: [[0.14, 0.0, 0.0], [0.0, 0.14, 0.0], [0.0, 0.0, 0.14]],
+                base_color: [0.2 + 0.7 * t, 0.4, 0.9 - 0.6 * t, 1.0],
+                roughness: 0.08 + 0.85 * t,
+                metalness: t,
+                ..Default::default()
+            }
+            .with_ior(1.1 + 1.3 * t)
+            .with_clearcoat(t)
+            .with_clearcoat_roughness(0.05 + 0.4 * t)
+            .with_anisotropy(-0.8 + 1.6 * t, t * 1.5)
+            .with_sheen([t, 0.2, 1.0 - t], 0.3 + 0.5 * t)
+            .with_iridescence(t, 1.3 + 0.5 * t, 200.0 + 700.0 * t)
+        })
+        .collect();
+    retained.update_geo_objects(Arc::new(vec![Arc::clone(&sphere)]), Arc::new(batch_insts));
+    let batch_img = retained
+        .render_to_rgba8_with_renderer(&mut renderer, &opts)
+        .unwrap();
+    assert_eq!(batch_img.rgba8.len(), (w * h * 4) as usize);
 }

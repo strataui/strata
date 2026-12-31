@@ -319,8 +319,9 @@ impl MeasureCacheEntry {
 /// Cleared whenever this node or any descendant is invalidated, eliminating full-tree text shaping
 /// and intrinsic min/max re-traversal on unchanged reconciled subtrees across frames.
 pub struct IntrinsicCacheCell {
-    keys: [std::sync::atomic::AtomicU64; 2],
-    vals: [std::sync::atomic::AtomicU64; 2],
+    keys: [std::sync::atomic::AtomicU64; 4],
+    vals: [std::sync::atomic::AtomicU64; 4],
+    next_evict: std::sync::atomic::AtomicU8,
 }
 
 impl IntrinsicCacheCell {
@@ -330,71 +331,108 @@ impl IntrinsicCacheCell {
             keys: [
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
             ],
             vals: [
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
             ],
+            next_evict: std::sync::atomic::AtomicU8::new(1),
         }
     }
 
     #[inline]
-    fn encode_key(parent_size: Option<f32>) -> (usize, u64) {
+    fn encode_key(parent_size: Option<f32>) -> u64 {
         match parent_size {
-            None => (0, 1),
-            Some(w) => (1, 2u64.wrapping_add(w.to_bits() as u64)),
+            None => 1,
+            Some(w) => 2u64.wrapping_add(w.to_bits() as u64),
         }
     }
 
     #[inline]
     pub fn get(&self, parent_size: Option<f32>) -> Option<crate::intrinsic::MinMaxSizes> {
-        let (slot, expected_key) = Self::encode_key(parent_size);
-        let k = self.keys[slot].load(std::sync::atomic::Ordering::Relaxed);
-        if k == expected_key {
-            let v = self.vals[slot].load(std::sync::atomic::Ordering::Relaxed);
-            let min_c = f32::from_bits(v as u32);
-            let max_c = f32::from_bits((v >> 32) as u32);
-            Some(crate::intrinsic::MinMaxSizes::new(min_c, max_c))
-        } else {
-            None
+        let expected_key = Self::encode_key(parent_size);
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        if parent_size.is_none() {
+            if self.keys[0].load(ord) == expected_key {
+                let v = self.vals[0].load(ord);
+                return Some(crate::intrinsic::MinMaxSizes::new(
+                    f32::from_bits(v as u32),
+                    f32::from_bits((v >> 32) as u32),
+                ));
+            }
+            return None;
         }
+        for slot in 1..4 {
+            if self.keys[slot].load(ord) == expected_key {
+                let v = self.vals[slot].load(ord);
+                return Some(crate::intrinsic::MinMaxSizes::new(
+                    f32::from_bits(v as u32),
+                    f32::from_bits((v >> 32) as u32),
+                ));
+            }
+        }
+        None
     }
 
     #[inline]
     pub fn set(&self, parent_size: Option<f32>, sizes: crate::intrinsic::MinMaxSizes) {
-        let (slot, key) = Self::encode_key(parent_size);
+        let key = Self::encode_key(parent_size);
         let packed =
             (sizes.min_content.to_bits() as u64) | ((sizes.max_content.to_bits() as u64) << 32);
-        self.vals[slot].store(packed, std::sync::atomic::Ordering::Relaxed);
-        self.keys[slot].store(key, std::sync::atomic::Ordering::Relaxed);
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        if parent_size.is_none() {
+            self.vals[0].store(packed, ord);
+            self.keys[0].store(key, ord);
+            return;
+        }
+        // Update matching slot or fill first empty slot in 1..4.
+        for slot in 1..4 {
+            let k = self.keys[slot].load(ord);
+            if k == key || k == 0 {
+                self.vals[slot].store(packed, ord);
+                self.keys[slot].store(key, ord);
+                return;
+            }
+        }
+        // Round-robin eviction across slots 1..4.
+        let cur = self.next_evict.load(ord);
+        let slot = (1 + ((cur.saturating_sub(1)) % 3)) as usize;
+        self.next_evict.store(1 + ((slot as u8) % 3), ord);
+        self.vals[slot].store(packed, ord);
+        self.keys[slot].store(key, ord);
     }
 
     #[inline]
     pub fn clear(&self) {
-        self.keys[0].store(0, std::sync::atomic::Ordering::Relaxed);
-        self.keys[1].store(0, std::sync::atomic::Ordering::Relaxed);
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        for slot in 0..4 {
+            self.keys[slot].store(0, ord);
+        }
+        self.next_evict.store(1, ord);
     }
 }
 
 impl Clone for IntrinsicCacheCell {
     fn clone(&self) -> Self {
+        let ord = std::sync::atomic::Ordering::Relaxed;
         Self {
             keys: [
-                std::sync::atomic::AtomicU64::new(
-                    self.keys[0].load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                std::sync::atomic::AtomicU64::new(
-                    self.keys[1].load(std::sync::atomic::Ordering::Relaxed),
-                ),
+                std::sync::atomic::AtomicU64::new(self.keys[0].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.keys[1].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.keys[2].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.keys[3].load(ord)),
             ],
             vals: [
-                std::sync::atomic::AtomicU64::new(
-                    self.vals[0].load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                std::sync::atomic::AtomicU64::new(
-                    self.vals[1].load(std::sync::atomic::Ordering::Relaxed),
-                ),
+                std::sync::atomic::AtomicU64::new(self.vals[0].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.vals[1].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.vals[2].load(ord)),
+                std::sync::atomic::AtomicU64::new(self.vals[3].load(ord)),
             ],
+            next_evict: std::sync::atomic::AtomicU8::new(self.next_evict.load(ord)),
         }
     }
 }
@@ -1104,6 +1142,36 @@ pub const SUBTREE_HAS_HEIGHT_DEP_DESCENDANT: u8 = 1 << 4;
 /// Bitmask flag indicating this node or any descendant uses viewport-relative units (`vw`/`vh`/`calc`).
 pub const SUBTREE_HAS_VIEWPORT_UNITS: u8 = 1 << 5;
 
+/// Precomputed per-node interaction and style-capability bitflags stored on
+/// [`LayoutNode::interaction_flags`]. Populated during layout tree construction and style
+/// reconciliation so `MouseMove`, hover transitions, cursor resolution, and per-node display-list
+/// slot recording run in O(1) without re-tokenizing class strings or scanning stylesheets.
+pub const NODE_INTERACTION_FLAGS_VALID: u16 = 1 << 0;
+/// Node has visual `:hover` styles (Tailwind `hover:*` or matching stylesheet `:hover` rule).
+pub const NODE_HAS_HOVER_EFFECT: u16 = 1 << 1;
+/// Node has `:hover` styles that can affect layout geometry (width, height, padding, margin, etc.).
+pub const NODE_HOVER_AFFECTS_LAYOUT: u16 = 1 << 2;
+/// Node has visual `:active` styles (Tailwind `active:*` or matching stylesheet `:active` rule).
+pub const NODE_HAS_ACTIVE_EFFECT: u16 = 1 << 3;
+/// Node carries a Tailwind `group` or `group/<name>` marker class.
+pub const NODE_HAS_GROUP_MARKER: u16 = 1 << 4;
+/// Node or one of its descendants uses `group-hover:*` / `group-active:*` utilities.
+pub const NODE_HAS_GROUP_HOVER_DESCENDANT: u16 = 1 << 5;
+/// Node has a direct hover boundary listener (`onmouseenter` / `onmouseleave`).
+pub const NODE_HAS_HOVER_BOUNDARY_LISTENER: u16 = 1 << 6;
+/// Node has a bubbling hover listener (`onmouseover` / `onmouseout`).
+pub const NODE_HAS_BUBBLING_HOVER_LISTENER: u16 = 1 << 7;
+/// Node has a pointer or mouse move listener (`onmousemove` / `onpointermove`).
+pub const NODE_HAS_POINTER_MOVE_LISTENER: u16 = 1 << 8;
+/// Node has a click/pointer/wheel/key activation listener.
+pub const NODE_HAS_CLICK_LISTENER: u16 = 1 << 9;
+/// Node is marked as a portal backdrop (`data-strata-portal-backdrop`).
+pub const NODE_IS_PORTAL_BACKDROP: u16 = 1 << 10;
+/// Node declares CSS transitions or animations in its computed style.
+pub const NODE_HAS_TRANSITION_OR_ANIM: u16 = 1 << 11;
+/// Node itself carries Tailwind `group-hover:*` or `group-active:*` utilities.
+pub const NODE_SELF_GROUP_HOVER: u16 = 1 << 12;
+
 /// A node participating in the layout tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutNode {
@@ -1151,6 +1219,8 @@ pub struct LayoutNode {
     pub portal_anchor: Option<Box<PortalAnchorSpec>>,
     /// Bitflags summarizing descendants (`SUBTREE_HAS_*`, `SUBTREE_META_VALID`).
     pub subtree_hit_flags: u8,
+    /// Precomputed per-node interaction/hover/listener flags (`NODE_*`).
+    pub interaction_flags: u16,
     /// Conservative axis-aligned bounding box covering this node and in-flow descendants.
     pub subtree_bounds: Rect,
     /// Expanded border-box width locked during collapse/expand transitions so children avoid 0px squeeze.
@@ -1188,6 +1258,7 @@ impl LayoutNode {
             is_top_layer: false,
             portal_anchor: None,
             subtree_hit_flags: 0,
+            interaction_flags: 0,
             subtree_bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
             transition_layout_width_px: None,
             transition_layout_height_px: None,
@@ -2478,6 +2549,190 @@ impl LayoutNode {
         best_boundary_len.map(|len| &path[..len])
     }
 
+    /// Searches along `path` for the nearest non-root size-invariant layout boundary whose outer
+    /// border box cannot change when descendants inside it mutate (R5 dirty-subtree layout).
+    ///
+    /// Includes all [`Self::is_isolated_relayout_root`] nodes plus clipped/scrollable in-flow
+    /// containers (`overflow_x != Visible && overflow_y != Visible`, or `overflow_y != Visible`
+    /// inside an x-clipping ancestor) whose width and height are strictly determined by definite
+    /// styles or definite ancestor bounds (e.g. `flex-1 min-h-0 overflow-y-auto`, fixed-width
+    /// sidebars, docked panes, and bounded modal bodies).
+    pub fn find_size_invariant_layout_boundary_path<'a>(
+        &self,
+        path: &'a [usize],
+    ) -> Option<&'a [usize]> {
+        use strata_style::types::{
+            AlignItems, AlignSelf, Dimension, Display, FlexDirection, Float, Overflow, Position,
+        };
+
+        #[inline]
+        fn is_definite_dim(dim: Dimension, parent_def: bool) -> bool {
+            match dim {
+                Dimension::Px(_)
+                | Dimension::Vw(_)
+                | Dimension::Vh(_)
+                | Dimension::Rem(_)
+                | Dimension::Em(_) => true,
+                Dimension::Percent(_) | Dimension::Calc(_) => parent_def,
+                Dimension::Auto
+                | Dimension::MinContent
+                | Dimension::MaxContent
+                | Dimension::FitContent(_) => false,
+            }
+        }
+
+        let mut best_boundary_len = None;
+        let mut curr = self;
+        let mut parent_w_def = self.geometry.border_box.width > 0.0;
+        let mut parent_h_def = self.geometry.border_box.height > 0.0;
+        let mut anc_scrolls_x = matches!(self.style.overflow_x, Overflow::Auto | Overflow::Scroll);
+        let mut anc_scrolls_y = matches!(self.style.overflow_y, Overflow::Auto | Overflow::Scroll);
+
+        for (i, &child_idx) in path.iter().enumerate() {
+            let Some(child) = curr.children.get(child_idx) else {
+                break;
+            };
+            if child.style.display == Display::None {
+                break;
+            }
+            let pos = child.style.position;
+            let in_flow = matches!(pos, Position::Static | Position::Relative | Position::Sticky)
+                && child.style.float == Float::None;
+
+            let self_clips_x = child.style.overflow_x != Overflow::Visible;
+            let self_clips_y = child.style.overflow_y != Overflow::Visible;
+            let self_clips_any = self_clips_x || self_clips_y;
+
+            let child_w_def = if is_definite_dim(child.style.width, parent_w_def) {
+                true
+            } else if pos == Position::Fixed
+                && !matches!(child.style.insets.left, Dimension::Auto)
+                && !matches!(child.style.insets.right, Dimension::Auto)
+            {
+                true
+            } else if pos == Position::Absolute
+                && parent_w_def
+                && !matches!(child.style.insets.left, Dimension::Auto)
+                && !matches!(child.style.insets.right, Dimension::Auto)
+            {
+                true
+            } else if in_flow && parent_w_def && child.style.width == Dimension::Auto {
+                let block_fill = curr.style.display == Display::Block
+                    && matches!(
+                        child.style.display,
+                        Display::Block | Display::Flex | Display::Grid | Display::Table
+                    );
+                let flex_col_stretch = matches!(
+                    curr.style.display,
+                    Display::Flex | Display::InlineFlex
+                ) && matches!(
+                    curr.style.flex_direction,
+                    FlexDirection::Column | FlexDirection::ColumnReverse
+                ) && (child.style.align_self == AlignSelf::Stretch
+                    || (child.style.align_self == AlignSelf::Auto
+                        && curr.style.align_items == AlignItems::Stretch))
+                    && (self_clips_any
+                        || matches!(child.style.min_width, Dimension::Px(v) if v <= 0.0));
+                let flex_row_grow = matches!(
+                    curr.style.display,
+                    Display::Flex | Display::InlineFlex
+                ) && matches!(
+                    curr.style.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                ) && child.style.flex_grow > 0.0
+                    && is_definite_dim(child.style.flex_basis, parent_w_def)
+                    && (self_clips_any
+                        || matches!(child.style.min_width, Dimension::Px(v) if v <= 0.0));
+                block_fill || flex_col_stretch || flex_row_grow
+            } else {
+                false
+            };
+
+            let child_h_def = if is_definite_dim(child.style.height, parent_h_def) {
+                true
+            } else if pos == Position::Fixed
+                && !matches!(child.style.insets.top, Dimension::Auto)
+                && !matches!(child.style.insets.bottom, Dimension::Auto)
+            {
+                true
+            } else if pos == Position::Absolute
+                && parent_h_def
+                && !matches!(child.style.insets.top, Dimension::Auto)
+                && !matches!(child.style.insets.bottom, Dimension::Auto)
+            {
+                true
+            } else if in_flow && parent_h_def && child.style.height == Dimension::Auto {
+                let flex_row_stretch = matches!(
+                    curr.style.display,
+                    Display::Flex | Display::InlineFlex
+                ) && matches!(
+                    curr.style.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                ) && (child.style.align_self == AlignSelf::Stretch
+                    || (child.style.align_self == AlignSelf::Auto
+                        && curr.style.align_items == AlignItems::Stretch))
+                    && (self_clips_any
+                        || matches!(child.style.min_height, Dimension::Px(v) if v <= 0.0));
+                let flex_col_grow = matches!(
+                    curr.style.display,
+                    Display::Flex | Display::InlineFlex
+                ) && matches!(
+                    curr.style.flex_direction,
+                    FlexDirection::Column | FlexDirection::ColumnReverse
+                ) && child.style.flex_grow > 0.0
+                    && is_definite_dim(child.style.flex_basis, parent_h_def)
+                    && (self_clips_any
+                        || matches!(child.style.min_height, Dimension::Px(v) if v <= 0.0));
+                flex_row_stretch || flex_col_grow
+            } else {
+                false
+            };
+
+            let isolated_overflow = (self_clips_x && self_clips_y)
+                || (self_clips_y && !anc_scrolls_x)
+                || (self_clips_x && !anc_scrolls_y);
+
+            let is_size_invariant = !child.is_top_layer
+                && (child.is_isolated_relayout_root()
+                    || (child_w_def
+                        && child_h_def
+                        && isolated_overflow
+                        && child.geometry.border_box.width > 0.0
+                        && child.geometry.border_box.height > 0.0
+                        && child.style.aspect_ratio.is_none()
+                        && child.transition_layout_width_px.is_none()
+                        && child.transition_layout_height_px.is_none()));
+
+            if is_size_invariant {
+                best_boundary_len = Some(i + 1);
+            }
+
+            curr = child;
+            parent_w_def = child_w_def;
+            parent_h_def = child_h_def;
+            anc_scrolls_x = match child.style.overflow_x {
+                Overflow::Auto | Overflow::Scroll => true,
+                Overflow::Hidden => false,
+                Overflow::Visible => anc_scrolls_x,
+            };
+            anc_scrolls_y = match child.style.overflow_y {
+                Overflow::Auto | Overflow::Scroll => true,
+                Overflow::Hidden => false,
+                Overflow::Visible => anc_scrolls_y,
+            };
+        }
+
+        best_boundary_len.map(|len| &path[..len])
+    }
+
+    /// Returns `true` when `boundary_path` itself terminates at a valid size-invariant layout
+    /// boundary (either [`Self::is_isolated_relayout_root`] or a clipped/scrollable container
+    /// whose outer dimensions are fixed by definite styles / ancestors).
+    pub fn is_size_invariant_boundary_at_path(&self, boundary_path: &[usize]) -> bool {
+        !boundary_path.is_empty()
+            && self.find_size_invariant_layout_boundary_path(boundary_path) == Some(boundary_path)
+    }
+
     /// Invalidates self caches strictly from `boundary_path` down to `descendant_path`,
     /// preserving layout caches on the root and all ancestors above `boundary_path`.
     pub fn invalidate_ancestors_within(
@@ -2567,7 +2822,9 @@ impl LayoutNode {
             let Some(target) = curr.children.get(last_idx) else {
                 return false;
             };
-            if !target.is_isolated_relayout_root() {
+            if !target.is_isolated_relayout_root()
+                && !self.is_size_invariant_boundary_at_path(boundary_path)
+            {
                 return false;
             }
             if target.style.position == Position::Fixed
@@ -2863,5 +3120,43 @@ impl Drop for LayoutNode {
         // during deallocation of deeply nested trees (e.g. 10,000+ levels).
         let stack = std::mem::take(&mut self.children);
         drop_layout_children_iterative(stack);
+    }
+}
+
+#[cfg(test)]
+mod intrinsic_cache_tests {
+    use super::*;
+    use crate::intrinsic::MinMaxSizes;
+
+    #[test]
+    fn intrinsic_cache_holds_none_and_three_distinct_widths_without_thrashing() {
+        let cell = IntrinsicCacheCell::empty();
+        let s0 = MinMaxSizes::new(10.0, 20.0);
+        let s1 = MinMaxSizes::new(30.0, 40.0);
+        let s2 = MinMaxSizes::new(50.0, 60.0);
+        let s3 = MinMaxSizes::new(70.0, 80.0);
+
+        cell.set(None, s0);
+        cell.set(Some(100.0), s1);
+        cell.set(Some(200.0), s2);
+        cell.set(Some(300.0), s3);
+
+        assert_eq!(cell.get(None), Some(s0));
+        assert_eq!(cell.get(Some(100.0)), Some(s1));
+        assert_eq!(cell.get(Some(200.0)), Some(s2));
+        assert_eq!(cell.get(Some(300.0)), Some(s3));
+
+        // 4th distinct width evicts oldest slot (100.0) while preserving None and other two widths.
+        let s4 = MinMaxSizes::new(90.0, 100.0);
+        cell.set(Some(400.0), s4);
+        assert_eq!(cell.get(None), Some(s0));
+        assert_eq!(cell.get(Some(100.0)), None);
+        assert_eq!(cell.get(Some(200.0)), Some(s2));
+        assert_eq!(cell.get(Some(300.0)), Some(s3));
+        assert_eq!(cell.get(Some(400.0)), Some(s4));
+
+        cell.clear();
+        assert_eq!(cell.get(None), None);
+        assert_eq!(cell.get(Some(400.0)), None);
     }
 }

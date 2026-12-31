@@ -498,22 +498,181 @@ pub const TOFU_GLYPH: [u8; 16] = [
     0x00, 0x00, 0x7e, 0x42, 0x42, 0x5a, 0x5a, 0x42, 0x5a, 0x5a, 0x42, 0x42, 0x7e, 0x00, 0x00, 0x00,
 ];
 
-/// Maps common typographical Unicode characters to their visual ASCII approximations.
+/// Dedicated 8x16 bitmaps for common engineering, typography, and UI glyphs (Latin-1 / arrows / chevrons).
+pub const GLYPH_DEGREE: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x30, 0x48, 0x48, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_SUP2: [u8; 16] = [
+    0x00, 0x00, 0x30, 0x48, 0x08, 0x10, 0x20, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_SUP3: [u8; 16] = [
+    0x00, 0x00, 0x70, 0x08, 0x30, 0x08, 0x08, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_MIDDOT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_EM_DASH: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_EN_DASH: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_PLUS_MINUS: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x10, 0x7c, 0x10, 0x10, 0x00, 0x7c, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_MULTIPLY: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0x24, 0x18, 0x24, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_DIVIDE: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x10, 0x00, 0x7c, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_MICRO: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0x44, 0x44, 0x44, 0x44, 0x7c, 0x40, 0x40, 0x40, 0x00, 0x00,
+];
+pub const GLYPH_BULLET: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x7c, 0x7c, 0x7c, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ELLIPSIS: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x92, 0x92, 0x00, 0x00,
+];
+pub const GLYPH_CHEVRON_RIGHT_SM: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x60, 0x70, 0x78, 0x70, 0x60, 0x40, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_CHEVRON_DOWN_SM: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x7c, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_TRI_RIGHT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x40, 0x60, 0x70, 0x78, 0x7c, 0x78, 0x70, 0x60, 0x40, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_TRI_DOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x7c, 0x7c, 0x38, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ANGLE_LEFT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x20, 0x40, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ANGLE_RIGHT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x20, 0x10, 0x20, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ARROW_RIGHT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x04, 0x7e, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ARROW_LEFT: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x40, 0xfc, 0x40, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ARROW_UP: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x10, 0x38, 0x54, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_ARROW_DOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x54, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_CHECK: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x08, 0x10, 0x90, 0x60, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_DIAG_ERROR_X: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0x66, 0x3c, 0x18, 0x3c, 0x66, 0x42, 0x00, 0x00, 0x00, 0x00,
+];
+pub const GLYPH_DIAG_WARN_TRI: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x2c, 0x24, 0x46, 0x42, 0x7e, 0xff, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Compile-time lookup table of inked `(min_col, max_col)` ranges for printable ASCII `32..=126`.
+const ASCII_INK_RANGES: [Option<(u8, u8)>; 95] = {
+    let mut lut = [None; 95];
+    let mut idx = 0usize;
+    while idx < 95 {
+        let glyph = FONT_8X16[idx];
+        let mut mask = 0u8;
+        let mut r = 0usize;
+        while r < 16 {
+            mask |= glyph[r];
+            r += 1;
+        }
+        if mask != 0 {
+            lut[idx] = Some((mask.leading_zeros() as u8, 7 - mask.trailing_zeros() as u8));
+        }
+        idx += 1;
+    }
+    lut
+};
+
+/// Returns the horizontal inked column range `(min_col, max_col)` within an 8x16 glyph bitmap,
+/// or `None` for empty glyphs (e.g. space).
+#[inline]
+pub fn glyph_ink_x_range(glyph: &[u8; 16]) -> Option<(u8, u8)> {
+    let mut mask = 0u8;
+    for &row in glyph {
+        mask |= row;
+    }
+    if mask == 0 {
+        return None;
+    }
+    let min_col = mask.leading_zeros() as u8;
+    let max_col = 7 - mask.trailing_zeros() as u8;
+    Some((min_col, max_col))
+}
+
+/// Fast O(1) inked column range lookup using `ASCII_INK_RANGES` for printable ASCII characters.
+#[inline]
+pub fn glyph_ink_x_range_for_char(ch: char) -> Option<(u8, u8)> {
+    let code = ch as u32;
+    if (32..=126).contains(&code) {
+        ASCII_INK_RANGES[(code - 32) as usize]
+    } else {
+        glyph_ink_x_range(get_glyph_or_fallback(ch))
+    }
+}
+
+/// Computes a proportional horizontal advance in pixels for `ch` at `scale = font_size / 16.0`.
+#[inline]
+pub fn proportional_glyph_advance(ch: char, scale: f32) -> f32 {
+    match ch {
+        ' ' | '\u{00A0}' => 4.2 * scale,
+        '\u{2014}' => 8.5 * scale,
+        '\u{2013}' => 7.0 * scale,
+        _ => match glyph_ink_x_range_for_char(ch) {
+            Some((min_c, max_c)) => {
+                let ink_w = (max_c - min_c + 1) as f32;
+                (ink_w + 1.5).clamp(2.5, 8.5) * scale
+            }
+            None => 4.2 * scale,
+        },
+    }
+}
+
+/// Maps common typographical and engineering Unicode characters to dedicated 8x16 bitmaps or ASCII equivalents.
 pub fn map_common_unicode(c: char) -> Option<&'static [u8; 16]> {
     match c {
         '\u{00A0}' => get_glyph(' '), // Non-breaking space
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => get_glyph('\''), // Single curly quotes
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => get_glyph('"'), // Double curly quotes
-        '\u{2013}' | '\u{2014}' | '\u{2212}' => get_glyph('-'), // En-dash, Em-dash, Minus sign
-        '\u{2026}' => get_glyph('.'), // Horizontal ellipsis
-        '\u{2022}' => get_glyph('*'), // Bullet
-        '\u{00B7}' => get_glyph('.'), // Middle dot
-        '\u{00AB}' => get_glyph('<'), // Left-pointing double angle quotation mark
-        '\u{00BB}' => get_glyph('>'), // Right-pointing double angle quotation mark
-        '\u{00D7}' => get_glyph('x'), // Multiplication sign
-        '\u{00F7}' => get_glyph('/'), // Division sign
-        '\u{00B1}' => get_glyph('+'), // Plus-minus sign
-        '\u{00B0}' => get_glyph('o'), // Degree sign
+        '\u{00B0}' => Some(&GLYPH_DEGREE),
+        '\u{00B1}' => Some(&GLYPH_PLUS_MINUS),
+        '\u{00B2}' => Some(&GLYPH_SUP2),
+        '\u{00B3}' => Some(&GLYPH_SUP3),
+        '\u{00B5}' => Some(&GLYPH_MICRO),
+        '\u{00B7}' => Some(&GLYPH_MIDDOT),
+        '\u{00D7}' => Some(&GLYPH_MULTIPLY),
+        '\u{00F7}' => Some(&GLYPH_DIVIDE),
+        '\u{2013}' => Some(&GLYPH_EN_DASH),
+        '\u{2014}' => Some(&GLYPH_EM_DASH),
+        '\u{2212}' => Some(&GLYPH_EN_DASH), // Minus sign
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => get_glyph('\''),
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => get_glyph('"'),
+        '\u{2022}' => Some(&GLYPH_BULLET),
+        '\u{2026}' => Some(&GLYPH_ELLIPSIS),
+        '\u{2039}' => Some(&GLYPH_ANGLE_LEFT),
+        '\u{203A}' => Some(&GLYPH_ANGLE_RIGHT),
+        '\u{00AB}' => get_glyph('<'),
+        '\u{00BB}' => get_glyph('>'),
+        '\u{25B8}' => Some(&GLYPH_CHEVRON_RIGHT_SM),
+        '\u{25BE}' => Some(&GLYPH_CHEVRON_DOWN_SM),
+        '\u{25B6}' => Some(&GLYPH_TRI_RIGHT),
+        '\u{25BC}' => Some(&GLYPH_TRI_DOWN),
+        '\u{2190}' => Some(&GLYPH_ARROW_LEFT),
+        '\u{2191}' => Some(&GLYPH_ARROW_UP),
+        '\u{2192}' => Some(&GLYPH_ARROW_RIGHT),
+        '\u{2193}' => Some(&GLYPH_ARROW_DOWN),
+        '\u{2713}' | '\u{2714}' => Some(&GLYPH_CHECK),
+        '\u{2715}' | '\u{2716}' => Some(&GLYPH_DIAG_ERROR_X),
+        '\u{25B2}' | '\u{25B4}' => Some(&GLYPH_DIAG_WARN_TRI),
         _ => None,
     }
 }
@@ -741,5 +900,29 @@ impl FontFallbackChain {
     /// Resolves whether a character is natively printable or mapped by the fallback table.
     pub fn can_render(&self, c: char) -> bool {
         get_glyph(c).is_some() || map_common_unicode(c).is_some()
+    }
+}
+
+#[cfg(test)]
+mod font_metrics_and_glyph_tests {
+    use super::*;
+
+    #[test]
+    fn proportional_advance_distinguishes_narrow_and_wide_glyphs() {
+        let i_adv = proportional_glyph_advance('i', 1.0);
+        let w_adv = proportional_glyph_advance('W', 1.0);
+        assert!(i_adv < w_adv, "expected 'i' ({i_adv}) narrower than 'W' ({w_adv})");
+    }
+
+    #[test]
+    fn engineering_and_chevron_glyphs_are_non_tofu_and_distinct() {
+        let chars = ['°', '²', '·', '—', '▸', '▾', '✕', '▲'];
+        let mut seen = Vec::new();
+        for ch in chars {
+            let g = get_glyph_or_fallback(ch);
+            assert_ne!(g, &TOFU_GLYPH, "glyph for {ch:?} must not fall back to tofu");
+            assert!(!seen.contains(&g), "glyph for {ch:?} must be distinct");
+            seen.push(g);
+        }
     }
 }
