@@ -444,6 +444,15 @@ impl Wgpu3DRenderer {
         }
     }
 
+    /// Releases a reserved timestamp slot that was never mapped or submitted.
+    pub fn release_timestamp_slot(&mut self, slot: Option<usize>) {
+        if let (Some(slot_idx), Some(ref mut profiler)) =
+            (slot, self.timestamp_profiler.as_mut())
+        {
+            profiler.release_slot(slot_idx);
+        }
+    }
+
     /// Total GPU buffer, texture atlas, and render-target memory allocated by this 3D renderer.
     pub fn gpu_memory_bytes(&self) -> u64 {
         let mut bytes = self.camera_buffer.size()

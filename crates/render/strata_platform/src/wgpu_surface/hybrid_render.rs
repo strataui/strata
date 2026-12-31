@@ -452,16 +452,20 @@ impl WgpuWindowPresenter {
                         // Flush only if a prior Viewport3D already wrote to Wgpu3DRenderer's shared
                         // camera/instance uniform buffers in this encoder.
                         if recorded_3d_in_encoder {
-                            if overlay_ts_written {
+                            if overlay_ts_written && overlay_ts_slot != pending_ts_slot {
                                 if let Some(oslot) = overlay_ts_slot {
                                     self.renderer
                                         .resolve_overlay_timestamp_slot(&mut encoder, oslot);
                                 }
                             }
                             self.renderer_2d.queue().submit(Some(encoder.finish()));
-                            self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                            let finished_3d = pending_ts_slot.take();
+                            self.renderer.finish_timestamp_slot(finished_3d);
                             if overlay_ts_written {
-                                self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+                                let finished_ov = overlay_ts_slot.take();
+                                if finished_ov != finished_3d {
+                                    self.renderer.finish_timestamp_slot(finished_ov);
+                                }
                                 overlay_ts_written = false;
                             }
                             submit_count += 1;
@@ -522,16 +526,20 @@ impl WgpuWindowPresenter {
                 }
                 HardwareRenderItem::GpuSurface { bounds, callback } => {
                     if has_drawn {
-                        if overlay_ts_written {
+                        if overlay_ts_written && overlay_ts_slot != pending_ts_slot {
                             if let Some(oslot) = overlay_ts_slot {
                                 self.renderer
                                     .resolve_overlay_timestamp_slot(&mut encoder, oslot);
                             }
                         }
                         self.renderer_2d.queue().submit(Some(encoder.finish()));
-                        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
+                        let finished_3d = pending_ts_slot.take();
+                        self.renderer.finish_timestamp_slot(finished_3d);
                         if overlay_ts_written {
-                            self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+                            let finished_ov = overlay_ts_slot.take();
+                            if finished_ov != finished_3d {
+                                self.renderer.finish_timestamp_slot(finished_ov);
+                            }
                             overlay_ts_written = false;
                         }
                         submit_count += 1;
@@ -705,16 +713,20 @@ impl WgpuWindowPresenter {
             }
         }
 
-        if overlay_ts_written {
+        if overlay_ts_written && overlay_ts_slot != pending_ts_slot {
             if let Some(oslot) = overlay_ts_slot {
                 self.renderer
                     .resolve_overlay_timestamp_slot(&mut encoder, oslot);
             }
         }
         self.renderer_2d.queue().submit(Some(encoder.finish()));
-        self.renderer.finish_timestamp_slot(pending_ts_slot.take());
-        if overlay_ts_written {
-            self.renderer.finish_timestamp_slot(overlay_ts_slot.take());
+        let finished_3d = pending_ts_slot.take();
+        self.renderer.finish_timestamp_slot(finished_3d);
+        let ov_slot = overlay_ts_slot.take();
+        if overlay_ts_written && ov_slot != finished_3d {
+            self.renderer.finish_timestamp_slot(ov_slot);
+        } else if ov_slot.is_some() && ov_slot != finished_3d {
+            self.renderer.release_timestamp_slot(ov_slot);
         }
         submit_count += 1;
         self.renderer_2d.set_last_frame_submit_count(submit_count);

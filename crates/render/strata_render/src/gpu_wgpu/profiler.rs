@@ -15,7 +15,7 @@ pub struct GpuPassTimings {
     pub total_3d_gpu_us: u32,
 }
 
-const GPU_TS_SLOTS: usize = 3;
+const GPU_TS_SLOTS: usize = 6;
 const GPU_TS_QUERY_COUNT: u32 = 6; // [0..2]=shadow, [2..4]=main 3D, [4..6]=overlay/blit
 const GPU_TS_RESOLVE_STRIDE: u64 = 256; // WebGPU QUERY_RESOLVE_BUFFER_ALIGNMENT
 
@@ -25,6 +25,7 @@ pub(super) struct TimestampSlot {
     readback_buffer: wgpu::Buffer,
     mapped_ready: Arc<std::sync::atomic::AtomicBool>,
     in_flight: bool,
+    mapping_in_flight: bool,
     pub(super) wrote_shadow: bool,
     pub(super) wrote_main: bool,
     pub(super) wrote_overlay: bool,
@@ -66,6 +67,7 @@ impl GpuTimestampProfiler {
                 readback_buffer,
                 mapped_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 in_flight: false,
+                mapping_in_flight: false,
                 wrote_shadow: false,
                 wrote_main: false,
                 wrote_overlay: false,
@@ -86,7 +88,9 @@ impl GpuTimestampProfiler {
         device.poll(wgpu::Maintain::Poll);
         let period_ns = self.timestamp_period_ns;
         for slot in &mut self.slots {
-            if !slot.in_flight || !slot.mapped_ready.load(std::sync::atomic::Ordering::Acquire) {
+            if !slot.mapping_in_flight
+                || !slot.mapped_ready.load(std::sync::atomic::Ordering::Acquire)
+            {
                 continue;
             }
             {
@@ -122,6 +126,7 @@ impl GpuTimestampProfiler {
             slot.readback_buffer.unmap();
             slot.mapped_ready
                 .store(false, std::sync::atomic::Ordering::Release);
+            slot.mapping_in_flight = false;
             slot.in_flight = false;
             slot.wrote_shadow = false;
             slot.wrote_main = false;
@@ -137,6 +142,8 @@ impl GpuTimestampProfiler {
             if !self.slots[idx].in_flight {
                 self.next_slot = (idx + 1) % n;
                 let s = &mut self.slots[idx];
+                s.in_flight = true;
+                s.mapping_in_flight = false;
                 s.wrote_shadow = false;
                 s.wrote_main = false;
                 s.wrote_overlay = false;
@@ -144,6 +151,18 @@ impl GpuTimestampProfiler {
             }
         }
         None
+    }
+
+    pub(super) fn release_slot(&mut self, slot_idx: usize) {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        if !slot.mapping_in_flight {
+            slot.in_flight = false;
+            slot.wrote_shadow = false;
+            slot.wrote_main = false;
+            slot.wrote_overlay = false;
+        }
     }
 
     pub(super) fn resolve_and_copy(&self, slot_idx: usize, encoder: &mut wgpu::CommandEncoder) {
@@ -206,11 +225,18 @@ impl GpuTimestampProfiler {
     }
 
     pub(super) fn begin_async_map(&mut self, slot_idx: usize) {
-        let slot = &mut self.slots[slot_idx];
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        if slot.mapping_in_flight {
+            return;
+        }
         if !slot.wrote_shadow && !slot.wrote_main && !slot.wrote_overlay {
+            slot.in_flight = false;
             return;
         }
         slot.in_flight = true;
+        slot.mapping_in_flight = true;
         slot.mapped_ready
             .store(false, std::sync::atomic::Ordering::Release);
         let ready = Arc::clone(&slot.mapped_ready);
@@ -221,6 +247,109 @@ impl GpuTimestampProfiler {
                     ready.store(true, std::sync::atomic::Ordering::Release);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_slots_reserve_on_acquire_release_unused_and_guard_double_map() {
+        let Ok(mut renderer) = Wgpu3DRenderer::new_headless(wgpu::TextureFormat::Bgra8Unorm) else {
+            return;
+        };
+        if !renderer.last_gpu_pass_timings().supported {
+            return;
+        }
+
+        let mut acquired = Vec::new();
+        for _ in 0..GPU_TS_SLOTS {
+            let slot = renderer
+                .acquire_overlay_timestamp_slot()
+                .expect("expected idle timestamp slot");
+            assert!(
+                !acquired.contains(&slot),
+                "acquire_idle_slot must not reuse an already-reserved slot"
+            );
+            acquired.push(slot);
+        }
+        assert_eq!(acquired.len(), 6);
+        assert_eq!(
+            renderer.acquire_overlay_timestamp_slot(),
+            None,
+            "pool should be exhausted once all 6 slots are reserved"
+        );
+
+        // Releasing an unused slot makes it immediately re-acquirable.
+        let released = acquired.pop().unwrap();
+        renderer.release_timestamp_slot(Some(released));
+        let reacquired = renderer
+            .acquire_overlay_timestamp_slot()
+            .expect("released slot must be re-acquirable");
+        assert_eq!(reacquired, released);
+
+        // Calling finish_timestamp_slot on an unused slot releases it cleanly without panicking.
+        renderer.finish_timestamp_slot(Some(reacquired));
+        let reacquired2 = renderer
+            .acquire_overlay_timestamp_slot()
+            .expect("unused slot finished via begin_async_map must be freed");
+        assert_eq!(reacquired2, released);
+        acquired.push(reacquired2);
+
+        // Writing/resolving a slot and calling finish_timestamp_slot twice must not double-map.
+        let mapped_slot = acquired.pop().unwrap();
+        let mut encoder = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("strata_ts_slot_test_encoder"),
+            });
+        let tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("strata_ts_slot_test_tex"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        if let Some(qs) = renderer.timestamp_query_set(mapped_slot) {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("strata_ts_slot_test_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(4),
+                    end_of_pass_write_index: Some(5),
+                }),
+                occlusion_query_set: None,
+            });
+        }
+        renderer.resolve_overlay_timestamp_slot(&mut encoder, mapped_slot);
+        renderer.queue().submit(Some(encoder.finish()));
+        renderer.finish_timestamp_slot(Some(mapped_slot));
+        renderer.finish_timestamp_slot(Some(mapped_slot));
+
+        // Clean up remaining reserved slots.
+        for s in acquired {
+            renderer.release_timestamp_slot(Some(s));
+        }
+        let _ = renderer.device().poll(wgpu::Maintain::Wait);
+        renderer.poll_gpu_timestamps();
     }
 }
 
