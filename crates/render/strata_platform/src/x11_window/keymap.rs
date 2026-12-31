@@ -1,0 +1,145 @@
+//! X11 evdev keycode and `xlib` keysym translation tables.
+
+use crate::events::KeyCode;
+#[cfg(feature = "xlib")]
+use x11::xlib;
+
+/// Translates Linux evdev hardware keycodes from pure-Rust X11 events into Strata `KeyCode` and characters.
+pub fn map_x11_pure_keycode(keycode: u8) -> (KeyCode, Option<char>) {
+    let evdev = keycode.saturating_sub(8);
+    match evdev {
+        1 => (KeyCode::Escape, None),
+        2 => (KeyCode::Digit1, Some('1')),
+        3 => (KeyCode::Digit2, Some('2')),
+        4 => (KeyCode::Digit3, Some('3')),
+        5 => (KeyCode::Digit4, Some('4')),
+        6 => (KeyCode::Digit5, Some('5')),
+        7 => (KeyCode::Digit6, Some('6')),
+        8 => (KeyCode::Digit7, Some('7')),
+        9 => (KeyCode::Digit8, Some('8')),
+        10 => (KeyCode::Digit9, Some('9')),
+        11 => (KeyCode::Digit0, Some('0')),
+        12 => (KeyCode::Minus, Some('-')),
+        13 => (KeyCode::Equals, Some('=')),
+        14 => (KeyCode::Backspace, None),
+        15 => (KeyCode::Tab, Some('\t')),
+        16 => (KeyCode::KeyQ, Some('q')),
+        17 => (KeyCode::KeyW, Some('w')),
+        18 => (KeyCode::KeyE, Some('e')),
+        19 => (KeyCode::KeyR, Some('r')),
+        20 => (KeyCode::KeyT, Some('t')),
+        21 => (KeyCode::KeyY, Some('y')),
+        22 => (KeyCode::KeyU, Some('u')),
+        23 => (KeyCode::KeyI, Some('i')),
+        24 => (KeyCode::KeyO, Some('o')),
+        25 => (KeyCode::KeyP, Some('p')),
+        26 => (KeyCode::BracketLeft, Some('[')),
+        27 => (KeyCode::BracketRight, Some(']')),
+        28 => (KeyCode::Enter, Some('\n')),
+        30 => (KeyCode::KeyA, Some('a')),
+        31 => (KeyCode::KeyS, Some('s')),
+        32 => (KeyCode::KeyD, Some('d')),
+        33 => (KeyCode::KeyF, Some('f')),
+        34 => (KeyCode::KeyG, Some('g')),
+        35 => (KeyCode::KeyH, Some('h')),
+        36 => (KeyCode::KeyJ, Some('j')),
+        37 => (KeyCode::KeyK, Some('k')),
+        38 => (KeyCode::KeyL, Some('l')),
+        39 => (KeyCode::Semicolon, Some(';')),
+        40 => (KeyCode::Quote, Some('\'')),
+        41 => (KeyCode::Backquote, Some('`')),
+        43 => (KeyCode::Backslash, Some('\\')),
+        44 => (KeyCode::KeyZ, Some('z')),
+        45 => (KeyCode::KeyX, Some('x')),
+        46 => (KeyCode::KeyC, Some('c')),
+        47 => (KeyCode::KeyV, Some('v')),
+        48 => (KeyCode::KeyB, Some('b')),
+        49 => (KeyCode::KeyN, Some('n')),
+        50 => (KeyCode::KeyM, Some('m')),
+        51 => (KeyCode::Comma, Some(',')),
+        52 => (KeyCode::Period, Some('.')),
+        53 => (KeyCode::Slash, Some('/')),
+        57 => (KeyCode::Space, Some(' ')),
+        103 => (KeyCode::ArrowUp, None),
+        105 => (KeyCode::ArrowLeft, None),
+        106 => (KeyCode::ArrowRight, None),
+        108 => (KeyCode::ArrowDown, None),
+        111 => (KeyCode::Delete, None),
+        _ => (KeyCode::Unknown, None),
+    }
+}
+
+#[cfg(feature = "xlib")]
+pub fn map_x11_keysym(keysym: xlib::KeySym) -> KeyCode {
+    match keysym {
+        0xFF08 => KeyCode::Backspace,
+        0xFF09 => KeyCode::Tab,
+        0xFF0D => KeyCode::Enter,
+        0xFF1B => KeyCode::Escape,
+        0xFF51 => KeyCode::ArrowLeft,
+        0xFF52 => KeyCode::ArrowUp,
+        0xFF53 => KeyCode::ArrowRight,
+        0xFF54 => KeyCode::ArrowDown,
+        0xFFFF => KeyCode::Delete,
+        0x0020 => KeyCode::Space,
+        0x002F | 0x003F => KeyCode::Slash,
+        0x002C | 0x003C => KeyCode::Comma,
+        0x002E | 0x003E => KeyCode::Period,
+        0x002D | 0x005F => KeyCode::Minus,
+        0x003D | 0x002B => KeyCode::Equals,
+        0x005B | 0x007B => KeyCode::BracketLeft,
+        0x005D | 0x007D => KeyCode::BracketRight,
+        0x003B | 0x003A => KeyCode::Semicolon,
+        0x0027 | 0x0022 => KeyCode::Quote,
+        0x005C | 0x007C => KeyCode::Backslash,
+        0x0060 | 0x007E => KeyCode::Backquote,
+        0x0030..=0x0039 => match keysym - 0x0030 {
+            0 => KeyCode::Digit0,
+            1 => KeyCode::Digit1,
+            2 => KeyCode::Digit2,
+            3 => KeyCode::Digit3,
+            4 => KeyCode::Digit4,
+            5 => KeyCode::Digit5,
+            6 => KeyCode::Digit6,
+            7 => KeyCode::Digit7,
+            8 => KeyCode::Digit8,
+            _ => KeyCode::Digit9,
+        },
+        0x0041..=0x005A | 0x0061..=0x007A => {
+            let c = if keysym >= 0x0061 {
+                keysym - 0x0061
+            } else {
+                keysym - 0x0041
+            };
+            match c {
+                0 => KeyCode::KeyA,
+                1 => KeyCode::KeyB,
+                2 => KeyCode::KeyC,
+                3 => KeyCode::KeyD,
+                4 => KeyCode::KeyE,
+                5 => KeyCode::KeyF,
+                6 => KeyCode::KeyG,
+                7 => KeyCode::KeyH,
+                8 => KeyCode::KeyI,
+                9 => KeyCode::KeyJ,
+                10 => KeyCode::KeyK,
+                11 => KeyCode::KeyL,
+                12 => KeyCode::KeyM,
+                13 => KeyCode::KeyN,
+                14 => KeyCode::KeyO,
+                15 => KeyCode::KeyP,
+                16 => KeyCode::KeyQ,
+                17 => KeyCode::KeyR,
+                18 => KeyCode::KeyS,
+                19 => KeyCode::KeyT,
+                20 => KeyCode::KeyU,
+                21 => KeyCode::KeyV,
+                22 => KeyCode::KeyW,
+                23 => KeyCode::KeyX,
+                24 => KeyCode::KeyY,
+                _ => KeyCode::KeyZ,
+            }
+        }
+        _ => KeyCode::Unknown,
+    }
+}
