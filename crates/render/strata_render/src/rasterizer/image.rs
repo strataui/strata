@@ -25,18 +25,21 @@ impl FrameBuffer {
             return;
         }
 
-        let raw_pixels =
-            decode_or_get_rgba(&image.data, image.width as usize, image.height as usize);
-        let src_w = image.width as usize;
-        let src_h = image.height as usize;
+        let Some((src_w_u32, src_h_u32, raw_pixels)) =
+            decode_image_to_rgba8(&image.data, image.width, image.height)
+        else {
+            return;
+        };
+        let src_w = src_w_u32 as usize;
+        let src_h = src_h_u32 as usize;
         if raw_pixels.len() < src_w * src_h * 4 {
             return;
         }
 
         let dest = crate::compositor::compute_object_fit_rect(
             bounds,
-            image.width,
-            image.height,
+            src_w_u32,
+            src_h_u32,
             object_fit,
         );
         if dest.width <= 0.0 || dest.height <= 0.0 {
@@ -114,27 +117,88 @@ impl FrameBuffer {
     }
 }
 
-fn decode_or_get_rgba(data: &[u8], width: usize, height: usize) -> Vec<u8> {
-    if data.len() == width * height * 4 {
-        return data.to_vec();
-    }
-    if data.len() >= 8 && data[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        if let Ok(decoded) = decode_png_to_rgba(data, width, height) {
-            return decoded;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[inline]
+fn has_encoded_image_signature(bytes: &[u8]) -> bool {
+    (bytes.len() >= 8 && bytes[..8] == PNG_SIGNATURE)
+        || (bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Reads the intrinsic `(width, height)` of an encoded PNG, JPEG, or WebP image.
+///
+/// Uses a zero-allocation header fast path for PNG `IHDR` chunks and falls back to
+/// `image::ImageReader` format sniffing for JPEG, WebP, and non-standard PNGs.
+pub fn decode_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes[..8] == PNG_SIGNATURE && &bytes[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width > 0 && height > 0 {
+            return Some((width, height));
         }
+        return None;
     }
-    if data.len() == width * height * 3 {
-        let mut out = Vec::with_capacity(width * height * 4);
-        for chunk in data.chunks_exact(3) {
-            out.push(chunk[0]);
-            out.push(chunk[1]);
-            out.push(chunk[2]);
-            out.push(255);
-        }
-        return out;
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Decodes raw RGBA8/RGB8 buffers or encoded PNG/JPEG/WebP bytes into `(width, height, rgba8)`.
+pub fn decode_image_to_rgba8(
+    data: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if data.is_empty() {
+        return None;
     }
 
-    vec![0u8; width * height * 4]
+    let expected_pixels = (expected_w as usize).checked_mul(expected_h as usize);
+    let is_encoded = has_encoded_image_signature(data);
+
+    if !is_encoded {
+        if let Some(px_count) = expected_pixels.filter(|&n| n > 0) {
+            if px_count.checked_mul(4) == Some(data.len()) {
+                return Some((expected_w, expected_h, data.to_vec()));
+            }
+            if px_count.checked_mul(3) == Some(data.len()) {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for chunk in data.chunks_exact(3) {
+                    out.push(chunk[0]);
+                    out.push(chunk[1]);
+                    out.push(chunk[2]);
+                    out.push(255);
+                }
+                return Some((expected_w, expected_h, out));
+            }
+        }
+    }
+
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format() {
+        if let Ok(img) = reader.decode() {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            if w > 0 && h > 0 {
+                return Some((w, h, rgba.into_raw()));
+            }
+        }
+    }
+
+    if data.len() >= 8 && data[0..8] == PNG_SIGNATURE {
+        if let Ok(decoded) = decode_png_to_rgba(data, expected_w as usize, expected_h as usize) {
+            if expected_w > 0 && expected_h > 0 {
+                return Some((expected_w, expected_h, decoded));
+            }
+        }
+    }
+
+    None
 }
 
 pub(super) fn decode_png_to_rgba(

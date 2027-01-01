@@ -7,6 +7,8 @@ mod image;
 mod shapes;
 mod svg;
 
+pub use image::{decode_image_dimensions, decode_image_to_rgba8};
+
 #[cfg(test)]
 mod tests;
 

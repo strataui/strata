@@ -73,6 +73,25 @@ impl Wgpu2DRenderer {
                             grad_bytes[s..e].hash(&mut h);
                         }
                     }
+                    HardwareDrawOpKind::Images => {
+                        let s = op.start.min(frame.images.len());
+                        let e = op.end.min(frame.images.len());
+                        for img in &frame.images[s..e] {
+                            img.dest_rect.x.to_bits().hash(&mut h);
+                            img.dest_rect.y.to_bits().hash(&mut h);
+                            img.dest_rect.width.to_bits().hash(&mut h);
+                            img.dest_rect.height.to_bits().hash(&mut h);
+                            img.clip_rect.x.to_bits().hash(&mut h);
+                            img.clip_rect.y.to_bits().hash(&mut h);
+                            img.clip_rect.width.to_bits().hash(&mut h);
+                            img.clip_rect.height.to_bits().hash(&mut h);
+                            img.alpha.to_bits().hash(&mut h);
+                            (std::sync::Arc::as_ptr(&img.image.data) as usize).hash(&mut h);
+                            img.image.data.len().hash(&mut h);
+                            img.image.width.hash(&mut h);
+                            img.image.height.hash(&mut h);
+                        }
+                    }
                     HardwareDrawOpKind::Quads => {
                         let s = op.start.saturating_mul(GpuQuadInstance::BYTE_SIZE);
                         let e = op.end.saturating_mul(GpuQuadInstance::BYTE_SIZE);

@@ -2,7 +2,9 @@ use super::clip::{
     apply_color_opacity, rect_relation_to_clip_polys, resolve_or_push_clip_mask,
     rounded_rect_subpath, ClipContainment,
 };
-use super::collector::{Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind, HardwareRenderItem};
+use super::collector::{
+    GpuImageDraw, Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind, HardwareRenderItem,
+};
 use super::gradient::GpuGradientInstance;
 use super::path_geom::{
     cached_svg_geometry, flatten_quad_subpaths, layout_cap_to_gpu, layout_join_to_gpu,
@@ -750,6 +752,57 @@ impl<'a> HardwareFrameBuilder<'a> {
                             );
                         }
                     }
+                }
+                DrawCommand::DrawImage {
+                    bounds,
+                    image,
+                    object_fit,
+                } => {
+                    let tr_bounds = self.transform_rect(*bounds);
+                    if tr_bounds.width <= 0.0
+                        || tr_bounds.height <= 0.0
+                        || image.width == 0
+                        || image.height == 0
+                        || image.data.is_empty()
+                        || self.cur_alpha <= 0.0
+                    {
+                        continue;
+                    }
+                    let Some(container_clip) = tr_bounds.intersect(current_clip) else {
+                        continue;
+                    };
+                    let dest_rect = crate::compositor::compute_object_fit_rect(
+                        tr_bounds,
+                        image.width,
+                        image.height,
+                        *object_fit,
+                    );
+                    if dest_rect.width <= 0.0 || dest_rect.height <= 0.0 {
+                        continue;
+                    }
+                    let mask = if root_polys.is_empty() {
+                        None
+                    } else {
+                        match rect_relation_to_clip_polys(container_clip, &root_polys) {
+                            ClipContainment::Outside => continue,
+                            ClipContainment::Inside => None,
+                            ClipContainment::Partial => root_mask,
+                        }
+                    };
+                    let idx = self.frame.images.len();
+                    self.frame.images.push(GpuImageDraw {
+                        dest_rect,
+                        clip_rect: container_clip,
+                        alpha: self.cur_alpha,
+                        image: image.clone(),
+                    });
+                    self.record_op(
+                        HardwareDrawOpKind::Images,
+                        idx,
+                        idx + 1,
+                        mask,
+                        Some(container_clip),
+                    );
                 }
                 DrawCommand::DrawCanvas2D { bounds, commands } => {
                     if let Some(base_clip) = self.transform_rect(*bounds).intersect(current_clip) {

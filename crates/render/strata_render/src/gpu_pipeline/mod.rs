@@ -31,8 +31,8 @@ pub use clip::{
     rect_relation_to_clip_polys, ClipContainment, GpuClipMask, GpuClipSpan, GpuClipVertex,
 };
 pub use collector::{
-    GpuBatchCollector, GpuBatchSummary, Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind,
-    HardwareRenderItem, UnifiedGpuCollector,
+    GpuBatchCollector, GpuBatchSummary, GpuImageDraw, Hardware2DFrame, HardwareDrawOp,
+    HardwareDrawOpKind, HardwareRenderItem, UnifiedGpuCollector,
 };
 pub use gradient::{GpuGradientBatch, GpuGradientInstance};
 pub use path_batch::GpuPathBatch;

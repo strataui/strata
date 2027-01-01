@@ -348,6 +348,137 @@ fn test_img_local_file_uri_cache_and_object_fit_and_path_safety() {
 }
 
 #[test]
+fn test_img_jpeg_and_webp_data_and_file_uris_emit_draw_image() {
+    // Valid 4x2 green JPEG (634 bytes) and 6x3 blue lossless WebP (38 bytes).
+    const JPEG_4X2_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDoKKKK/mo/hw//2Q==";
+    const WEBP_6X3_B64: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvBYAAAAdQqHoUvv+BiOh/AAA=";
+
+    fn b64_decode(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0u32;
+        for &b in input.as_bytes() {
+            if b == b'=' {
+                break;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            };
+            acc = (acc << 6) | u32::from(v);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1u32 << bits) - 1;
+            }
+        }
+        out
+    }
+
+    let jpeg_bytes = b64_decode(JPEG_4X2_B64);
+    let webp_bytes = b64_decode(WEBP_6X3_B64);
+
+    let unique = format!(
+        "strata_multi_fmt_img_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let jpg_path = dir.join("preview.jpg");
+    let webp_path = dir.join("preview.webp");
+    std::fs::write(&jpg_path, &jpeg_bytes).expect("write test JPEG");
+    std::fs::write(&webp_path, &webp_bytes).expect("write test WebP");
+
+    let to_file_uri = |p: &std::path::Path| -> String {
+        let canonical = std::fs::canonicalize(p).expect("canonicalize image");
+        let raw = canonical.to_string_lossy().replace('\\', "/");
+        if raw.starts_with('/') {
+            format!("file://{raw}")
+        } else {
+            format!("file:///{raw}")
+        }
+    };
+
+    let build_view = |src: String, cls: &'static str| -> View {
+        rsx! {
+            <div class="w-[200px] h-[120px]">
+                <img src={src} class={cls} />
+            </div>
+        }
+    };
+
+    // 1. Local file:// .jpg with object-contain.
+    let mut rt = AppRuntime::new(
+        build_view(to_file_uri(&jpg_path), "w-[120px] h-[60px] object-contain"),
+        200.0,
+        120.0,
+        1.0,
+    );
+    rt.tick_frame();
+    let jpg_cmd = rt
+        .display_list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCommand::DrawImage {
+                image, object_fit, ..
+            } => Some((image.width, image.height, *object_fit)),
+            _ => None,
+        })
+        .expect("expected DrawImage command for local file:// .jpg");
+    assert_eq!(jpg_cmd, (4, 2, ObjectFit::Contain));
+
+    // 2. Local file:// .webp with object-contain.
+    rt.update_view(build_view(
+        to_file_uri(&webp_path),
+        "w-[120px] h-[60px] object-contain",
+    ));
+    rt.tick_frame();
+    let webp_cmd = rt
+        .display_list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCommand::DrawImage {
+                image, object_fit, ..
+            } => Some((image.width, image.height, *object_fit)),
+            _ => None,
+        })
+        .expect("expected DrawImage command for local file:// .webp");
+    assert_eq!(webp_cmd, (6, 3, ObjectFit::Contain));
+
+    // 3. Base64 data:image/jpeg URI with object-cover.
+    rt.update_view(build_view(
+        format!("data:image/jpeg;base64,{JPEG_4X2_B64}"),
+        "w-[120px] h-[60px] object-cover",
+    ));
+    rt.tick_frame();
+    let data_jpg_cmd = rt
+        .display_list
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            DrawCommand::DrawImage {
+                image, object_fit, ..
+            } => Some((image.width, image.height, *object_fit)),
+            _ => None,
+        })
+        .expect("expected DrawImage command for data:image/jpeg URI");
+    assert_eq!(data_jpg_cmd, (4, 2, ObjectFit::Cover));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_secondary_canvas3d_builtin_dirty_signaling_and_wheel_consumption() {
     let primary_retained = RetainedScene3D::new(RetainedCameraUniforms::default());
     let secondary_retained = RetainedScene3D::new(RetainedCameraUniforms::default());

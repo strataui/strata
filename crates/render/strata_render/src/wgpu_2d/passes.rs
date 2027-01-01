@@ -1,13 +1,16 @@
 use super::layouts::{compute_scissor_pixels, upload_growable};
 use super::stencil::Gpu2DUniformData;
-use super::types::Wgpu2DRenderer;
+use super::types::{CachedGpuImageTexture, GpuImageCacheKey, GpuImageInstance, Wgpu2DRenderer};
 use super::MAX_STENCIL_LAYERS;
 use crate::gpu_pipeline::{
     GpuClipVertex, GpuGradientInstance, GpuQuadInstance, Hardware2DFrame,
     HardwareDrawOpKind, HardwareRenderItem,
 };
 use std::ops::Range;
+use std::sync::Arc;
 use strata_layout::Rect;
+
+const MAX_GPU_IMAGE_CACHE_ENTRIES: usize = 128;
 
 impl Wgpu2DRenderer {
     /// Uploads frame uniform, quad, path, Slug glyph, and triangulated stencil clip buffers.
@@ -54,6 +57,7 @@ impl Wgpu2DRenderer {
             &mut self.gradient_ibuf_cap_bytes,
             frame.gradients.as_bytes(),
         );
+        self.prepare_image_textures(frame);
         upload_growable(
             &self.device,
             &self.queue,
@@ -418,6 +422,37 @@ impl Wgpu2DRenderer {
                         pass.set_stencil_reference(stencil_ref);
                         pass.draw(0..6, 0..inst_count);
                     }
+                    HardwareDrawOpKind::Images => {
+                        let pipe = if active_layers > 0 {
+                            self.image_stenciled[active_layers - 1]
+                                .as_ref()
+                                .unwrap_or(&self.image_pipeline)
+                        } else {
+                            &self.image_pipeline
+                        };
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.unit_quad_vbuf.slice(..));
+                        pass.set_stencil_reference(stencil_ref);
+                        for img_idx in op.start..op.end {
+                            let Some(key) = self.last_image_keys.get(img_idx).copied().flatten()
+                            else {
+                                continue;
+                            };
+                            let Some(entry) = self.image_cache.get(&key) else {
+                                continue;
+                            };
+                            let start_byte = (img_idx * GpuImageInstance::BYTE_SIZE) as u64;
+                            let end_byte = start_byte + GpuImageInstance::BYTE_SIZE as u64;
+                            if end_byte > self.image_ibuf_cap_bytes || img_idx >= frame.images.len()
+                            {
+                                continue;
+                            }
+                            pass.set_bind_group(1, &entry.bind_group, &[]);
+                            pass.set_vertex_buffer(1, self.image_ibuf.slice(start_byte..end_byte));
+                            pass.draw(0..6, 0..1);
+                        }
+                    }
                     HardwareDrawOpKind::Quads => {
                         let start_byte = (op.start * GpuQuadInstance::BYTE_SIZE) as u64;
                         let end_byte = (op.end * GpuQuadInstance::BYTE_SIZE) as u64;
@@ -484,5 +519,140 @@ impl Wgpu2DRenderer {
             }
         }
         timestamp_range.is_some()
+    }
+
+    fn prepare_image_textures(&mut self, frame: &Hardware2DFrame) {
+        self.last_image_keys.clear();
+        if frame.images.is_empty() {
+            if !self.image_cache.is_empty() {
+                self.image_cache.retain(|_, e| e.weak_data.strong_count() > 0);
+            }
+            return;
+        }
+
+        self.image_cache_tick = self.image_cache_tick.wrapping_add(1);
+        let tick = self.image_cache_tick;
+        let mut instances = Vec::with_capacity(frame.images.len());
+        self.last_image_keys.reserve(frame.images.len());
+        let mut inserted_any = false;
+
+        for draw in &frame.images {
+            let weak = Arc::downgrade(&draw.image.data);
+            let key = GpuImageCacheKey {
+                ptr: Arc::as_ptr(&draw.image.data) as usize,
+                byte_len: draw.image.data.len(),
+                width: draw.image.width,
+                height: draw.image.height,
+            };
+
+            let cache_hit = match self.image_cache.get_mut(&key) {
+                Some(entry) if entry.weak_data.ptr_eq(&weak) => {
+                    entry.last_used_tick = tick;
+                    true
+                }
+                _ => false,
+            };
+
+            let resolved_key = if cache_hit {
+                Some(key)
+            } else if let Some((w, h, rgba)) =
+                crate::decode_image_to_rgba8(&draw.image.data, draw.image.width, draw.image.height)
+            {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("strata_2d_image_tex"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&Default::default());
+                let bind_group = self.create_blit_bind_group(&view);
+                self.image_cache.insert(
+                    key,
+                    CachedGpuImageTexture {
+                        weak_data: weak,
+                        _texture: texture,
+                        _view: view,
+                        bind_group,
+                        byte_size: (w as u64) * (h as u64) * 4,
+                        last_used_tick: tick,
+                    },
+                );
+                inserted_any = true;
+                Some(key)
+            } else {
+                None
+            };
+
+            self.last_image_keys.push(resolved_key);
+            instances.push(GpuImageInstance {
+                rect: [
+                    draw.dest_rect.x,
+                    draw.dest_rect.y,
+                    draw.dest_rect.width,
+                    draw.dest_rect.height,
+                ],
+                clip_rect: [
+                    draw.clip_rect.x,
+                    draw.clip_rect.y,
+                    draw.clip_rect.width,
+                    draw.clip_rect.height,
+                ],
+                params: [draw.alpha, 0.0, 0.0, 0.0],
+            });
+        }
+
+        if inserted_any || self.image_cache.len() > MAX_GPU_IMAGE_CACHE_ENTRIES {
+            self.image_cache
+                .retain(|_, e| e.weak_data.strong_count() > 0 || e.last_used_tick == tick);
+            while self.image_cache.len() > MAX_GPU_IMAGE_CACHE_ENTRIES {
+                let oldest = self
+                    .image_cache
+                    .iter()
+                    .filter(|(_, e)| e.last_used_tick != tick)
+                    .min_by_key(|(_, e)| e.last_used_tick)
+                    .map(|(&k, _)| k);
+                let Some(evict_key) = oldest else {
+                    break;
+                };
+                self.image_cache.remove(&evict_key);
+            }
+        }
+
+        upload_growable(
+            &self.device,
+            &self.queue,
+            "strata_2d_image_instances",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            &mut self.image_ibuf,
+            &mut self.image_ibuf_cap_bytes,
+            GpuImageInstance::slice_to_bytes(&instances),
+        );
     }
 }

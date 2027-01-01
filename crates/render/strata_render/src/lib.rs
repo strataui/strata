@@ -84,11 +84,12 @@ pub use gpu_ext::{
 pub use gpu_pipeline::{
     rect_relation_to_clip_polys, ClipContainment, GpuBatch, GpuBatchCollector, GpuBatchSummary,
     GpuClipMask, GpuClipSpan, GpuClipVertex, GpuCompareFunction, GpuDepthStencilState,
-    GpuPathBatch, GpuPathPipeline, GpuPresentationPipeline, GpuPrimitiveTopology, GpuQuadInstance,
-    GpuRenderPipeline, GpuShaderCompiler, GpuShaderModule, GpuSlugTextPipeline, GpuUniforms,
-    GpuVertex, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat, GpuVertexStepMode,
-    Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind, HardwareRenderItem, UnifiedGpuCollector,
-    QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER, WGSL_STENCIL_CLIP_SHADER,
+    GpuImageDraw, GpuPathBatch, GpuPathPipeline, GpuPresentationPipeline, GpuPrimitiveTopology,
+    GpuQuadInstance, GpuRenderPipeline, GpuShaderCompiler, GpuShaderModule, GpuSlugTextPipeline,
+    GpuUniforms, GpuVertex, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
+    GpuVertexStepMode, Hardware2DFrame, HardwareDrawOp, HardwareDrawOpKind, HardwareRenderItem,
+    UnifiedGpuCollector, QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER,
+    WGSL_STENCIL_CLIP_SHADER,
 };
 #[cfg(feature = "wgpu-backend")]
 pub use gpu_wgpu::{OffscreenRenderTexture, TextureFormat as WgpuTextureFormat, Wgpu3DRenderer};
@@ -100,7 +101,10 @@ pub use math3d::{Mat4, Ray3D, Vec3, Vec4};
 pub use orbit_controls::{OrbitControls, OrbitInteractionMode, OrbitUpAxis};
 #[cfg(feature = "pdf")]
 pub use pdf::{export_display_list_to_pdf, PdfExportOptions, PdfPageSize};
-pub use rasterizer::{sd_rounded_rect, sdf_coverage, FrameBuffer, Rasterizer};
+pub use rasterizer::{
+    decode_image_dimensions, decode_image_to_rgba8, sd_rounded_rect, sdf_coverage, FrameBuffer,
+    Rasterizer,
+};
 pub use scene3d::{
     AlphaMode3D, Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, OffscreenRasterizerHook,
     OffscreenRenderOptions, OffscreenRgbaImage, RetainedGeoInstance, RetainedLineBatch,

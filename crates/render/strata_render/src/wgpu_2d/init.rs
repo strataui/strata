@@ -1,13 +1,14 @@
 use super::layouts::{
     build_2d_pipeline, create_growable_buffer, create_static_vertex_buffer,
-    make_gradient_instance_layout, make_path_instance_layout, make_quad_instance_layout,
-    make_slug_instance_layout, make_unit_vertex_layout, quad_vertex_bytes,
+    make_gradient_instance_layout, make_image_instance_layout, make_path_instance_layout,
+    make_quad_instance_layout, make_slug_instance_layout, make_unit_vertex_layout,
+    quad_vertex_bytes,
 };
 use super::stencil::GpuStencilClipPipeline;
 use super::types::Wgpu2DRenderer;
 use super::{
     WGSL_BACKDROP_BLIT_SHADER, WGSL_BACKDROP_BLUR_SHADER, WGSL_BACKDROP_COMPOSITE_SHADER,
-    WGSL_DUAL_KAWASE_DOWNSAMPLE_SHADER, WGSL_DUAL_KAWASE_UPSAMPLE_SHADER,
+    WGSL_DUAL_KAWASE_DOWNSAMPLE_SHADER, WGSL_DUAL_KAWASE_UPSAMPLE_SHADER, WGSL_IMAGE_QUAD_SHADER,
 };
 use crate::gpu_pipeline::{
     GpuUniforms, QUAD_VERTICES, SIGNED_QUAD_VERTICES, WGSL_ANALYTICAL_QUAD_SHADER,
@@ -495,6 +496,48 @@ impl Wgpu2DRenderer {
                 cache: None,
             });
 
+        let image_inst_layout = make_image_instance_layout();
+        let image_unit_layout = make_unit_vertex_layout();
+        let image_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("strata_2d_image_pl"),
+            bind_group_layouts: &[
+                stencil_clip_pipeline.uniform_bind_group_layout(),
+                &backdrop_blit_bgl,
+            ],
+            push_constant_ranges: &[],
+        });
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("strata_2d_image_quad_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_IMAGE_QUAD_SHADER.into()),
+        });
+        let image_pipeline = build_2d_pipeline(
+            &device,
+            "strata_2d_image_pipeline",
+            &image_pl,
+            &image_shader,
+            &[image_unit_layout.clone(), image_inst_layout.clone()],
+            color_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+            None,
+        );
+        let image_l1 = build_2d_pipeline(
+            &device,
+            "strata_2d_image_stenciled_pipeline",
+            &image_pl,
+            &image_shader,
+            &[image_unit_layout, image_inst_layout],
+            color_format,
+            wgpu::BlendState::ALPHA_BLENDING,
+            Some(1),
+        );
+        let image_stenciled = [Some(image_l1), None, None, None, None, None, None, None];
+        let (image_ibuf, image_ibuf_cap_bytes) = create_growable_buffer(
+            &device,
+            "strata_2d_image_instances",
+            1024,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+
         Self {
             device,
             queue,
@@ -506,6 +549,10 @@ impl Wgpu2DRenderer {
             gradient_shader,
             gradient_pipeline,
             gradient_stenciled,
+            image_shader,
+            image_pl,
+            image_pipeline,
+            image_stenciled,
             path_shader,
             path_pipeline,
             path_stenciled,
@@ -548,6 +595,11 @@ impl Wgpu2DRenderer {
             quad_ibuf_cap_bytes,
             gradient_ibuf,
             gradient_ibuf_cap_bytes,
+            image_ibuf,
+            image_ibuf_cap_bytes,
+            image_cache: std::collections::HashMap::new(),
+            image_cache_tick: 0,
+            last_image_keys: Vec::new(),
             path_seg_ibuf,
             path_seg_ibuf_cap_bytes,
             slug_inst_ibuf,

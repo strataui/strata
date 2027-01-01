@@ -68,6 +68,42 @@ impl KawaseBlurUniformData {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GpuImageInstance {
+    pub(super) rect: [f32; 4],
+    pub(super) clip_rect: [f32; 4],
+    pub(super) params: [f32; 4],
+}
+
+impl GpuImageInstance {
+    pub(super) const BYTE_SIZE: usize = std::mem::size_of::<Self>();
+
+    pub(super) fn slice_to_bytes(items: &[Self]) -> &[u8] {
+        // SAFETY: POD repr(C) struct of 12 f32 fields (48 bytes), zero padding.
+        unsafe {
+            std::slice::from_raw_parts(items.as_ptr() as *const u8, std::mem::size_of_val(items))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GpuImageCacheKey {
+    pub(super) ptr: usize,
+    pub(super) byte_len: usize,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+pub(super) struct CachedGpuImageTexture {
+    pub(super) weak_data: std::sync::Weak<Vec<u8>>,
+    pub(super) _texture: wgpu::Texture,
+    pub(super) _view: wgpu::TextureView,
+    pub(super) bind_group: wgpu::BindGroup,
+    pub(super) byte_size: u64,
+    pub(super) last_used_tick: u64,
+}
+
 pub(super) struct BackdropGpuTargets {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -132,6 +168,11 @@ pub struct Wgpu2DRenderer {
     pub(super) gradient_pipeline: wgpu::RenderPipeline,
     pub(super) gradient_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
 
+    pub(super) image_shader: wgpu::ShaderModule,
+    pub(super) image_pl: wgpu::PipelineLayout,
+    pub(super) image_pipeline: wgpu::RenderPipeline,
+    pub(super) image_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
+
     pub(super) path_shader: wgpu::ShaderModule,
     pub(super) path_pipeline: wgpu::RenderPipeline,
     pub(super) path_stenciled: [Option<wgpu::RenderPipeline>; MAX_STENCIL_LAYERS],
@@ -178,6 +219,11 @@ pub struct Wgpu2DRenderer {
     pub(super) quad_ibuf_cap_bytes: u64,
     pub(super) gradient_ibuf: wgpu::Buffer,
     pub(super) gradient_ibuf_cap_bytes: u64,
+    pub(super) image_ibuf: wgpu::Buffer,
+    pub(super) image_ibuf_cap_bytes: u64,
+    pub(super) image_cache: std::collections::HashMap<GpuImageCacheKey, CachedGpuImageTexture>,
+    pub(super) image_cache_tick: u64,
+    pub(super) last_image_keys: Vec<Option<GpuImageCacheKey>>,
     pub(super) path_seg_ibuf: wgpu::Buffer,
     pub(super) path_seg_ibuf_cap_bytes: u64,
     pub(super) slug_inst_ibuf: wgpu::Buffer,

@@ -315,8 +315,43 @@ pub(super) fn cached_png_cairo_surface(image: &strata_layout::ImageResource) -> 
     }) {
         return Some(hit);
     }
-    let surface =
-        cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&image.data[..])).ok()?;
+    let surface = match cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(&image.data[..])) {
+        Ok(s) => s,
+        Err(_) => {
+            let (w, h, rgba) =
+                strata_render::decode_image_to_rgba8(&image.data, image.width, image.height)?;
+            let mut s = cairo::ImageSurface::create(
+                cairo::Format::ARgb32,
+                i32::try_from(w).ok()?,
+                i32::try_from(h).ok()?,
+            )
+            .ok()?;
+            let stride = s.stride() as usize;
+            {
+                let mut data = s.data().ok()?;
+                let w_usize = w as usize;
+                let h_usize = h as usize;
+                for y in 0..h_usize {
+                    let dst_row = &mut data[y * stride..y * stride + w_usize * 4];
+                    let src_row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
+                    for x in 0..w_usize {
+                        let si = x * 4;
+                        let r = src_row[si] as u32;
+                        let g = src_row[si + 1] as u32;
+                        let b = src_row[si + 2] as u32;
+                        let a = src_row[si + 3] as u32;
+                        // Premultiply RGB by alpha for Cairo ARGB32 (native-endian 0xAARRGGBB).
+                        let pr = (r * a + 127) / 255;
+                        let pg = (g * a + 127) / 255;
+                        let pb = (b * a + 127) / 255;
+                        let px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                        dst_row[si..si + 4].copy_from_slice(&px.to_ne_bytes());
+                    }
+                }
+            }
+            s
+        }
+    };
     if image.data.len() <= 16 * 1024 * 1024 {
         PNG_DECODE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();

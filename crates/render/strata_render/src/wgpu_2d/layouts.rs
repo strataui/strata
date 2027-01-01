@@ -1,3 +1,4 @@
+use super::types::GpuImageInstance;
 use super::MAX_STENCIL_LAYERS;
 use crate::gpu_pipeline::{GpuGradientInstance, GpuQuadInstance, GpuVertex};
 use strata_layout::Rect;
@@ -113,6 +114,32 @@ pub(super) fn make_gradient_instance_layout() -> wgpu::VertexBufferLayout<'stati
     ];
     wgpu::VertexBufferLayout {
         array_stride: GpuGradientInstance::BYTE_SIZE as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
+#[inline]
+pub(super) fn make_image_instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 3] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 0,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 16,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 32,
+            shader_location: 3,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: GpuImageInstance::BYTE_SIZE as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &ATTRS,
     }

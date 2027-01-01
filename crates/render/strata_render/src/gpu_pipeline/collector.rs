@@ -223,6 +223,7 @@ impl GpuBatchCollector {
             frame_id,
             quads: GpuBatch::with_capacity(list.len()),
             gradients: GpuGradientBatch::default(),
+            images: Vec::new(),
             paths: GpuPathBatch::new(),
             text,
             items: Vec::with_capacity(list.len().min(64)),
@@ -270,8 +271,18 @@ pub type UnifiedGpuCollector = GpuBatchCollector;
 pub enum HardwareDrawOpKind {
     Quads,
     Gradients,
+    Images,
     Paths,
     Text,
+}
+
+/// CPU-side description of a textured image quad collected from `DrawCommand::DrawImage`.
+#[derive(Debug, Clone)]
+pub struct GpuImageDraw {
+    pub dest_rect: Rect,
+    pub clip_rect: Rect,
+    pub alpha: f32,
+    pub image: strata_layout::ImageResource,
 }
 
 /// Contiguous range `[start..end)` of batched GPU instances/segments sharing clip mask and scissor.
@@ -313,6 +324,7 @@ pub struct Hardware2DFrame {
     pub frame_id: u64,
     pub quads: GpuBatch,
     pub gradients: GpuGradientBatch,
+    pub images: Vec<GpuImageDraw>,
     pub paths: GpuPathBatch,
     pub text: GpuSlugTextPipeline,
     pub items: Vec<HardwareRenderItem>,

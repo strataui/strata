@@ -1,6 +1,7 @@
 use super::layouts::{
-    build_2d_pipeline, make_gradient_instance_layout, make_path_instance_layout,
-    make_quad_instance_layout, make_slug_instance_layout, make_unit_vertex_layout,
+    build_2d_pipeline, make_gradient_instance_layout, make_image_instance_layout,
+    make_path_instance_layout, make_quad_instance_layout, make_slug_instance_layout,
+    make_unit_vertex_layout,
 };
 use super::stencil::{GpuStencilClipPipeline, StencilDepthTarget};
 use super::types::Wgpu2DRenderer;
@@ -97,10 +98,15 @@ impl Wgpu2DRenderer {
             + self.backdrop_kawase_ubuf.size()
             + self.backdrop_composite_ubuf.size()
             + self.quad_ibuf_cap_bytes
+            + self.gradient_ibuf_cap_bytes
+            + self.image_ibuf_cap_bytes
             + self.path_seg_ibuf_cap_bytes
             + self.slug_inst_ibuf_cap_bytes
             + self.slug_curve_sbuf_cap_bytes
             + self.stencil_vbuf_cap_bytes;
+        for entry in self.image_cache.values() {
+            bytes += entry.byte_size;
+        }
         if let Some(ref st) = self.stencil_target {
             bytes += (st.width as u64) * (st.height as u64) * 4;
         }
@@ -176,6 +182,18 @@ impl Wgpu2DRenderer {
                 &[make_unit_vertex_layout(), make_gradient_instance_layout()],
                 self.color_format,
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                Some(slot + 1),
+            ));
+        }
+        if self.image_stenciled[slot].is_none() {
+            self.image_stenciled[slot] = Some(build_2d_pipeline(
+                &self.device,
+                "strata_2d_image_stenciled_pipeline",
+                &self.image_pl,
+                &self.image_shader,
+                &[make_unit_vertex_layout(), make_image_instance_layout()],
+                self.color_format,
+                wgpu::BlendState::ALPHA_BLENDING,
                 Some(slot + 1),
             ));
         }

@@ -28,6 +28,7 @@ pub(super) const WGSL_BACKDROP_BLUR_SHADER: &str = include_str!("shaders/backdro
 pub(super) const WGSL_BACKDROP_COMPOSITE_SHADER: &str =
     include_str!("shaders/backdrop_composite.wgsl");
 pub(super) const WGSL_BACKDROP_BLIT_SHADER: &str = include_str!("shaders/backdrop_blit.wgsl");
+pub(super) const WGSL_IMAGE_QUAD_SHADER: &str = include_str!("shaders/image_quad.wgsl");
 
 pub use stencil::GpuStencilClipPipeline;
 pub use types::Wgpu2DRenderer;

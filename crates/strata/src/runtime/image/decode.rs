@@ -53,20 +53,6 @@ pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Reads the intrinsic width and height from a PNG signature and IHDR chunk.
-pub(crate) fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-    if bytes.len() < 24 || bytes[..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some((width, height))
-}
-
 const MAX_LOCAL_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_RESOURCE_CACHE_CAP: usize = 256;
 
@@ -205,7 +191,8 @@ thread_local! {
         std::cell::RefCell::new(ImageResourceCache::default());
 }
 
-/// Loads and caches an `ImageResource` from either a base64 `data:` URI or a local `file://` PNG path.
+/// Loads and caches an `ImageResource` from either a base64 `data:` URI or a local `file://`
+/// PNG/JPEG/WebP path.
 ///
 /// Repeated lookups for the same source (and unchanged file size/mtime for `file://`) return a
 /// cloned `ImageResource` backed by the same `Arc<Vec<u8>>` allocation so renderer decode caches
@@ -226,7 +213,7 @@ pub(crate) fn load_img_resource(src: &str) -> Option<strata_layout::ImageResourc
             return cached;
         }
         let decoded = decode_base64(payload)?;
-        let (width, height) = png_dimensions(&decoded)?;
+        let (width, height) = strata_render::decode_image_dimensions(&decoded)?;
         let res = strata_layout::ImageResource {
             data: std::sync::Arc::new(decoded),
             width,
@@ -246,7 +233,7 @@ pub(crate) fn load_img_resource(src: &str) -> Option<strata_layout::ImageResourc
             return None;
         }
         let file_len = meta.len();
-        if !(24..=MAX_LOCAL_IMAGE_FILE_BYTES).contains(&file_len) {
+        if !(12..=MAX_LOCAL_IMAGE_FILE_BYTES).contains(&file_len) {
             return None;
         }
         let modified_ns = meta
@@ -269,7 +256,7 @@ pub(crate) fn load_img_resource(src: &str) -> Option<strata_layout::ImageResourc
             return cached;
         }
         let bytes = std::fs::read(&canonical).ok()?;
-        let (width, height) = png_dimensions(&bytes)?;
+        let (width, height) = strata_render::decode_image_dimensions(&bytes)?;
         let res = strata_layout::ImageResource {
             data: std::sync::Arc::new(bytes),
             width,
