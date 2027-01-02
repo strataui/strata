@@ -665,6 +665,142 @@ impl AppRuntime {
             cursor_icon,
         }
     }
+
+    /// Walks the active DOM/layout tree and returns matching element summaries for MCP automation.
+    pub fn mcp_list_elements(
+        &self,
+        tag_filter: Option<&str>,
+        id_prefix: Option<&str>,
+        only_with_id: bool,
+        only_visible: bool,
+        limit: usize,
+    ) -> Vec<McpElementSummary> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        self.collect_mcp_elements_rec(
+            &self.root_blueprint,
+            &self.layout_root,
+            tag_filter,
+            id_prefix,
+            only_with_id,
+            only_visible,
+            limit,
+            0,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_mcp_elements_rec(
+        &self,
+        bp: &NodeBlueprint,
+        layout: &LayoutNode,
+        tag_filter: Option<&str>,
+        id_prefix: Option<&str>,
+        only_with_id: bool,
+        only_visible: bool,
+        limit: usize,
+        depth: usize,
+        out: &mut Vec<McpElementSummary>,
+    ) {
+        if out.len() >= limit || depth >= 256 {
+            return;
+        }
+        if let NodeBlueprint::Element {
+            tag,
+            classes,
+            attributes,
+            ..
+        } = bp
+        {
+            let bounds = layout.geometry.border_box;
+            let visible = bounds.width > 0.0 && bounds.height > 0.0;
+            let tag_name = format!("{:?}", tag).to_ascii_lowercase();
+
+            let mut element_id: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut aria_label: Option<String> = None;
+            let mut data = std::collections::BTreeMap::new();
+            for attr in attributes {
+                if let strata_dom::Attribute::Property { key, value } = attr {
+                    if key.eq_ignore_ascii_case("id") && !value.is_empty() {
+                        element_id = Some(value.clone());
+                    } else if key.eq_ignore_ascii_case("title") {
+                        title = Some(value.clone());
+                    } else if key.eq_ignore_ascii_case("aria-label") {
+                        aria_label = Some(value.clone());
+                    } else if key.starts_with("data-") {
+                        data.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            if element_id.is_none() {
+                element_id = layout.element_id.clone();
+            }
+
+            let passes_vis = !only_visible || visible;
+            let passes_id = !only_with_id || element_id.is_some();
+            let passes_tag = tag_filter.is_none_or(|f| tag_name.eq_ignore_ascii_case(f));
+            let passes_prefix =
+                id_prefix.is_none_or(|p| element_id.as_deref().is_some_and(|id| id.starts_with(p)));
+
+            if passes_vis && passes_id && passes_tag && passes_prefix {
+                let text = match tag {
+                    Tag::Input | Tag::Textarea => self.mcp_input_text(bp, attributes, layout),
+                    _ => Self::extract_text_content(bp),
+                };
+                out.push(McpElementSummary {
+                    tag: tag_name,
+                    element_id,
+                    title,
+                    aria_label,
+                    data,
+                    classes: classes.to_vec(),
+                    bounds,
+                    text,
+                });
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+
+        if matches!(layout.style.display, strata_style::types::Display::None) {
+            return;
+        }
+        for (_idx, child_bp, child_layout) in Self::paired_blueprint_children(bp, layout) {
+            self.collect_mcp_elements_rec(
+                child_bp,
+                child_layout,
+                tag_filter,
+                id_prefix,
+                only_with_id,
+                only_visible,
+                limit,
+                depth + 1,
+                out,
+            );
+            if out.len() >= limit {
+                return;
+            }
+        }
+    }
+}
+
+/// Summary element entry returned by [`AppRuntime::mcp_list_elements`].
+#[derive(Debug, Clone)]
+pub struct McpElementSummary {
+    pub tag: String,
+    pub element_id: Option<String>,
+    pub title: Option<String>,
+    pub aria_label: Option<String>,
+    pub data: std::collections::BTreeMap<String, String>,
+    pub classes: Vec<String>,
+    pub bounds: strata_layout::Rect,
+    pub text: String,
 }
 
 /// Detailed element inspection payload returned by [`AppRuntime::mcp_inspect_element_details`].

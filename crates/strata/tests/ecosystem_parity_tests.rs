@@ -607,3 +607,140 @@ fn test_secondary_canvas3d_builtin_dirty_signaling_and_wheel_consumption() {
         y: 115.0,
     });
 }
+
+#[test]
+fn test_mcp_query_element_rect_and_list_elements() {
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div id="root-box" class="w-[500px] h-[300px] flex flex-col">
+                <button
+                    id="action-save"
+                    title="Save document"
+                    aria-label="Save"
+                    data-testid="btn-save"
+                    class="w-[120px] h-[40px]"
+                >
+                    "Save"
+                </button>
+                <input
+                    id="search-field"
+                    value="alpha"
+                    class="w-[200px] h-[32px]"
+                />
+                <div class="w-[100px] h-[20px]">"No ID"</div>
+            </div>
+        },
+        500.0,
+        300.0,
+        1.0,
+    );
+    rt.tick_frame();
+
+    // 1. Found element rect + center.
+    let (res, _) = execute_mcp_command_with_outcome(
+        &mut rt,
+        "query_element_rect",
+        json!({ "id": "action-save" }),
+    );
+    let val = res.expect("query_element_rect must succeed");
+    assert_eq!(val["found"], json!(true));
+    assert_eq!(val["bounds"]["width"], json!(120.0));
+    assert_eq!(val["bounds"]["height"], json!(40.0));
+    assert_eq!(val["center"]["x"], json!(60.0));
+    assert_eq!(val["center"]["y"], json!(20.0));
+
+    // 2. Missing element returns found: false.
+    let (res_missing, _) = execute_mcp_command_with_outcome(
+        &mut rt,
+        "query_element_rect",
+        json!({ "id": "does-not-exist" }),
+    );
+    let val_missing = res_missing.expect("missing query_element_rect must succeed");
+    assert_eq!(val_missing["found"], json!(false));
+    assert!(val_missing["bounds"].is_null());
+
+    // 3. list_elements filters by tag, id_prefix, and only_with_id.
+    let (list_res, _) = execute_mcp_command_with_outcome(
+        &mut rt,
+        "list_elements",
+        json!({ "only_with_id": true }),
+    );
+    let list_val = list_res.expect("list_elements must succeed");
+    let elems = list_val["elements"].as_array().expect("elements array");
+    let ids: Vec<&str> = elems
+        .iter()
+        .filter_map(|e| e["element_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"root-box"));
+    assert!(ids.contains(&"action-save"));
+    assert!(ids.contains(&"search-field"));
+    assert_eq!(ids.len(), 3);
+
+    let (btn_res, _) = execute_mcp_command_with_outcome(
+        &mut rt,
+        "list_elements",
+        json!({ "tag": "button", "id_prefix": "action-" }),
+    );
+    let btn_val = btn_res.expect("filtered list_elements must succeed");
+    assert_eq!(btn_val["count"], json!(1));
+    assert_eq!(btn_val["elements"][0]["element_id"], json!("action-save"));
+    assert_eq!(btn_val["elements"][0]["data"]["data-testid"], json!("btn-save"));
+}
+
+#[test]
+fn test_mcp_execute_actions_ctrl_a_backspace_clears_entire_input_all_modifier_formats() {
+    let text_sig = strata_dom::Signal::new("hello world".to_string());
+    let mut rt = AppRuntime::new(
+        rsx! {
+            <div class="w-[400px] h-[100px]">
+                <input
+                    id="target-input"
+                    value={text_sig.get()}
+                    oninput={move |val: String| text_sig.set(val)}
+                    class="w-[240px] h-[36px]"
+                />
+            </div>
+        },
+        400.0,
+        100.0,
+        1.0,
+    );
+    rt.tick_frame();
+
+    let formats = vec![
+        json!({ "action": "key", "key": "a", "modifiers": { "ctrl": true } }),
+        json!({ "action": "key", "key": "KeyA", "modifiers": ["ctrl"] }),
+        json!({ "action": "key", "key": "Ctrl+A" }),
+        json!({ "action": "key_press", "key": "a", "ctrl": true }),
+    ];
+
+    for (i, select_all_action) in formats.into_iter().enumerate() {
+        let seed = format!("sample text {i}");
+        let (res, _) = execute_mcp_command_with_outcome(
+            &mut rt,
+            "execute_actions",
+            json!({
+                "actions": [
+                    { "action": "click", "x": 40.0, "y": 18.0 },
+                    { "action": "key", "key": "a", "modifiers": { "ctrl": true } },
+                    { "action": "key", "key": "Backspace" },
+                    { "action": "type", "text": seed },
+                    select_all_action,
+                    { "action": "key", "key": "Backspace" },
+                ]
+            }),
+        );
+        assert!(res.is_ok(), "format {i} execute_actions failed: {res:?}");
+        let active_text = rt
+            .active_focus
+            .as_ref()
+            .expect("input should stay focused")
+            .state
+            .text
+            .get();
+        assert_eq!(
+            active_text, "",
+            "format {i}: Ctrl+A followed by Backspace must clear entire input, got {active_text:?}"
+        );
+    }
+}

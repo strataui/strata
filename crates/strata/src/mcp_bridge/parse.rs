@@ -88,15 +88,85 @@ pub(super) fn parse_key_code(s: &str) -> KeyCode {
     }
 }
 
+fn apply_modifier_token(mods: &mut Modifiers, token: &str) -> bool {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => {
+            mods.ctrl = true;
+            true
+        }
+        "shift" => {
+            mods.shift = true;
+            true
+        }
+        "alt" | "option" => {
+            mods.alt = true;
+            true
+        }
+        "meta" | "cmd" | "command" | "super" | "win" => {
+            mods.meta = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn merge_modifiers_from_object(mods: &mut Modifiers, v: &Value) {
+    let flag = |keys: &[&str]| keys.iter().any(|k| v.get(*k).and_then(|b| b.as_bool()).unwrap_or(false));
+    mods.shift |= flag(&["shift"]);
+    mods.ctrl |= flag(&["ctrl", "control"]);
+    mods.alt |= flag(&["alt", "option"]);
+    mods.meta |= flag(&["meta", "cmd", "command", "super", "win"]);
+}
+
 pub(super) fn parse_modifiers(val: Option<&Value>) -> Modifiers {
     let mut mods = Modifiers::default();
     if let Some(v) = val {
-        mods.shift = v.get("shift").and_then(|b| b.as_bool()).unwrap_or(false);
-        mods.ctrl = v.get("ctrl").and_then(|b| b.as_bool()).unwrap_or(false);
-        mods.alt = v.get("alt").and_then(|b| b.as_bool()).unwrap_or(false);
-        mods.meta = v.get("meta").and_then(|b| b.as_bool()).unwrap_or(false);
+        if let Some(arr) = v.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    for part in s.split('+') {
+                        apply_modifier_token(&mut mods, part);
+                    }
+                }
+            }
+        } else if let Some(s) = v.as_str() {
+            for part in s.split('+') {
+                apply_modifier_token(&mut mods, part);
+            }
+        } else if v.is_object() {
+            merge_modifiers_from_object(&mut mods, v);
+        }
     }
     mods
+}
+
+pub(super) fn parse_key_and_modifiers(obj: &Value) -> (KeyCode, Modifiers) {
+    let raw_key = obj.get("key").and_then(|k| k.as_str()).unwrap_or("");
+    let mut mods = Modifiers::default();
+    let key_part = if raw_key.contains('+') && raw_key.trim() != "+" {
+        let mut last_non_mod = "";
+        for part in raw_key.split('+') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !apply_modifier_token(&mut mods, trimmed) {
+                last_non_mod = trimmed;
+            }
+        }
+        last_non_mod
+    } else {
+        raw_key
+    };
+    let extra = parse_modifiers(obj.get("modifiers"));
+    mods.shift |= extra.shift;
+    mods.ctrl |= extra.ctrl;
+    mods.alt |= extra.alt;
+    mods.meta |= extra.meta;
+    if obj.is_object() {
+        merge_modifiers_from_object(&mut mods, obj);
+    }
+    (parse_key_code(key_part), mods)
 }
 
 pub(super) fn base64_encode(data: &[u8]) -> String {

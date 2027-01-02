@@ -720,3 +720,123 @@ fn test_cpu_backdrop_filter_blur_vibrancy_and_rounded_corner_clipping() {
         vibrant
     );
 }
+
+#[test]
+fn test_svg_full_width_dashed_line_fast_and_alternating() {
+    let mut fb = FrameBuffer::new(1600, 32);
+    fb.clear(Color::rgb(0, 0, 0));
+
+    let t0 = std::time::Instant::now();
+    fb.draw_svg_path(
+        Rect::new(0.0, 12.0, 1600.0, 8.0),
+        "M 0 4 L 1600 4",
+        Some(Color::rgb(0, 220, 180)),
+        None,
+        2.0,
+        strata_layout::StrokeLineCap::Butt,
+        strata_layout::StrokeLineJoin::Miter,
+        &[6.0, 4.0],
+        strata_layout::FillRule::NonZero,
+        (1600.0, 8.0),
+        None,
+    );
+    let elapsed = t0.elapsed();
+
+    // First dash covers x in [0, 6), first gap covers [6, 10), second dash covers [10, 16).
+    let dash1 = fb.get_pixel(2, 16);
+    let gap1 = fb.get_pixel(8, 16);
+    let dash2 = fb.get_pixel(12, 16);
+    let dash_end = fb.get_pixel(1592, 16);
+    let gap_end = fb.get_pixel(1598, 16);
+    assert!(dash1.g > 180, "expected lit pixel in dash 1, got {dash1:?}");
+    assert!(gap1.g < 20, "expected dark pixel in gap 1, got {gap1:?}");
+    assert!(dash2.g > 180, "expected lit pixel in dash 2, got {dash2:?}");
+    assert!(dash_end.g > 180, "expected lit pixel near right end, got {dash_end:?}");
+    assert!(gap_end.g < 20, "expected dark pixel in final gap, got {gap_end:?}");
+    assert!(
+        elapsed.as_millis() < 50,
+        "full-width dashed SVG line took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_scene3d_ground_plane_not_clipped_at_horizon_and_ccw_winding() {
+    use strata_render::rasterizer3d::render_scene_3d;
+    use strata_render::scene3d::{
+        Background3D, Camera3D, Geometry3D, Light3D, Material3D, Mesh3D, Scene3D, Transform3D,
+    };
+
+    let mut scene = Scene3D::new().with_background(Background3D::Solid(Color::rgb(10, 20, 40)));
+    scene.camera = Camera3D::Perspective {
+        fov_horizontal_deg: 75.0,
+        near: 0.1,
+        far: 1000.0,
+        position: [0.0, 2.0, 5.0],
+        target: [0.0, 2.0, 0.0],
+    };
+    scene.lights.push(Light3D::Ambient {
+        color: Color::WHITE,
+        intensity: 1.0,
+    });
+    scene.meshes.push(Mesh3D {
+        geometry: Geometry3D::Plane {
+            width: 200.0,
+            height: 200.0,
+        },
+        material: Material3D::Basic {
+            color: Color::rgb(40, 200, 90),
+        },
+        // Rotate software XY plane (-90 deg around X) so it lies horizontally on XZ.
+        transform: Transform3D {
+            position: [0.0, 0.0, 0.0],
+            rotation: [-std::f32::consts::FRAC_PI_2, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        },
+    });
+
+    let mut fb = FrameBuffer::new(160, 120);
+    render_scene_3d(&mut fb, Rect::new(0.0, 0.0, 160.0, 120.0), &scene, None);
+
+    let sky_px = fb.get_pixel(80, 20);
+    let mid_ground_px = fb.get_pixel(80, 90);
+    let near_ground_px = fb.get_pixel(80, 110);
+    assert!(
+        sky_px.b > sky_px.g,
+        "upper viewport should show background sky, got {sky_px:?}"
+    );
+    assert!(
+        mid_ground_px.g > 150 && mid_ground_px.r < 80,
+        "lower viewport y=75% must show ground plane (not clipped at horizon), got {mid_ground_px:?}"
+    );
+    assert!(
+        near_ground_px.g > 150 && near_ground_px.r < 80,
+        "lower viewport y=92% straddling near plane must show ground plane, got {near_ground_px:?}"
+    );
+
+    #[cfg(feature = "wgpu-backend")]
+    {
+        let mut gpu_scene = Scene3D::new();
+        gpu_scene.meshes.push(Mesh3D {
+            geometry: Geometry3D::Plane {
+                width: 10.0,
+                height: 10.0,
+            },
+            material: Material3D::Basic {
+                color: Color::WHITE,
+            },
+            transform: Transform3D::default(),
+        });
+        let frame = strata_render::gpu_wgpu::fallback_frame_from_scene3d(&gpu_scene, 160.0, 120.0);
+        let asset = &frame.geo_mesh_assets[0];
+        let v0 = asset.vertices[asset.indices[0] as usize].pos_u;
+        let v1 = asset.vertices[asset.indices[1] as usize].pos_u;
+        let v2 = asset.vertices[asset.indices[2] as usize].pos_u;
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let cross_y = e1[2] * e2[0] - e1[0] * e2[2];
+        assert!(
+            cross_y > 0.0,
+            "fallback Geometry3D::Plane triangle winding must face +Y (CCW), got cross_y={cross_y}"
+        );
+    }
+}

@@ -681,7 +681,7 @@ pub(super) fn mesh3d_geometry_to_rte(
                 RteTileVertex::new([hw, 0.0, hh], [0.0, 1.0, 0.0], map_uv(1.0, 1.0)),
                 RteTileVertex::new([-hw, 0.0, hh], [0.0, 1.0, 0.0], map_uv(0.0, 1.0)),
             ];
-            Some((verts, vec![0, 1, 2, 0, 2, 3]))
+            Some((verts, vec![0, 3, 2, 0, 2, 1]))
         }
         Geometry3D::Sphere {
             radius,

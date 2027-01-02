@@ -56,7 +56,7 @@ pub(super) fn clip_polygon_near(polygon: &[ClipVertex], near: f32) -> Vec<ClipVe
             out.push(*current);
         }
         if current_in != next_in {
-            let denominator = current.position.z - next.position.z;
+            let denominator = next.position.z - current.position.z;
             if denominator.abs() > 1e-12 {
                 let t = (-near - current.position.z) / denominator;
                 out.push(current.lerp(next, t.clamp(0.0, 1.0)));

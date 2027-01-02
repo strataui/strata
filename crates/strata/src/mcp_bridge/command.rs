@@ -5,7 +5,7 @@ use super::actions::{
     exec_mcp_up, McpDrainOutcome,
 };
 use super::ipc::get_pending_queue;
-use super::parse::{base64_encode, parse_key_code, parse_modifiers, parse_mouse_button};
+use super::parse::{base64_encode, parse_key_and_modifiers, parse_mouse_button};
 use crate::runtime::AppRuntime;
 use strata_platform::PlatformEvent;
 
@@ -225,9 +225,8 @@ where
                 batch_outcome.merge(exec_mcp_type(runtime, text, user_event_hook));
                 executed += 1;
             }
-            "key" | "key_press" => {
-                let key = parse_key_code(act.get("key").and_then(|k| k.as_str()).unwrap_or(""));
-                let mods = parse_modifiers(act.get("modifiers"));
+            "key" | "key_press" | "keyboard_key" => {
+                let (key, mods) = parse_key_and_modifiers(&act);
                 batch_outcome.merge(exec_mcp_key(runtime, key, mods, user_event_hook));
                 executed += 1;
             }
@@ -442,8 +441,7 @@ where
         }
         "keyboard_key" | "key_press" => {
             let key_str = params.get("key").and_then(|k| k.as_str()).unwrap_or("");
-            let key = parse_key_code(key_str);
-            let modifiers = parse_modifiers(params.get("modifiers"));
+            let (key, modifiers) = parse_key_and_modifiers(&params);
 
             let out = exec_mcp_key(runtime, key, modifiers, user_event_hook);
             (
@@ -498,6 +496,92 @@ where
                     },
                     "text": info.text,
                     "cursor_icon": format!("{:?}", info.cursor_icon),
+                })),
+                clean,
+            )
+        }
+        "query_element_rect" => {
+            let elem_id = params
+                .get("id")
+                .or_else(|| params.get("element_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let payload = match runtime.query_element_rect(elem_id) {
+                Some(r) => json!({
+                    "found": true,
+                    "id": elem_id,
+                    "bounds": {
+                        "x": r.x,
+                        "y": r.y,
+                        "width": r.width,
+                        "height": r.height,
+                    },
+                    "center": {
+                        "x": r.x + r.width * 0.5,
+                        "y": r.y + r.height * 0.5,
+                    },
+                }),
+                None => json!({
+                    "found": false,
+                    "id": elem_id,
+                    "bounds": Value::Null,
+                    "center": Value::Null,
+                }),
+            };
+            (Ok(payload), clean)
+        }
+        "list_elements" => {
+            let tag_filter = params
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let id_prefix = params
+                .get("id_prefix")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let only_with_id = params
+                .get("only_with_id")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let only_visible = params
+                .get("only_visible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let limit = params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(256)
+                .clamp(1, 2000) as usize;
+            let items =
+                runtime.mcp_list_elements(tag_filter, id_prefix, only_with_id, only_visible, limit);
+            let elements: Vec<Value> = items
+                .into_iter()
+                .map(|el| {
+                    json!({
+                        "tag": el.tag,
+                        "element_id": el.element_id,
+                        "title": el.title,
+                        "aria_label": el.aria_label,
+                        "data": el.data,
+                        "classes": el.classes,
+                        "bounds": {
+                            "x": el.bounds.x,
+                            "y": el.bounds.y,
+                            "width": el.bounds.width,
+                            "height": el.bounds.height,
+                        },
+                        "center": {
+                            "x": el.bounds.x + el.bounds.width * 0.5,
+                            "y": el.bounds.y + el.bounds.height * 0.5,
+                        },
+                        "text": el.text,
+                    })
+                })
+                .collect();
+            (
+                Ok(json!({
+                    "count": elements.len(),
+                    "elements": elements,
                 })),
                 clean,
             )
