@@ -315,4 +315,4 @@ Strata is organized into five cohesive architecture tiers plus the top-level fac
 ## License
 
 This project is licensed under the [MIT License](LICENSE).  
-Copyright © 2026 larvance.
+Copyright © 2027 larvance.
